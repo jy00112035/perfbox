@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PerfBox · 安卓性能实时看板</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot-mark"></span>
+      <div>
+        <h1>PerfBox</h1>
+        <p>安卓体感游戏性能采集 · 局域网实时看板</p>
+      </div>
+    </div>
+    <div class="status-row">
+      <span class="pill" id="pill-conn"><i></i>连接中</span>
+      <span class="pill" id="pill-agent"><i></i>Agent 离线</span>
+      <span class="pill" id="pill-device"><i></i>等待设备</span>
+      <span class="pill neutral" id="pill-session">会话 —</span>
+      <span class="pill neutral" id="pill-app">应用 —</span>
+    </div>
+  </header>
+
+  <section class="device-strip" id="device-strip">
+    <div class="strip-title"><strong>被测设备</strong><span id="device-count">0 台在线</span></div>
+    <div class="strip-cards" id="device-cards"><span class="strip-empty">等待 Agent 连接…</span></div>
+  </section>
+
+  <section class="controls">
+    <label class="field">
+      <span>应用包名 <span id="app-label" class="app-label"></span></span>
+      <input id="pkg" type="text" placeholder="com.example.game" spellcheck="false">
+    </label>
+    <button id="btn-start" class="btn primary">开始新会话</button>
+    <button id="btn-stop" class="btn">停止</button>
+    <span class="sep"></span>
+    <label class="field compact">
+      <span>打点标签</span>
+      <input id="tag-label" type="text" placeholder="进入战斗" spellcheck="false">
+    </label>
+    <button id="btn-tag" class="btn">打点</button>
+    <span class="sep"></span>
+    <label class="field compact narrow">
+      <span>时间窗口</span>
+      <select id="window">
+        <option value="120">最近 2 分钟</option>
+        <option value="300" selected>最近 5 分钟</option>
+        <option value="600">最近 10 分钟</option>
+      </select>
+    </label>
+    <label class="field compact narrow">
+      <span>历史会话</span>
+      <select id="sessions"><option value="">实时数据</option></select>
+    </label>
+    <button id="btn-csv" class="btn">导出 CSV</button>
+  </section>
+
+  <section class="kpis" id="kpis">
+    <div class="kpi"><span class="k-label">FPS</span><strong id="k-fps">—</strong><small>帧 / 秒</small></div>
+    <div class="kpi"><span class="k-label">Jank</span><strong id="k-jank">—</strong><small>次 / 秒</small></div>
+    <div class="kpi"><span class="k-label">帧间隔 p95</span><strong id="k-frame">—</strong><small>ms</small></div>
+    <div class="kpi"><span class="k-label">App CPU</span><strong id="k-cpu">—</strong><small>%</small></div>
+    <div class="kpi"><span class="k-label">内存 PSS</span><strong id="k-mem">—</strong><small>MB</small></div>
+    <div class="kpi"><span class="k-label">温度</span><strong id="k-temp">—</strong><small>°C</small></div>
+    <div class="kpi"><span class="k-label">错误</span><strong id="k-err">—</strong><small>条 / 本会话</small></div>
+  </section>
+
+  <section class="grid" id="charts">
+    <article class="panel" data-chart="fps">
+      <div class="panel-head"><h2>帧率 FPS</h2><span class="legend"><i style="background:#2563eb"></i>FPS</span></div>
+      <canvas></canvas>
+      <div class="hint">虚线为 60 fps 参考线 · 体感游戏优先看稳定性而非峰值</div>
+    </article>
+    <article class="panel" data-chart="jank">
+      <div class="panel-head"><h2>掉帧 Jank</h2><span class="legend"><i style="background:#d97706"></i>Jank/s</span></div>
+      <canvas></canvas>
+      <div class="hint">帧间隔超过 2 个刷新周期即计一次</div>
+    </article>
+    <article class="panel" data-chart="frame">
+      <div class="panel-head"><h2>帧间隔</h2><span class="legend"><i style="background:#7c3aed"></i>p95</span><span class="legend"><i style="background:#c4b5fd"></i>max</span></div>
+      <canvas></canvas>
+      <div class="hint">虚线 33.3 ms 为 60 Hz 双倍帧周期</div>
+    </article>
+    <article class="panel" data-chart="cpu">
+      <div class="panel-head"><h2>CPU 占用</h2><span class="legend"><i style="background:#0d9488"></i>App</span><span class="legend"><i style="background:#94a3b8"></i>整机</span></div>
+      <canvas></canvas>
+      <div class="hint">App 为单核归一化口径，多核满载可超过 100%</div>
+    </article>
+    <article class="panel" data-chart="mem">
+      <div class="panel-head"><h2>内存</h2><span class="legend"><i style="background:#16a34a"></i>PSS</span><span class="legend"><i style="background:#94a3b8"></i>可用</span></div>
+      <canvas></canvas>
+      <div class="hint">dumpsys meminfo 约 3 秒刷新一次</div>
+    </article>
+    <article class="panel" data-chart="temp">
+      <div class="panel-head"><h2>温度</h2><span class="legend"><i style="background:#dc2626"></i>°C</span></div>
+      <canvas></canvas>
+      <div class="hint">部分 TV 盒子无 thermal_zone 节点，会显示 N/A</div>
+    </article>
+    <article class="panel" data-chart="errors">
+      <div class="panel-head"><h2>错误率</h2><span class="legend"><i style="background:#dc2626"></i>条 / 分钟</span></div>
+      <canvas></canvas>
+      <div class="hint">logcat 错误按指纹聚类去重后统计 · 点击右下「错误 Top」看详情</div>
+    </article>
+  </section>
+
+  <footer class="footer">
+    <div class="events"><h3>场景标记</h3><ul id="event-list"><li class="empty">暂无标记</li></ul></div>
+    <div class="events"><h3>错误 Top（按指纹聚类）</h3><ul id="error-list"><li class="empty">暂无错误</li></ul></div>
+    <div class="meta">
+      <p><strong>数据链路</strong>：Android 设备 → 执行机 Agent（adb）→ 本机 Server（WebSocket）→ 本页；每台设备独立会话，点击上方设备卡切换</p>
+      <p><strong>回放 / 导出</strong>：选择历史会话可回放，CSV 导出当前选中设备 / 会话的全部样本</p>
+      <p id="latency">—</p>
+    </div>
+  </footer>
+
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

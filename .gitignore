@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行时数据 / 采集产物
+*.db
+*.db-journal
+*.db-wal
+*.jsonl
+*.jsonl.seq
+*.log
+agent.log
+tmp/
+dist/
+yd1072_20261109/
+*.apk
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

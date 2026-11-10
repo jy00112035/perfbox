@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""PerfBox executor GUI: start/stop the agent and configure the server address.
+
+Double click start.bat on an executor PC. The window shows whether this
+executor is actually connected, what it is collecting, and lets the operator
+type the server IP without editing JSON by hand.
+
+The capture logic still lives in agent.py -- this GUI runs it as a child
+process and reads its log lines, so there is exactly one implementation of
+the protocol on this side.
+
+    python agent/gui.py            (GUI)
+    python agent/gui.py --headless-check   (start, verify, exit; used by dev)
+"""
+
+import json
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+CONFIG_PATH = HERE / "config.json"
+LOG_PATH = HERE / "agent.log"
+sys.path.insert(0, str(ROOT))
+
+DEFAULT_PORT = 8765
+DEFAULT_TOKEN = "perfbox"
+STATUS_COLORS = {
+    "stopped": "#B4B2A9",
+    "starting": "#E0B44E",
+    "connected": "#1D9E75",
+    "retrying": "#E0605E",
+    "error": "#A32D2D",
+}
+STAT_COLOR = {
+    "net": "#0F6E56", "adb": "#185FA5", "label": "#7A4FB5",
+    "frame": "#0E7490", "stat": "#888780", "spool": "#5F5E5A",
+    "fg": "#5F5E5A", "ctrl": "#854F0B", "probe": "#0E7490",
+    "mock": "#854F0B", "sys": "#2C2C2A",
+    "errlog": "#B3261E", "upd": "#633806",
+}
+
+
+# ---------------------------------------------------------------- config ----
+def load_config():
+    cfg = {}
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    cfg.setdefault("server", "ws://127.0.0.1:%d/ws?role=agent&token=%s"
+                   % (DEFAULT_PORT, DEFAULT_TOKEN))
+    cfg.setdefault("agent_id", "")
+    cfg.setdefault("adb_path", "adb")
+    cfg.setdefault("adb_connect", "")
+    cfg.setdefault("device", "")
+    cfg.setdefault("package", "")
+    cfg.setdefault("auto_package", True)
+    cfg.setdefault("layer", "")
+    cfg.setdefault("refresh_ns", 0)
+    cfg.setdefault("hz", 1)
+    cfg.setdefault("app_labels", True)
+    cfg.setdefault("label_cache", "labels.json")
+    cfg.setdefault("spool_path", "spool_{device}.jsonl")
+    cfg.setdefault("max_spool", 20000)
+    cfg.setdefault("mock", False)
+    return cfg
+
+
+def split_server(raw, fallback_port, fallback_token):
+    """Accept '192.168.1.20' or a full ws:// url. Returns (host, port, token)."""
+    raw = (raw or "").strip()
+    if "://" not in raw:
+        host = raw.split("/")[0].split(":")[0] if raw else ""
+        port = fallback_port
+        if ":" in raw.split("/")[0]:
+            tail = raw.split("/")[0].split(":", 1)[1]
+            if tail.isdigit():
+                port = int(tail)
+        return host, port, fallback_token
+    u = urlparse(raw)
+    port = u.port or fallback_port
+    token = fallback_token
+    qs = parse_qs(u.query or "")
+    if qs.get("token"):
+        token = qs["token"][0]
+    return (u.hostname or ""), port, token
+
+
+def build_url(host, port, token):
+    return "ws://%s:%d/ws?role=agent&token=%s" % (
+        host.strip(), int(port or DEFAULT_PORT), (token or "").strip())
+
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "unknown"
+    finally:
+        s.close()
+
+
+def python_exe():
+    """A windows-less parent may run under pythonw; prefer console python."""
+    exe = sys.executable or "python"
+    if exe.lower().endswith("pythonw.exe"):
+        cand = exe[:-len("pythonw.exe")] + "python.exe"
+        if os.path.exists(cand):
+            return cand
+    return exe
+
+
+# ----------------------------------------------------------- connectivity ----
+# LAN traffic must never go through the system proxy: on machines running a
+# local proxy (Clash and friends) http://192.168.x.x gets answered with
+# 403/407 by the proxy instead of reaching the server.
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def probe_server(host, port, token):
+    """Same three checks as check_connectivity.py, for the GUI button."""
+    results = []
+    if not host:
+        return [("服务端地址", False, "请先填写服务端 IP")]
+    try:
+        sock = socket.create_connection((host, port), timeout=3)
+        sock.close()
+        results.append(("TCP %s:%d 可达" % (host, port), True, ""))
+    except OSError as exc:
+        return [("TCP %s:%d 可达" % (host, port), False, str(exc))]
+
+    try:
+        with _NO_PROXY.open("http://%s:%d/api/health" % (host, port),
+                            timeout=4) as resp:
+            health = json.load(resp)
+        devices = health.get("devices") or []
+        names = ", ".join(d.get("device", "?") for d in devices) or "暂无设备上报"
+        results.append(("HTTP 健康检查", health.get("ok") is True,
+                        "Server 上现有设备：%s" % names))
+    except Exception as exc:  # noqa: BLE001 - surfaced to the operator
+        results.append(("HTTP 健康检查", False, str(exc)))
+
+    ok, detail = ws_check(host, port, token)
+    results.append(("WebSocket 与 token 校验", ok, detail))
+    return results
+
+
+def ws_check(host, port, token, wait=3.5):
+    from common.ws import WSClient
+
+    state = {"snapshot": False}
+
+    def on_msg(_client, msg):
+        if isinstance(msg, dict) and msg.get("type") == "snapshot":
+            state["snapshot"] = True
+
+    client = WSClient("ws://%s:%d/ws?role=viewer&token=%s" % (host, port, token),
+                      on_message=on_msg)
+    threading.Thread(target=client.run, kwargs={"retry": 0.5},
+                     daemon=True).start()
+    deadline = time.time() + wait
+    while time.time() < deadline and not (state["snapshot"] or client.is_connected()):
+        time.sleep(0.05)
+    ok = state["snapshot"] or client.is_connected()
+    detail = "握手成功" if ok else (client.last_error or "token 不匹配或被拒绝")
+    client.stop()
+    return ok, detail
+
+
+# ------------------------------------------------------------------- gui ----
+class ExecutorApp:
+    def __init__(self, root):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.tk = tk
+        self.root = root
+        self.cfg = load_config()
+        self.proc = None
+        self.queue = queue.Queue()
+        self.state = "stopped"
+        self.info = {"device": "-", "app": "-", "frame": "-",
+                     "sent": 0, "acked": 0, "pending": 0, "session": "-"}
+        self.pkg = ""
+        self.app_name = ""
+        self.labels = {}
+        self._closing = False
+
+        root.title("PerfBox 执行端 · Android 性能采集")
+        root.geometry("860x780")
+        root.minsize(780, 680)
+
+        style = ttk.Style()
+        for theme in ("vista", "winnative", "clam"):
+            if theme in style.theme_names():
+                style.theme_use(theme)
+                break
+        style.configure("Card.TLabelframe", padding=10)
+        style.configure("Card.TLabelframe.Label", font=("Microsoft YaHei UI", 9))
+        style.configure("Hint.TLabel", foreground="#6B7280",
+                        font=("Microsoft YaHei UI", 8))
+        style.configure("Key.TLabel", foreground="#6B7280",
+                        font=("Microsoft YaHei UI", 9))
+        style.configure("Val.TLabel", font=("Microsoft YaHei UI", 10))
+
+        self._build()
+        self._rotate_log()
+        self._load_into_form()
+        self._set_state("stopped", "未启动",
+                        "填好服务端地址后点「启动采集」；本机 IP %s" % lan_ip())
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.after(120, self._pump)
+
+    # ---- layout ---------------------------------------------------------
+    def _build(self):
+        tk = self.tk
+        from tkinter import ttk
+        root = self.root
+        root.columnconfigure(0, weight=1)
+
+        head = ttk.Frame(root, padding=(14, 12, 14, 4))
+        head.grid(row=0, column=0, sticky="ew")
+        head.columnconfigure(0, weight=1)
+        ttk.Label(head, text="PerfBox 执行端",
+                  font=("Microsoft YaHei UI", 14, "bold")).grid(row=0, column=0, sticky="w")
+        ttk.Label(head, text="Android 性能采集 · 数据回传到本机 Server 的看板",
+                  style="Hint.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        card = ttk.LabelFrame(root, text="运行状态", style="Card.TLabelframe")
+        card.grid(row=1, column=0, sticky="ew", padx=14, pady=(8, 6))
+        card.columnconfigure(1, weight=1)
+        self.dot = tk.Canvas(card, width=30, height=30, highlightthickness=0)
+        self.dot.grid(row=0, column=0, rowspan=2, sticky="w", padx=(4, 10))
+        self._dot_id = self.dot.create_oval(4, 4, 26, 26, fill="#B4B2A9", outline="")
+        self.lbl_state = ttk.Label(card, text="未启动",
+                                   font=("Microsoft YaHei UI", 14, "bold"))
+        self.lbl_state.grid(row=0, column=1, sticky="w")
+        self.lbl_detail = ttk.Label(card, text="", style="Hint.TLabel")
+        self.lbl_detail.grid(row=1, column=1, sticky="w", pady=(2, 0))
+        btns = ttk.Frame(card)
+        btns.grid(row=0, column=2, rowspan=2, sticky="e")
+        self.btn_start = tk.Button(btns, text="启动采集", width=12, relief="flat",
+                                   bg="#185FA5", fg="#FFFFFF", activebackground="#0C447C",
+                                   activeforeground="#FFFFFF", cursor="hand2",
+                                   font=("Microsoft YaHei UI", 10), command=self.start)
+        self.btn_start.pack(side="left", padx=(0, 8), ipady=4)
+        self.btn_stop = tk.Button(btns, text="停止", width=7, relief="flat",
+                                  bg="#F1EFE8", fg="#2C2C2A", activebackground="#D3D1C7",
+                                  cursor="hand2", font=("Microsoft YaHei UI", 10),
+                                  command=self.stop, state="disabled")
+        self.btn_stop.pack(side="left", ipady=4)
+
+        conf = ttk.LabelFrame(
+            root, text="服务端配置（在 Server 那台电脑上双击 server\\start.bat）",
+            style="Card.TLabelframe")
+        conf.grid(row=2, column=0, sticky="ew", padx=14, pady=6)
+        for col, weight in ((1, 1), (5, 0)):
+            conf.columnconfigure(col, weight=weight)
+
+        ttk.Label(conf, text="服务端地址").grid(row=0, column=0, sticky="w")
+        self.var_host = tk.StringVar()
+        self.ent_host = ttk.Entry(conf, textvariable=self.var_host)
+        self.ent_host.grid(row=0, column=1, sticky="ew", padx=(8, 12))
+        ttk.Label(conf, text="端口").grid(row=0, column=2, sticky="w")
+        self.var_port = tk.StringVar()
+        ttk.Entry(conf, textvariable=self.var_port, width=7).grid(
+            row=0, column=3, sticky="w", padx=(8, 12))
+        ttk.Label(conf, text="Token").grid(row=0, column=4, sticky="w")
+        self.var_token = tk.StringVar()
+        ttk.Entry(conf, textvariable=self.var_token, width=12).grid(
+            row=0, column=5, sticky="w", padx=(8, 0))
+
+        ttk.Label(conf, text="可整段粘贴 ws://192.168.1.20:8765/ws?role=agent&token=perfbox，回车自动拆成上面三项",
+                  style="Hint.TLabel").grid(row=1, column=0, columnspan=6,
+                                            sticky="w", pady=(4, 10))
+        self.ent_host.bind("<Return>", self._parse_pasted)
+        self.ent_host.bind("<FocusOut>", self._parse_pasted)
+
+        ttk.Label(conf, text="被测设备").grid(row=2, column=0, sticky="w")
+        self.var_device = tk.StringVar()
+        ttk.Entry(conf, textvariable=self.var_device).grid(
+            row=2, column=1, sticky="ew", padx=(8, 12))
+        ttk.Label(conf, text="留空 = 自动选 adb 第一台；WiFi 盒子填 192.168.20.91:5555",
+                  style="Hint.TLabel").grid(row=2, column=2, columnspan=4, sticky="w")
+
+        self.var_mock = tk.BooleanVar(value=False)
+        ttk.Checkbutton(conf, text="模拟设备（无真机也能验证链路）",
+                        variable=self.var_mock).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        actions = ttk.Frame(conf)
+        actions.grid(row=3, column=2, columnspan=4, sticky="e", pady=(10, 0))
+        ttk.Button(actions, text="测试连接", width=10,
+                   command=self.test_connection).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="保存配置", width=10,
+                   command=self.save_config).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="打开看板", width=10,
+                   command=self.open_dashboard).pack(side="left")
+
+        self.lbl_test = ttk.Label(conf, text="", style="Hint.TLabel")
+        self.lbl_test.grid(row=4, column=0, columnspan=6, sticky="w", pady=(8, 0))
+
+        info = ttk.LabelFrame(root, text="实时信息", style="Card.TLabelframe")
+        info.grid(row=3, column=0, sticky="nsew", padx=14, pady=6)
+        for col in (1, 3, 5):
+            info.columnconfigure(col, weight=1)
+        self.val_labels = {}
+        cells = [("设备", "device"), ("应用", "app"), ("帧源", "frame"),
+                 ("已确认", "acked"), ("待补传", "pending"), ("会话", "session")]
+        for idx, (name, key) in enumerate(cells):
+            r, c = divmod(idx, 3)
+            ttk.Label(info, text=name, style="Key.TLabel").grid(
+                row=r * 2, column=c * 2, sticky="w", pady=(6 if r else 0, 0))
+            lbl = ttk.Label(info, text="-", style="Val.TLabel")
+            lbl.grid(row=r * 2 + 1, column=c * 2, columnspan=2, sticky="w",
+                     pady=(0, 6 if r == 0 else 0))
+            self.val_labels[key] = lbl
+
+        logf = ttk.LabelFrame(root, text="采集日志", style="Card.TLabelframe")
+        logf.grid(row=4, column=0, sticky="nsew", padx=14, pady=(6, 12))
+        root.rowconfigure(4, weight=1)
+        logf.columnconfigure(0, weight=1)
+        logf.rowconfigure(1, weight=1)
+        bar = ttk.Frame(logf)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(bar, text="清空", width=6, command=self.clear_log).pack(side="left")
+        self.var_follow = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="自动滚动", variable=self.var_follow).pack(
+            side="left", padx=(10, 0))
+        ttk.Label(bar, text="同步写入 agent.log", style="Hint.TLabel").pack(
+            side="right")
+        wrap = ttk.Frame(logf)
+        wrap.grid(row=1, column=0, sticky="nsew")
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(0, weight=1)
+        self.log = tk.Text(wrap, height=12, wrap="none", relief="flat",
+                           bg="#17191F", fg="#D7DBE3", insertbackground="#D7DBE3",
+                           font=("Consolas", 9), padx=8, pady=6)
+        self.log.grid(row=0, column=0, sticky="nsew")
+        ybar = ttk.Scrollbar(wrap, orient="vertical", command=self.log.yview)
+        ybar.grid(row=0, column=1, sticky="ns")
+        self.log.configure(yscrollcommand=ybar.set)
+        for tag, color in STAT_COLOR.items():
+            self.log.tag_configure(tag, foreground=color)
+        self.log.tag_configure("err", foreground="#F09595")
+        self.log.tag_configure("sys", foreground="#8B93A3")
+        self.log.configure(state="disabled")
+
+        foot = ttk.Frame(root, padding=(14, 0, 14, 10))
+        foot.grid(row=5, column=0, sticky="ew")
+        foot.columnconfigure(0, weight=1)
+        self.lbl_foot = ttk.Label(
+            foot, text="本机 %s · agent_id %s · 配置 %s"
+            % (lan_ip(), os.environ.get("PERFBOX_AGENT_ID") or os.environ.get("COMPUTERNAME", "?"),
+               CONFIG_PATH.name), style="Hint.TLabel")
+        self.lbl_foot.grid(row=0, column=0, sticky="w")
+
+    # ---- form <-> config -------------------------------------------------
+    def _load_into_form(self):
+        host, port, token = split_server(
+            self.cfg.get("server", ""), DEFAULT_PORT, DEFAULT_TOKEN)
+        self.var_host.set(host)
+        self.var_port.set(str(port))
+        self.var_token.set(token)
+        self.var_device.set(self.cfg.get("device", "")
+                            or self.cfg.get("adb_connect", ""))
+        self.var_mock.set(bool(self.cfg.get("mock", False)))
+
+    def _parse_pasted(self, _event=None):
+        raw = self.var_host.get().strip()
+        if "://" not in raw:
+            return
+        host, port, token = split_server(raw, DEFAULT_PORT, DEFAULT_TOKEN)
+        if host:
+            self.var_host.set(host)
+            self.var_port.set(str(port))
+            self.var_token.set(token)
+            self._log("[sys] 已从完整 URL 解析：%s 端口 %s token %s"
+                      % (host, port, token))
+
+    def current_url(self):
+        host, port, token = split_server(
+            self.var_host.get(), int(self.var_port.get() or DEFAULT_PORT),
+            self.var_token.get().strip() or DEFAULT_TOKEN)
+        return host, port, token
+
+    def save_config(self, silent=False):
+        host, port, token = self.current_url()
+        if not host:
+            self._set_flash("请先填写服务端 IP", ok=False)
+            return None
+        cfg = dict(self.cfg)
+        cfg["server"] = build_url(host, port, token)
+        device = self.var_device.get().strip()
+        cfg["device"] = device
+        if ":" in device:
+            cfg["adb_connect"] = device
+        elif device:
+            cfg["adb_connect"] = ""
+        cfg["mock"] = bool(self.var_mock.get())
+        try:
+            tmp = CONFIG_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            tmp.replace(CONFIG_PATH)
+        except OSError as exc:
+            self._set_flash("保存失败：%s" % exc, ok=False)
+            return None
+        self.cfg = cfg
+        if not silent:
+            self._set_flash("配置已保存到 agent/config.json", ok=True)
+            self._log("[sys] 配置已保存：%s" % cfg["server"])
+        return cfg
+
+    # ---- actions ---------------------------------------------------------
+    def test_connection(self):
+        host, port, token = self.current_url()
+        if not host:
+            self._set_flash("请先填写服务端 IP", ok=False)
+            return
+        self._set_flash("正在测试 %s:%d …" % (host, port), ok=None)
+
+        def work():
+            results = probe_server(host, port, token)
+            self.queue.put(("__test__", results))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_dashboard(self):
+        host, port, token = self.current_url()
+        if not host:
+            self._set_flash("请先填写服务端 IP", ok=False)
+            return
+        url = "http://%s:%d/?token=%s" % (host, port, token)
+        self._log("[sys] 打开看板 %s" % url)
+        try:
+            os.startfile(url)  # noqa: S606 - Windows default browser
+        except AttributeError:
+            import webbrowser
+            webbrowser.open(url)
+        except OSError as exc:
+            self._set_flash("打不开浏览器：%s" % exc, ok=False)
+
+    def start(self):
+        if self.proc is not None:
+            return
+        cfg = self.save_config(silent=True)
+        if not cfg:
+            return
+        cmd = [python_exe(), "-u", str(HERE / "agent.py"),
+               "--config", str(CONFIG_PATH), "--server", cfg["server"]]
+        if cfg.get("device"):
+            cmd += ["--device", cfg["device"]]
+        if cfg.get("mock"):
+            cmd += ["--mock"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PERFBOX_")}
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        self._log("[sys] 启动：%s" % " ".join(cmd[1:]))
+        try:
+            self.proc = subprocess.Popen(
+                cmd, cwd=str(HERE), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
+                encoding="utf-8", errors="replace", bufsize=1, env=env,
+                creationflags=flags)
+        except OSError as exc:
+            self.proc = None
+            self._set_state("error", "启动失败", str(exc))
+            return
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self._set_state("starting", "正在启动…", "连接 %s" % cfg["server"])
+        threading.Thread(target=self._reader, args=(self.proc,),
+                         daemon=True).start()
+
+    def _reader(self, proc):
+        try:
+            for line in proc.stdout:
+                self.queue.put(line.rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        code = proc.wait()
+        self.queue.put(("__exit__", code))
+
+    def stop(self):
+        if self.proc is None:
+            return
+        proc, self.proc = self.proc, None
+        self._log("[sys] 停止采集")
+
+        def reap():
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        threading.Thread(target=reap, daemon=True).start()
+        self.btn_start.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        self._set_state("stopped", "已停止", "点「启动采集」重新开始")
+
+    def _on_exit(self, code):
+        self.proc = None
+        self.btn_start.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        if self._closing:
+            return
+        if code not in (0, None):
+            self._set_state("error", "进程已退出",
+                            "退出码 %s，看下方日志最后几行" % code)
+        else:
+            self._set_state("stopped", "已停止", "采集进程正常退出")
+
+    # ---- state / log -----------------------------------------------------
+    def _set_state(self, state, text, detail=""):
+        self.state = state
+        self.dot.itemconfigure(self._dot_id, fill=STATUS_COLORS.get(state, "#B4B2A9"))
+        self.lbl_state.configure(text=text)
+        self.lbl_detail.configure(text=detail)
+
+    def _set_flash(self, text, ok=None):
+        self.lbl_test.configure(
+            text=text, foreground="#0F6E56" if ok else ("#A32D2D" if ok is False
+                                                        else "#6B7280"))
+
+    def _update_detail(self):
+        for key, lbl in self.val_labels.items():
+            val = self.info.get(key, "-")
+            lbl.configure(text=str(val) if val not in ("", None) else "-")
+        if self.state != "connected":
+            return
+        host, port, _ = self.current_url()
+        self.lbl_detail.configure(
+            text="%s:%d · %s · %s · 已确认 %d 条" % (
+                host, port, self.info["device"], self.info["app"],
+                self.info["acked"]))
+
+    def _log(self, line, tag=None):
+        stamp = time.strftime("%H:%M:%S")
+        if tag is None:
+            m = re.match(r"^\[(\w+)\]", line)
+            tag = m.group(1) if m and m.group(1) in STAT_COLOR else "sys"
+            low = line.lower()
+            if "failed" in low or "error" in low or "disconnected" in low:
+                tag = "err"
+        self.log.configure(state="normal")
+        self.log.insert("end", "%s  %s\n" % (stamp, line), tag)
+        self.log.configure(state="disabled")
+        if self.var_follow.get():
+            self.log.see("end")
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write("%s %s  %s\n" % (time.strftime("%Y-%m-%d"), stamp, line))
+        except OSError:
+            pass
+
+    def clear_log(self):
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+
+    def _rotate_log(self):
+        try:
+            if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2 * 1024 * 1024:
+                LOG_PATH.replace(LOG_PATH.with_suffix(".log.1"))
+        except OSError:
+            pass
+
+    def _pump(self):
+        try:
+            while True:
+                item = self.queue.get_nowait()
+                if isinstance(item, tuple):
+                    if item[0] == "__exit__":
+                        self._on_exit(item[1])
+                    elif item[0] == "__test__":
+                        self._show_test(item[1])
+                    continue
+                self._log(item)
+                self._parse(item)
+        except queue.Empty:
+            pass
+        if not self._closing:
+            self.root.after(120, self._pump)
+
+    def _show_test(self, results):
+        lines = []
+        for name, ok, detail in results:
+            self._log("[sys] %s %s%s" % ("PASS" if ok else "FAIL", name,
+                                         ("  " + detail) if detail else ""),
+                      tag="sys" if ok else "err")
+            lines.append(("✓ " if ok else "✗ ") + name)
+        ok_all = all(r[1] for r in results)
+        self._set_flash(("连接正常：" if ok_all else "有问题：") + "；".join(lines),
+                        ok=ok_all)
+
+    def _show_app(self):
+        if self.pkg and self.app_name:
+            self.info["app"] = "%s（%s）" % (self.app_name, self.pkg)
+        else:
+            self.info["app"] = self.pkg or "-"
+        self._update_detail()
+
+    def _parse(self, line):
+        info = self.info
+        if line.startswith("[net] connected to server"):
+            self._set_state("connected", "已连接 · 正在采集", "")
+            self._update_detail()
+        elif line.startswith("[net] disconnected"):
+            self._set_state("retrying", "连接断开，正在重连…",
+                            "数据会先攒在本地 spool，恢复后自动补传")
+        elif line.startswith("[adb] device="):
+            m = re.search(r"device=(.+?) state=(\S+)", line)
+            if m:
+                info["device"] = m.group(1)
+                if m.group(2) != "device":
+                    self._set_state("error", "设备状态异常",
+                                    "%s state=%s" % (m.group(1), m.group(2)))
+                self._update_detail()
+        elif line.startswith("[adb] device resolution failed"):
+            self._set_state("error", "没有可用设备",
+                            "adb devices 为空；盒子请先 adb connect <ip>:5555")
+        elif line.startswith("[stat]"):
+            m = re.search(r"sent=(\d+) acked=(\d+) pending=(\d+) frame=(\S+)", line)
+            if m:
+                info["sent"] = int(m.group(1))
+                info["acked"] = int(m.group(2))
+                info["pending"] = int(m.group(3))
+                info["frame"] = m.group(4)
+                self._update_detail()
+        elif line.startswith("[fg] package ->"):
+            self.pkg = line.split("->", 1)[1].strip()
+            self.app_name = self.labels.get(self.pkg, "")
+            self._show_app()
+        elif line.startswith("[label] ") and " -> " in line and "cache=" not in line:
+            pkg, label = line[len("[label] "):].split(" -> ", 1)
+            pkg, label = pkg.strip(), label.strip()
+            if label and label != "(unresolved)":
+                self.labels[pkg] = label
+                if not self.pkg or self.pkg == pkg:
+                    self.pkg = pkg
+                    self.app_name = label
+                    self._show_app()
+        elif line.startswith("[ctrl] session="):
+            m = re.search(r"session=(\S+)", line)
+            if m:
+                info["session"] = m.group(1)
+                self._update_detail()
+        elif line.startswith("[spool] path="):
+            m = re.search(r"seq=(\d+)", line)
+            if m:
+                info["acked"] = int(m.group(1))
+                self._update_detail()
+
+    def _on_close(self):
+        from tkinter import messagebox
+        if self.proc is not None:
+            if not messagebox.askyesno("退出", "采集正在运行，确定要停止并退出吗？"):
+                return
+        self._closing = True
+        if self.proc is not None:
+            proc, self.proc = self.proc, None
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        self.root.destroy()
+
+
+def headless_check():
+    """Import-time + config sanity without opening a window (CI / dev)."""
+    cfg = load_config()
+    host, port, token = split_server(cfg["server"], DEFAULT_PORT, DEFAULT_TOKEN)
+    print("config ok: server=%s:%s token=%s device=%s"
+          % (host, port, token, cfg.get("device") or "(auto)"))
+    print("url rebuilt: %s" % build_url(host, port, token))
+    print("lan ip: %s" % lan_ip())
+    return 0
+
+
+def main():
+    if "--headless-check" in sys.argv:
+        return headless_check()
+    # One-shot self-update before the window opens (same rule as agent.py:
+    # never mid-run, never on mock, guarded against loops by PB_UPDATED).
+    try:
+        pre_cfg = load_config()
+        if not pre_cfg.get("mock", False) and pre_cfg.get("auto_update", True):
+            from update import check_and_update, reexec
+            if check_and_update(pre_cfg["server"]):
+                reexec()
+    except Exception:  # noqa: BLE001 - an update problem must not block the GUI
+        pass
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:  # noqa: BLE001 - non-Windows or old API
+        pass
+    try:
+        import tkinter as tk
+    except ImportError:
+        msg = ("这个 Python 没有 tkinter，无法打开窗口。\n\n"
+               "解决办法一：重装官方 Python，勾选「tcl/tk and IDLE」。\n"
+               "解决办法二：改用命令行模式，双击 start_console.bat。")
+        print(msg)
+        try:
+            from ctypes import windll
+            windll.user32.MessageBoxW(None, msg, "PerfBox 执行端", 0x10)
+        except Exception:  # noqa: BLE001 - best effort notice
+            pass
+        return 2
+    root = tk.Tk()
+    app = ExecutorApp(root)
+    if "--autostart" in sys.argv:
+        root.after(400, app.start)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

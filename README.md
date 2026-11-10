@@ -1,0 +1,337 @@
+# PerfBox · 本地安卓性能采集工具（MVP）
+
+面向 **Android 体感游戏 / youdoo box** 的局域网实时性能看板。
+
+```
+Android 设备 --(adb / WiFi)--> Windows 执行机 Agent --(WebSocket / LAN)--> 本机 Server --> 浏览器实时曲线
+```
+
+纯 Python 标准库，**两端都不需要 `pip install`**；看板用原生 Canvas 自绘，不依赖 CDN，断外网也能用。
+消息协议见 [protocol.md](protocol.md)。已通过 24/24 端到端自测（含双设备并行、断网补传、定向指令、错误采集、自动升级端点）。
+
+## 已实现
+
+- **多设备并行**：Server 按 device 分片，每台设备独立会话 / 样本 / 控制指令；看板顶部设备条点击切换，执行机部署包一键自检
+- 单设备 1 Hz 实时采集：FPS、Jank、帧间隔 p95/max、App CPU、整机 CPU、内存 PSS、可用内存、温度
+- 4 个独立异步 probe，各自持有一条长连 `adb shell`，慢命令不阻塞快命令
+- **错误采集与统计**：流式 logcat 抓取被测应用 + 系统关键 tag 的错误（Java 崩溃 / ANR / native 崩溃 / 应用 E 日志），按指纹聚类去重后落库；看板新增错误率曲线、错误 KPI 与「错误 Top」列表，`/api/errors` 出聚合报告
+- **执行端自动升级**：每次启动先与 Server 比对 agent/common 代码哈希，不一致自动下载覆盖并重启一次（只动 .py，不碰配置与数据），`config.json` 的 `auto_update: false` 可关
+- 本机 Server：会话管理、SQLite 落库、Viewer 广播、指令下行、CSV 导出
+- 实时看板：7 组曲线 + 数值卡、2/5/10 分钟窗口、场景打点、历史回放、断线自动重连与快照恢复
+- 断网不丢数据：本地 JSONL spool + `seq` 去重 + ack 清除 + 重连补传（样本与错误共用同一通道，崩溃记录也不丢）
+- 应用名映射：从 APK 的 `application label` 读中文游戏名，看板与会话列表显示「脑力训练营」而不是 `com.youdoo.yd1072`
+- `--mock` 模式：没有真机也能先把整条链路跑起来（mock 下同样合成崩溃 / ANR / 错误日志，可离线验证错误链路）
+
+## 目录结构
+
+```
+perfbox/
+├── common/ws.py             零依赖 RFC6455 帧编解码（Server / Agent 共用）
+├── common/version.py        agent/common 代码内容哈希（自升级比对，两端共用）
+├── server/
+│   ├── app.py               HTTP + WebSocket Hub + 会话管理 + 升级下发
+│   ├── storage.py           SQLite（sessions / samples / events / errors）
+│   ├── labels.json          应用名映射（运行时生成，重启不丢）
+│   ├── static/              看板 index.html + style.css + app.js
+│   └── start.bat            本机双击启动
+├── agent/
+│   ├── agent.py             主循环、上报、补传、指令处理
+│   ├── adb_shell.py         长连交互式 adb shell（Windows 兼容）
+│   ├── probes.py            Frame / CPU / Mem / Thermal / Mock probe
+│   ├── logprobe.py          流式 logcat 错误采集 + 指纹聚类 + 限流上报
+│   ├── apk_label.py         纯标准库 AXML + resources.arsc 解析，读 APK 应用名
+│   ├── update.py            执行端自升级客户端（哈希比对 / 下载 / 安全解压 / 重启）
+│   ├── gui.py               执行端窗口（tkinter）：状态灯、改服务端 IP、启停、日志
+│   ├── spool.py             本地 JSONL 缓冲
+│   ├── labels.json          应用名缓存 / 手工覆盖（运行时生成）
+│   ├── config.json         部署配置
+│   └── start.bat            执行机双击启动
+├── dist/executor/           一键部署包（tools/make_bundle.py 生成，整文件夹拷到执行机）
+└── tools/
+    ├── selftest.py          端到端自测（mock 模式，无需设备，24 项）
+    ├── viewer_check.py      对运行中的 Server 做看板侧校验（快照 / 设备条 / 切换 / 回放）
+    └── make_bundle.py       生成 dist/executor 部署包
+```
+
+## 三步跑起来
+
+### 0. 先跑自测（可选，约 25 秒）
+
+```bash
+cd perfbox
+python tools/selftest.py
+```
+
+会临时起一个 server + mock agent + viewer，验证实时推流、落库、CSV、打点、指令、断网补传、**双设备并行与定向指令、错误聚类上报与升级端点**。看到 `24/24 checks passed` 即环境没问题。
+
+### 1. 本机启动 Server
+
+```bash
+python server/app.py --port 8765 --token perfbox
+```
+
+或双击 `server/start.bat`。控制台会打印：
+
+```
+dashboard : http://127.0.0.1:8765/?token=perfbox
+agent url : ws://192.168.1.20:8765/ws?role=agent&token=perfbox
+```
+
+浏览器打开 dashboard。**Windows 防火墙首次运行要允许 Python 访问专用网络**；若执行机连不上，手动放行 TCP 8765。改了 `--token`，页面 URL 也要带 `?token=你的token`。
+
+### 2. 执行机部署（另一台 Windows PC）
+
+**推荐用部署包**：先在本机跑一次 `python tools/make_bundle.py`（会自动把 LAN IP 写进包内配置，并把本机 `adb.exe` 一起打进去），然后把 `dist/perfbox-executor.zip`（约 4 MB）拷到执行机解压，或直接拷 `dist/executor/` 整个文件夹。
+
+执行机上**只需要装 Python**，不用装 Android platform-tools（adb 已随包在 `bin\`）：
+
+1. 装 Python 3.8+，安装时勾选「Add python.exe to PATH」，官方包默认勾选的「tcl/tk and IDLE」保留（界面需要它）
+2. 双击 `check.bat` 做 4 项自检：TCP / HTTP 健康 / WebSocket token / adb 设备。全 PASS 再往下
+3. 双击 `start.bat`，弹出「PerfBox 执行端」窗口：
+   - 顶部大圆点即状态：灰=未启动、黄=启动中、绿=已连接正在采集、红=断开重连
+   - 「服务端配置」填 IP / 端口 / token 三项；也可以整段粘贴
+     `ws://192.168.1.20:8765/ws?role=agent&token=perfbox` 按回车自动拆分
+   - 「被测设备」留空=自动选 adb 第一台；WiFi 盒子填 `<盒子IP>:5555`
+   - 点「测试连接」三项全绿后点「启动采集」；配置自动写回 `agent/config.json`
+   - 「打开看板」直接在本机浏览器打开那台 Server 的看板
+4. 窗口变「已连接 · 正在采集」即成功；下方日志与真实控制台输出一致（`[net] connected`、`[stat] sent=… acked=…`），并同步写入 `agent/agent.log`
+5. 回到 Server 那台电脑的浏览器，顶部「被测设备」条会出现这台设备
+
+两个脚本都会先检测 `python` 是否在 PATH，缺了会给出明确提示而不是窗口一闪而过。TCP 不通时在本机（Server 侧）以管理员执行一次：
+`netsh advfirewall firewall add rule name="PerfBox 8765" dir=in action=allow protocol=TCP localport=8765`
+
+Python 缺 tkinter 或无图形环境时用 `start_console.bat`（纯控制台，功能等价）。
+
+config 关键项（正常用界面即可，不必手改；完整字段见 `dist/executor/agent/config.json` 与 README.txt）：
+
+```json
+{
+  "server": "ws://192.168.1.20:8765/ws?role=agent&token=perfbox",
+  "agent_id": "",
+  "adb_path": "adb",
+  "adb_connect": "192.168.20.91:5555",
+  "device": "192.168.20.91:5555",
+  "package": "",
+  "auto_package": true,
+  "layer": "",
+  "refresh_ns": 0,
+  "hz": 1,
+  "app_labels": true,
+  "label_cache": "labels.json",
+  "spool_path": "spool_{device}.jsonl"
+}
+```
+
+不用部署包、手工拷贝也可以：把 `agent/` 和 `common/` 两个文件夹**同级复制**过去（`agent.py` 依赖上一级的 `common/ws.py`），双击 `agent/start.bat` 同样出界面。
+
+`app_labels` 开启应用名解析（见下节），`label_cache` 是执行机上的缓存文件。
+
+`adb_path` 默认 `"adb"`：Agent 会**优先使用包内 `bin\adb.exe`**，包内没有才回退到 PATH 里的 adb；填绝对路径则强制用指定的那个。所以执行机不需要装 platform-tools，也不会和你机器上别的 adb 版本打架。
+
+`server` 必须填 Server 那台机器的 **LAN IP**，不要写 `127.0.0.1`（那指执行机自己）；Server 和 Agent 在同一台机器调试时才填 `127.0.0.1`。`device` 留空则自动选 `adb devices` 里第一台；`adb_connect` 非空会先执行 `adb connect`。`PERFBOX_AGENT_ID` 已默认取 `%COMPUTERNAME%`，多台执行机天然不冲突。
+
+内置的 HTTP 健康检查**已绕过系统代理**——执行机开着 Clash 之类的代理时，`http://192.168.x.x` 会被代理劫持返回 403/407，工具不受影响。
+
+`auto_package` 为 `true` 时每 3 秒自动跟随前台应用，并且**会随包名重新解析 FPS 渲染层**（盒子上游戏随时切换，这比填死包名省事），默认开启；测固定游戏时可设 `false` 并填死 `package`。命令行 `--package` 会自动关闭自动跟随。`refresh_ns` 为 `0` 表示自动读刷新周期。
+
+### 3. 连设备并启动
+
+yoodoo box 一般走网络 adb（执行机用包内 adb 即可，`cd` 到部署包目录）：
+
+```bash
+bin\adb.exe connect <盒子IP>:5555
+bin\adb.exe devices
+```
+
+若盒子还没开网络 ADB：用 USB 连一次执行 `adb tcpip 5555`，或在开发者选项里打开「网络 ADB 调试」。然后：
+
+```bash
+cd agent
+python agent.py --config config.json
+```
+
+或双击 `agent/start.bat`。没有真机时先验证链路：
+
+```bash
+python agent.py --config config.json --mock
+```
+
+### 4. 多设备 / 多执行机
+
+- **多台执行机各带一台设备**：每台拷一份 `dist/executor`，`agent_id` 默认取 `%COMPUTERNAME%` 不用改
+- **一台执行机带多台设备**：复制整个 executor 文件夹为多份，各自设置 `PERFBOX_DEVICE`（或 config 的 `device`）；spool 文件名已按设备名自动隔离（`spool_{device}.jsonl`）
+- Server 自动按 device 分片：独立会话、独立样本、独立控制指令；看板顶部「被测设备」条点击卡片切换
+- 所有控制指令（开始/停止/打点/改包名）只作用于当前选中的设备；`tools/viewer_check.py` 可随时验证看板侧链路
+- **离线设备自动收起**：Agent 断开后设备卡保留 10 分钟（显示灰色圆点，方便看它最后一帧数据），超时从设备条隐藏；历史会话仍在 `perfbox.db` 里，可从会话列表回放。Server 重启时从库里恢复的旧会话按「最后一条样本时间」算，不会因为恢复而假装在线
+
+## youdoo box / 体感游戏专项说明
+
+**实测机型**：`HP52S0-Youdoo`，Android 11（SDK 30），WiFi adb，前台 Unity 游戏 `com.youdoo.yd1038`。这台盒子上 `SurfaceFlinger --latency` 逐帧历史完整可用，所以 **FPS 主通道直接有效，不需要 V2 设备端 APK**。
+
+- **FPS 双通道**：主通道 `dumpsys SurfaceFlinger --latency '<layer>'` 读 128 帧环形缓冲，按「上次见到的最大时间戳」去重，只统计新增帧。Unity / Unreal 渲染到 SurfaceView，盒子上实测 `gfxinfo <pkg> framestats` **完全没有 PROFILEDATA**，只能覆盖普通 View 应用，因此仅作降级通道。连续 2 次读不到帧时降级，主通道恢复有帧自动切回。采集端日志 `frame=... layer=...` 显示当前帧源和层名。
+- **FPS 由帧时间戳本身算**：`(窗口帧数 - 1) ÷ (窗口首末帧时间戳差)`，而不是「轮询到的帧数 ÷ 本机耗时」。后者在 0.5 s 采样时少算一个采样周期，实测把 51 fps 虚报成 79 fps。
+- **层名必须加引号**：盒子层名形如 `SurfaceView - com.youdoo.yd1038/com.unity3d.player.UnityPlayerActivity#0`，含空格和 `#0`，不加引号会被 shell 拆成多个参数。`_latency_cmd` 已自动加单引号。
+- **层名自动探测顺序**：`SurfaceView` 且含当前包名 → 含当前包名 → 任意 `SurfaceView` → 无层（降级 gfxinfo）。会排除 `Bounds for -`、`Background for -`、`ActivityRecord`、`InputSink` 等容器层——它们的 latency 输出全是 `0 0 0`。`auto_package` 切游戏时自动重新解析并重置基线。查层名：
+  ```bash
+  adb -s <盒子IP>:5555 shell dumpsys SurfaceFlinger --list
+  ```
+- **绝对不要退回不带层名的 `--latency`**：盒子上它返回的是**全局 display vsync 网格**（恒定 60 帧），看起来有数实为假数据。解析不到可靠层时宁可走 gfxinfo 或显示 `N/A`。
+- **刷新率**：`refresh_ns` 默认 `0` = 从 latency 第一行自动读（盒子实测 `16683333` ns = 60 Hz）。若 HDMI 输出锁 30 Hz 填 `33333333`。Jank 阈值默认用窗口内帧间隔中位数自适应（clamp 8–66 ms），兼容 120 Hz / VRR 面板。
+- **温度**：优先 `dumpsys thermalservice` 的 `Current temperatures from HAL`，按传感器类型优选（battery / skin > SoC > GPU）。盒子无电池，`dumpsys battery` 报的是假的 `40`（= 4.0 °C），且 `thermal_zone*/temp` 根本读不到，只有 HAL 的 `soc_thermal` 可信（实测 52–58 °C）。兜底顺序：thermalservice → thermal_zone 中位数 → battery；都拿不到就 `N/A`。
+- **功耗 / 电量指标不做**：TV 盒子无电池，电流节点无意义，有意取舍。
+- 盒子通常可 `adb root`，V2 加 GPU probe（高通 `kgsl` / Mali sysfs）会比手机机型更容易。
+
+## 应用名映射（APK application label）
+
+盒子上游戏包名是 `com.youdoo.yd10xx` 这种编号，看板会额外显示从 APK 里读出的中文名。
+
+**读取方式**（零第三方依赖、不下载整包）：
+
+1. `pm path <pkg>` 拿 APK 路径，`adb exec-out unzip -p <apk> AndroidManifest.xml` 只取约 10 KB 的二进制 AXML，解析 `<application android:label>`。
+2. label 通常是资源引用（如 `0x7f040005`），再取 `resources.arsc` 查全局字符串池；多语言配置下优先选含中文的值。UTF-8 字符串池的长度顺序是「UTF-16 字符数 → UTF-8 字节数」，读反了会把中文名截成一个字。
+3. 结果缓存在执行机 `agent/labels.json`，Agent 连上时批量同步给 Server（`server/labels.json`），前台应用切换时再单条增量上报；Server 广播给所有看板，页面刷新或 Server 重启都不丢。
+
+实测解析结果：
+
+| 包名 | 应用名 |
+|---|---|
+| `com.youdoo.yd1072` | 脑力训练营 |
+| `com.youdoo.yd1038` | 奥特曼·体感超激斗 |
+| `com.youdoo.yd1071` | 太空沙狐球-Demo |
+| `com.youdoo.lobby` | 大厅 |
+| `com.youdoo.settings` | 系统设置 |
+
+单次解析 0.3–0.8 s（150 MB 的游戏 APK 也只传 manifest + arsc），在独立线程执行，不阻塞 1 Hz 采样；缓存命中不再读设备。看板顶部「应用」状态条、「应用包名」字段标签、历史会话下拉都会显示中文名，输入框仍保留包名（下发指令需要它）。
+
+**手工覆盖**：编辑执行机 `agent/labels.json` 的 `overrides`，重启 Agent 生效（优先于自动解析结果）：
+
+```json
+{
+  "version": 1,
+  "labels": { "com.youdoo.yd1072": "脑力训练营" },
+  "overrides": { "com.youdoo.yd9999": "我的压测包" }
+}
+```
+
+解析失败（设备没有 `/system/bin/unzip`、拆分包 APK、label 动态生成）时 `label` 为空，看板回退显示包名，不影响采集；关掉解析设 `"app_labels": false`。
+
+## 指标与口径
+
+| 指标 | 数据源 | 采样 | 口径 |
+|---|---|---|---|
+| `fps` | `SurfaceFlinger --latency '<layer>'` → 降级 `gfxinfo framestats` | 0.5 s 读 / 1.25 s 滑窗 | `(窗口帧数 - 1) ÷ 窗口首末帧时间戳差`，不用本机轮询耗时推算 |
+| `jank` | 同上 | 1 s | 帧间隔 > 阈值的帧数 ÷ 秒；阈值取 2 × 帧间隔中位数（显式配 `refresh_ns` 时按配置） |
+| `frame_p95_ms` / `frame_max_ms` | 同上 | 1 s | 窗口内帧间隔 p95 / 最大值 |
+| `cpu_app` | `/proc/<pid>/stat` | 1 s | Δ(utime+stime) 单核归一化，多核满载可 > 100% |
+| `cpu_total` | `/proc/stat` | 1 s | Δbusy ÷ Δtotal × 100 |
+| `mem_pss_mb` | `dumpsys meminfo <pkg>` | 3 s | TOTAL PSS (KB) ÷ 1024 |
+| `mem_avail_mb` | `/proc/meminfo` | 3 s | MemAvailable |
+| `temp_c` | `dumpsys thermalservice` HAL → `thermal_zone` → `battery` | 2 s | 按传感器类型优选（battery/skin > SoC > GPU）；无有效值显示 `N/A` |
+
+各 probe 独立节奏采集，reporter 每 1 s 取当前快照对齐到统一时间轴，所以慢指标（meminfo 可能 1–2 s）不会拖慢 FPS。
+
+## 错误采集与自动统计
+
+Agent 启动后额外开一条**流式 logcat 通道**（`agent/logprobe.py`，独立 shell，不影响 FPS/CPU probe），实时抓取：
+
+| 类别 | 来源 | 说明 |
+|---|---|---|
+| Java 崩溃 | `AndroidRuntime` 的 `FATAL EXCEPTION` + 完整栈 | 首次出现保留整栈，之后只计数 |
+| ANR | `ActivityManager` 的 `ANR in ...` | 卡死多数表现为 ANR 而非崩溃 |
+| native 崩溃 | `DEBUG` / `libc` / `tombstoned`（crash buffer） | `F/DEBUG: Fatal signal ...` |
+| 应用错误日志 | 被测进程 pid 的 `*:E`（可配 `*:W`） | pid 每 5 秒随 `pidof` 刷新，应用重启自动跟上 |
+| 系统关键行 | `lowmemorykiller` 杀进程、`ActivityManager` 死亡/强停 | 恰好发生在应用进程之外、但解释「游戏为什么死了」 |
+
+**指纹聚类**：异常类名 + 首帧（崩溃类）或 tag + 消息归一化（数字/十六进制地址替换为占位符）生成指纹；同指纹错误刷几百条也只占一条记录，`count` 累计。上报每 ~2 秒一批，与样本共用 spool/ack 通道——**断网期间发生的崩溃也不会丢**。原始错误行滚动写入 `agent/errors_raw.log`（2MB×2）供追溯。
+
+**看板**：错误率曲线（条/分钟，与 FPS/CPU 同时间轴）、「错误」KPI（本会话总条数）、「错误 Top」列表（按指纹聚类，显示级别与次数）。接口 `GET /api/errors?session=<id>` 返回 `total / summary / series`。
+
+**配置**（`agent/config.json`）：`log_capture`（默认 true）、`log_level`（`E` 或 `W`）、`log_keywords`（正则数组，命中即抓不看级别，如 `\[YD-ERR-`）、`log_raw_path`。
+
+## 执行端自动升级
+
+Server 是执行端代码的唯一权威。执行端每次启动（`start.bat`、GUI 或命令行）先做四步：
+
+1. `GET /api/version` 拿 Server 的 agent/common `.py` 内容哈希（`common/version.py`，md5 over 文件字节，无版本号要人维护）
+2. 与本地哈希不一致才 `GET /api/update`（zip 只含 `agent/*.py` 与 `common/*.py`）
+3. 安全解压覆盖（路径白名单 `^(agent|common)/[A-Za-z0-9_]+\.py$`），config/spool/labels/日志永不动
+4. `os.execv` 重启一次生效；`PB_UPDATED=1` 防循环，第二次不一致只记日志不升级
+
+升级下载同样走 `ProxyHandler({})` 绕过系统代理。日常发版流程：改完 Server 这边的 agent/common 代码 → 执行端下次启动自动跟上，不用再拷文件。`auto_update: false` 可关。
+
+## 断线不丢数据
+
+每条 sample 先写 `agent/spool_{device}.jsonl`（按设备隔离）再发送；Server 以 `(session, device, seq)` 唯一约束去重并回 `ack`；Agent 收到 ack 后原子重写 spool 删除已确认记录；重连时先发 `hello`，再把剩余记录全量重放。自测里 kill 掉 Server 3 秒再拉起，离线样本全部补回。`spool_{device}.jsonl.seq` 另外持久化最后发出的 seq，保证 Agent 重启后不会因 seq 归零被去重丢弃。
+
+## 真机校准记录（2026-11-10 · PKH110 / Android 17 / ColorOS）
+
+用一台 USB 直连的折叠屏手机实测。以下都是 mock 测不出来、只有真机才暴露的问题，已全部修进代码：
+
+| 真机现象 | 处理 |
+|---|---|
+| `SurfaceFlinger --latency` 只返回一行刷新周期（`8333333` = 120 Hz），**不再输出逐帧时间戳** | 增加 `gfxinfo framestats` 降级通道，按最大 `FrameTimelineVsyncId` 去重；主通道恢复有帧自动切回 |
+| 面板 120 Hz / VRR，latency 报的周期在 8.33 ms ↔ 16.67 ms 之间跳 | Jank 阈值改用窗口内帧间隔中位数自适应（clamp 8–66 ms）；显式配 `refresh_ns` 时以配置为准 |
+| `--list` 输出 `RequestedLayerState{...}` 而非层名 | 自动探测只接受纯层名行，否则退回设备默认层，避免把整行拼进 `--latency` 命令 |
+| `thermal_zone*/temp` 混着毫摄氏度 CPU 节点、0.1 °C 电流节点和虚拟 trip 点，取最大值得到假的 103 °C | 改用 `dumpsys battery` 的 `temperature / 10`（实测 36–38 °C）；thermal_zone 只作中位数兜底 |
+| Agent 重启后 spool 已清空导致 `seq` 从 0 重来，被服务端去重丢弃 | `spool_{device}.jsonl.seq` 持久化最后 seq，实测重启后 1..101 严格递增、无丢点 |
+
+另外新增 `auto_package`：每 3 秒跟随前台应用，实测自动从桌面切到 `com.ss.android.ugc.aweme`（抖音），CPU / PSS / 温度随之变化。
+
+**这台手机上 FPS 的含义要特别注意**：`--latency` 逐帧历史不可用，`gfxinfo framestats` 只统计应用 HWUI 的 View 帧，覆盖不了 SurfaceView 视频 / 游戏画面。抖音场景读到的 5–9 是 **UI 渲染帧率，不是画面帧率**。这是新版 Android 的行为差异，不是工具缺陷；后续在 yoodoo box（Android 11）上实测确认主通道完整可用，见下一节。
+
+## 真机校准记录（2026-11-10 · yoodoo box / Android 11）
+
+WiFi adb 连上 `192.168.20.91:5555`（`HP52S0-Youdoo`，Android 11 / SDK 30），前台 Unity 体感游戏 `com.youdoo.yd1038`。结论：**盒子上 FPS 主通道完全可用，手机侧对帧率的担忧不适用于盒子，V2 设备端 APK 不是拿真实游戏帧率的前提**。
+
+| 真机现象 | 处理 |
+|---|---|
+| `SurfaceFlinger --latency '<layer>'` 返回完整 129 行逐帧历史，刷新周期 `16683333` ns（60 Hz） | 主通道直接可用；`gfxinfo framestats` 对 Unity 游戏无 PROFILEDATA，只留作降级 |
+| 候选层名里混着 `Bounds for - ...`、`Background for -SurfaceView - ...`，这些层的 latency 全是 `0 0 0` | 自动探测优先 `SurfaceView - <pkg>`，显式排除容器层；Android 16+ 的 `RequestedLayerState{...}` 同样过滤 |
+| 层名含空格和 `#0`，直接拼命令会被 shell 拆坏 | `_latency_cmd` 自动加单引号 |
+| 不带层名的 `--latency` 返回**全局 display vsync 网格**，恒定 60 帧 | 解析不到可靠层时禁止用默认层，改走 gfxinfo 或 `N/A`，杜绝假曲线 |
+| 按「轮询到的帧数 ÷ 本机耗时」算 FPS，51 fps 被虚报成 79 fps | 改用设备帧时间戳窗口计算，实测稳定 51–60 fps |
+| `auto_package` 切游戏后仍读旧游戏的层 | 包名变化触发重新解析层名 + 重置基线 + `latency-clear` |
+| `dumpsys battery` 报 `temperature: 40`（假 4.0 °C，盒子无电池），`thermal_zone*/temp` 读不到 | 温度改走 `dumpsys thermalservice` HAL 的 `soc_thermal`，实测 52–58 °C |
+
+实测样本（游戏运行中）：`fps 58–60`、`jank 0–0.7`、`frame_p95_ms ≈ 16.8`、`cpu_app 120–143%`（单核归一化）、`cpu_total 38–45%`、`mem_pss_mb ≈ 920`、`temp_c 57.7 °C`；采集端 `sent/acked` 对齐、`probe_errors` 为空、`seq` 严格递增。
+
+### 跨机部署回归（2026-11-10 · 局域网实测）
+
+Server（WLAN `192.168.20.192`）+ Agent 连同一 WiFi 的盒子，`tools/make_bundle.py` 生成部署包后用 LAN IP 实测：
+
+| 验证项 | 结果 |
+|---|---|
+| `dist/executor/check_connectivity.py`（TCP / HTTP 健康 / WS token / adb） | 4/4 PASS |
+| Agent 重连自动恢复会话、补传 spool | seq 连续无丢失 |
+| 应用名批量同步（7 个缓存条目） | 看板显示「脑力训练营」等中文名 |
+| `tools/viewer_check.py`（快照 / 设备条 / select 切换 / 历史回放） | 10/10 PASS |
+| 无头浏览器渲染看板 | 设备卡片、6 组曲线、数值卡全部正常，无 N/A |
+
+发现并修复：早期 AXML 解析 bug 曾把截断的中文名写进标签缓存的**键**（如 `"脑力训": ""`），现已加包名格式校验（`valid_pkg`，两端都有），加载与合并时自动丢弃脏键。
+
+## 已知限制 / 下一步
+
+- **MVP 刻意用纯 adb、零侵入**。Android 11 盒子上主通道已验证可用；只有 Android 16+ 这类废弃 `--latency` 逐帧历史的设备才需要 V2 设备端 daemon（盒子能装 APK），用 `FrameTimeline` / `atrace gfx` 抓 SurfaceFlinger present 事件，同时用 `ActivityManager`、`Debug.MemoryInfo` 做进程级拆分；`build_probes()` 已做成可插拔入口。
+- `temp_c` 取 `thermalservice` 中按类型优选的一个传感器（手机偏电池温度，盒子是 SoC 温度），**不代表 CPU 逐核结温**；逐核温度留到 V2 做成可配 probe。
+- 时间同步是握手时的一次性 offset 校正；长时间运行若执行机时钟漂移，需要周期性重校正。
+- GPU 占用率 / 频率、电流功耗尚未实现：需要按芯片平台适配 sysfs 节点，做成可插拔 probe，拿不到就明确 `N/A`。
+- 多设备并行已支持（一台执行机可带多台设备：复制 executor 文件夹、各设 `PERFBOX_DEVICE`）；用例脚本化、基线回归告警放 V1/V3。
+- 只有 token 明文鉴权、没有 TLS，**仅用于可信局域网**。
+
+## 排障
+
+| 现象 | 排查 |
+|---|---|
+| Agent 一直 `disconnected` | IP / 端口 / token 是否一致；本机防火墙 8765；`telnet <本机IP> 8765` |
+| 页面有数值但 FPS 恒为 0 或 `N/A` | 看采集端日志 `frame=` 与 `layer=`：盒子正常应为 `frame=surfaceflinger layer=SurfaceView - ...`；出现 `NONE -> gfxinfo fallback` 说明层没解析到，用 `SurfaceFlinger --list` 查出来填 `layer`；Android 16+ 只能拿到 UI 帧口径 |
+| FPS 看着虚高（如 60 Hz 屏报 80+） | 确认跑的是最新版 `probes.py`；旧版按轮询耗时算 FPS 会少算一个采样周期 |
+| `cpu_app` 一直 `N/A` | 包名不对或应用没跑，`adb shell pidof <pkg>` 验证；开了 `auto_package` 时看日志 `[fg] package ->` 是否切对 |
+| `mem_pss_mb` 为 `N/A` | 该 ROM 的 `dumpsys meminfo` 格式差异，需调 `MemProbe` 的正则 |
+| 应用名只显示包名、没有中文 | 看采集端日志 `[label] ...`；设备需有 `/system/bin/unzip`；删掉 `agent/labels.json` 里对应条目可强制重新解析 |
+| `temp_c` 为 `N/A` | `dumpsys thermalservice` 无 HAL 温度且 thermal_zone / battery 也无有效值，属正常 |
+| 看板错误一直为 0 | 采集端日志应有 `[errlog] capture enabled`；真机看 `agent/errors_raw.log` 是否在增长（无 = 设备本身无 E 级日志）；确认 `log_capture` 未关、`log_level` 配置正确 |
+| 升级不生效 | 执行端日志找 `[upd]` 前缀：`server unreachable` 是连不上；`applied N files` 后必须有 `restarting`；`PB_UPDATED=1` 存在时本次启动不再二次升级 |
+| Windows 终端中文乱码 | 先执行 `chcp 65001` |
+| 温度明显不合理（如 4 °C 或 100 °C 以上） | 检查 `adb shell dumpsys thermalservice \| grep Temperature`；TV 盒子的 `dumpsys battery` 是模拟值，不要用 |
+| Windows 终端中文乱码 | 先执行 `chcp 65001` |
+| 想清空历史 | 删掉 `server/perfbox.db` 和 `agent/spool_*.jsonl(l.seq)`，重启两端；应用名映射想重置就删 `server/labels.json` |
