@@ -12,6 +12,7 @@ import json
 import shutil
 import socket
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -472,6 +473,16 @@ def main():
         if p.is_file():
             print("  %s" % p.relative_to(OUT))
     print("\nserver url in bundle: %s" % cfg["server"])
+
+    # Zip it up so an executor PC only has to copy one file. Use forward
+    # slashes inside the archive (unzip on any platform then yields the same
+    # tree) and keep no extra top folder, so extracting lands start.bat at root.
+    zpath = ROOT / "dist" / "perfbox-executor.zip"
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(OUT.rglob("*")):
+            if p.is_file():
+                zf.write(p, p.relative_to(OUT).as_posix())
+    print("zip ready: %s (%.2f MB)" % (zpath, zpath.stat().st_size / 1048576.0))
     return 0
 
 

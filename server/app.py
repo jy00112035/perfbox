@@ -36,13 +36,26 @@ STATIC = ROOT / "static"
 # The server is the source of truth for agent code: executors hash-compare
 # against this and pull /api/update. Content hash, no version numbers.
 CODE_ROOT = ROOT.parent
-AGENT_HASH = code_hash(CODE_ROOT / "agent", CODE_ROOT / "common")
 _UPDATE_ZIP = None
+_UPDATE_ZIP_HASH = None
+
+
+def agent_hash():
+    """Hash of the agent/common .py currently on disk.
+
+    Computed per request on purpose. The server normally keeps running while
+    agent code is being edited, so a startup-time snapshot either hides the
+    new code from executors forever or advertises a hash that can never match
+    what /api/update actually ships -- which makes every executor re-download
+    and restart once on every launch.
+    """
+    return code_hash(CODE_ROOT / "agent", CODE_ROOT / "common")
 
 
 def update_zip():
-    global _UPDATE_ZIP
-    if _UPDATE_ZIP is None:
+    global _UPDATE_ZIP, _UPDATE_ZIP_HASH
+    h = agent_hash()
+    if _UPDATE_ZIP is None or _UPDATE_ZIP_HASH != h:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             for folder, prefix in ((CODE_ROOT / "agent", "agent"),
@@ -50,6 +63,7 @@ def update_zip():
                 for p in sorted(Path(folder).glob("*.py")):
                     z.write(p, "%s/%s" % (prefix, p.name))
         _UPDATE_ZIP = buf.getvalue()
+        _UPDATE_ZIP_HASH = h
     return _UPDATE_ZIP
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -650,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
                         "series": self.hub.store.error_rate_series(sid)})
             return
         if p == "/api/version":
-            self._json({"hash": AGENT_HASH, "ts": time.time()})
+            self._json({"hash": agent_hash(), "ts": time.time()})
             return
         if p == "/api/update":
             self._send(update_zip(), "application/zip", 200,
@@ -726,7 +740,7 @@ def main():
     print("  dashboard : http://127.0.0.1:%d/?token=%s" % (args.port, args.token))
     print("  agent url : ws://%s:%d/ws?role=agent&token=%s" % (ip, args.port, args.token))
     print("             (put this exact url in config.json on EVERY executor PC)")
-    print("  agent code: %s (executors auto-update against this hash)" % AGENT_HASH)
+    print("  agent code: %s (executors auto-update against this hash)" % agent_hash())
     print("  database  : %s" % args.db)
     print("  firewall  : allow inbound TCP %d on this PC" % args.port)
     print("  devices   : %s" % (", ".join(d["device"] for d in srv.hub.devices_status())
