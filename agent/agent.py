@@ -22,12 +22,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from adb_shell import AdbShell, AdbShellError  # noqa: E402
-from apk_label import AppLabelResolver  # noqa: E402
+from apk_label import AppLabelResolver, valid_pkg  # noqa: E402
 from common.ws import WSClient  # noqa: E402
 from logprobe import build_log_capture  # noqa: E402
 from probes import METRIC_KEYS, Snapshot, build_probes  # noqa: E402
 from spool import Spool  # noqa: E402
-from update import check_and_update, reexec  # noqa: E402
+from update import check_and_update, local_code_hash, reexec  # noqa: E402
 
 
 def spool_path_for(raw, base, device):
@@ -98,8 +98,13 @@ class Agent:
         self.session_id = ""
         self.running = True
         self.pkg = cfg.get("package", "")
+        if self.pkg and not valid_pkg(self.pkg):
+            print("[warn] ignoring invalid package name in config: %r" % self.pkg)
+            self.pkg = ""
         self.device = cfg.get("device", "") or ("MOCK-DEVICE" if mock else "")
         self.agent_id = cfg.get("agent_id") or socket.gethostname()
+        # Reported in hello so the dashboard can flag executors running stale code.
+        self.code_hash = local_code_hash()
         self.time_offset = 0.0
         self.ws = None
         self.probes = []
@@ -114,6 +119,11 @@ class Agent:
     def _apply_pkg(self, pkg):
         """Propagate a package change to every consumer (probes + logcat).
         Caller must already hold self.lock; LogCapture has its own lock."""
+        # pkg is interpolated into adb shell commands by the probes, so a
+        # malformed value is a command-injection sink. Empty means "clear".
+        if pkg and not valid_pkg(pkg):
+            print("[warn] rejecting invalid package name: %r" % pkg)
+            return
         self.pkg = pkg
         for probe in self.probes:
             probe.set_pkg(pkg)
@@ -136,6 +146,7 @@ class Agent:
         client.send_json({
             "type": "hello", "agent_id": self.agent_id,
             "device": self.device, "pkg": self.pkg, "agent_time": time.time(),
+            "code_hash": self.code_hash,
         })
         if self.label_resolver and self.labels_enabled:
             known = self.label_resolver.all_labels()
@@ -178,6 +189,9 @@ class Agent:
             cmd = msg.get("cmd")
             if cmd == "pkg":
                 pkg = str(msg.get("pkg", ""))[:120]
+                if pkg and not valid_pkg(pkg):
+                    print("[ctrl] ignoring invalid package name: %r" % pkg)
+                    return
                 with self.lock:
                     self._apply_pkg(pkg)
                 print("[ctrl] package -> %s" % pkg)
@@ -379,6 +393,8 @@ def main():
     ap.add_argument("--package", help="target app package name")
     ap.add_argument("--hz", type=float, help="samples per second")
     ap.add_argument("--mock", action="store_true", help="no adb, synthetic curves")
+    ap.add_argument("--no-update", action="store_true",
+                    help="skip the startup self-update (debugging)")
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -402,7 +418,9 @@ def main():
     # Self-update once at startup: compare local code hash with the server's
     # and adopt the newer files before any capture work begins. Mock runs and
     # --no-update stay hermetic (the selftest server is a scratch instance).
-    if not (args.mock or cfg.get("mock", False)) and cfg.get("auto_update", True):
+    if (not args.no_update
+            and not (args.mock or cfg.get("mock", False))
+            and cfg.get("auto_update", True)):
         if check_and_update(cfg["server"]):
             reexec()
     Agent(cfg, mock=args.mock or bool(cfg.get("mock", False))).run()

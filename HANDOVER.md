@@ -1,6 +1,6 @@
 # PerfBox 交接文档（Agent 接手用）
 
-> 更新：2026-11-10 18:20 · 基线提交 `baeca50` · 作者会话：多设备 + 错误采集 + 自动升级收尾
+> 更新：2026-11-12 17:55 · 基线提交 `85b4530` · 作者会话：报错页口径与普通异常栈归并
 > 面向对象：**接管本项目的另一个 AI Agent**。读完这份就能独立改代码、部署、验证。
 > 更细的协议与真机校准记录在 `protocol.md` / `README.md`，本文不重复，只给「必须知道」和「别踩」。
 
@@ -19,7 +19,7 @@
 
 | 项 | 状态 |
 |---|---|
-| Server | **正在本机运行**，PID `25032`，监听 `0.0.0.0:8765`（`server/app.py --port 8765 --token perfbox`） |
+| Server | **正在本机运行**，PID `55348`，监听 `0.0.0.0:8765`（`server/app.py --port 8765 --token perfbox`） |
 | 看板 | http://127.0.0.1:8765/?token=perfbox |
 | 在线执行机① | `焦糖布叮` / 设备 `YDG01010000291`（USB 直连），会话 `20261110-164514-9eaa`，running |
 | 在线执行机② | `LAPTOP-TG7JLB86` / 设备 `192.168.20.170:5555`（WiFi adb），会话 `20261110-164633-351c`，running |
@@ -37,19 +37,20 @@
 |---|---|---|---|
 | `common/ws.py` | 239 | 手写 RFC6455 帧编解码 + `WSClient`（含线程收帧、ping/pong） | 协议层、重连、心跳。**不要引入 websockets 库** |
 | `common/version.py` | 20 | `code_hash()`：对 `agent/*.py` + `common/*.py` 做 md5 内容哈希 | 版本号机制的唯一实现处 |
-| `server/app.py` | 743 | HTTP 路由 + `/ws` 升级 + `Hub`（设备分片）+ `DeviceState` + 指令下行 | 新增接口、改看板数据、改聚合逻辑 |
-| `server/storage.py` | 250 | SQLite 建表与写入/查询：sessions / samples / events / **errors** | 加指标列、加查询 |
-| `server/static/*` | 829 | 看板：7 KPI + 6 组曲线 + 错误面板 + 设备卡（原生 JS，无框架、无 CDN） | 改 UI。**禁止外链资源**（内网离线） |
-| `agent/agent.py` | 412 | 主循环：hello/session、1 Hz 采样上报、seq/spool/ack、包名跟随、错误上报循环、启动自升级 | 采集调度、连接生命周期 |
+| `server/app.py` | 832 | HTTP 路由 + `/ws` 升级 + `Hub`（设备分片）+ `DeviceState` + 指令下行 + 保留期清理循环 | 新增接口、改看板数据、改聚合逻辑 |
+| `server/storage.py` | 285 | SQLite 建表与写入/查询：sessions / samples / events / **errors**；`purge_older_than(days)` / `vacuum()` | 加指标列、加查询 |
+| `server/static/*` | 1597 | 看板：7 KPI + 6 组曲线 + 内存分析 + 错误面板 + 设备卡（原生 JS，无框架、无 CDN） | 改 UI。**禁止外链资源**（内网离线） |
+| `agent/agent.py` | 430 | 主循环：hello/session、1 Hz 采样上报、seq/spool/ack、包名跟随、错误上报循环、启动自升级 | 采集调度、连接生命周期 |
 | `agent/probes.py` | 641 | Frame / Cpu / Mem / Thermal 四个探针，`build_probes()` 是**可插拔入口** | 加指标（GPU、功耗）从这里进 |
-| `agent/logprobe.py` | 334 | 流式 `adb logcat`、指纹归一化聚类、2 s 批量上报、原始日志滚动 2MB×2、mock 合成 | 错误采集规则、过滤噪音 |
+| `agent/logprobe.py` | 476 | 流式 `adb logcat`、普通异常栈归并、指纹归一化聚类、2 s 批量上报、原始日志滚动 2MB×2、mock 合成 | 错误采集规则、过滤噪音 |
+| `agent/crashkit.py` | 107 | 崩溃证据包：全量 logcat dump / meminfo / ANR traces / tombstone 打 zip 到 `agent/crashlogs/`（保留 20 个） | 证据包内容、保留策略 |
 | `agent/update.py` | 118 | 下 zip → 路径白名单解压 → `os.execv` 重启 | 升级流程 |
 | `agent/gui.py` | 736 | tkinter 界面：把 `agent.py` 当**子进程**跑，逐行解析日志得状态 | 界面改动。状态全靠日志正则，改日志格式要同步改这里 |
 | `agent/apk_label.py` | 281 | 解析 APK 的 `AndroidManifest.xml` + `resources.arsc` 取应用中文名 | 应用名显示 |
 | `agent/adb_shell.py` | — | 长连交互式 `adb shell`（省掉每次起进程的开销） | adb 交互性能 |
 | `agent/spool.py` | — | JSONL spool 读写、原子重写、seq 持久化 | 断线补传 |
 | `tools/make_bundle.py` | 479 | 生成 `dist/perfbox-executor.zip`：注入 LAN IP、打进 `bin/adb.exe`、写 `AGENT_PROMPT.md` | 改部署包内容 |
-| `tools/selftest.py` | 277 | **24 项**端到端自测（起真 server + mock agent + viewer） | 加断言。改完功能必须补一条 |
+| `tools/selftest.py` | 322 | **29 项**端到端自测（起真 server + mock agent + viewer） | 加断言。改完功能必须补一条 |
 | `tools/viewer_check.py` | 108 | 看板链路校验 10 项（快照/设备条/select 切换/回放） | 改前端后跑一遍 |
 
 `dist/`、`yd1072_20261109/`（145 MB 游戏 APK）、`tmp/`（截图）、`*.db`、`*.jsonl`、`*.log` 都已 **gitignore**，不要提交。`dist/` 由 `python tools/make_bundle.py` 重新生成。
@@ -68,7 +69,11 @@
 8. **所有本机 HTTP 请求走 `ProxyHandler({})`**。执行机开着 Clash 时 `http://192.168.x.x` 会被代理劫持返回 403/407（`probe_server`、`check_connectivity`、升级下载都这么写的）。
 9. **mock logcat 合成行必须带 `-v time` 时间戳头**，否则 `logprobe._LINE_RE` 全不匹配，自测看起来"采集正常但 0 错误"。
 10. **`logprobe._SYS_TAGS` 必须含 `ActivityManager`**——ANR 的唯一来源，删了抓不到 ANR。
-11. **`bat` 脚本必须 CRLF**；终端中文依赖 `chcp 65001`。
+11. **`libc` 只放行崩溃信号**（`_LIBC_CRASH_RE`：Fatal signal / SIGxxx）。它其余的行（`Access denied finding property`、`property too large`）是 TV 盒子 ROM 的 SELinux 噪声，曾在 11-11 把报错页刷成 21 条全噪声；如果放宽 libc 过滤会立刻复发。
+12. **崩溃证据包只增首次、只在本地**（`agent/crashkit.py`）：每种崩溃/ANR 指纹第一次出现才打包（`ev_state` 门闩），zip 落在 `agent/crashlogs/` 保留 20 个，**不上传**。错误记录多了一列 `evidence`（老库靠 `PRAGMA table_info` + `ALTER TABLE` 自动迁移），`app.py` 直播 `errors` 的行索引是 **插入了 evidence 后的偏移**（msg=r[8]、stack=r[9]、evidence=r[10]、count=r[11]）——改这条 INSERT 元组时务必同步两边。
+13. **`bat` 脚本必须 CRLF**；终端中文依赖 `chcp 65001`。
+14. **保留策略只删数据行，不删会话元数据**：`purge_older_than(days)` 按 `ts` 删 `samples/errors/events`，`sessions` 保留（过期会话在历史里仍可见，`load` 回 `archived: true` 让前端提示「仅保留会话记录」）。`VACUUM` **只在启动时**做；运行期 6 小时清理不 VACUUM（会锁库、拖慢写盘），删掉的页留给后续写入复用，文件大小稳定在峰值。`--keep-days 0` 关闭全部清理。
+15. **栈帧不算独立错误**。采集侧：普通应用异常头之后 1.5 秒内的 `at ...` / `Caused by:` / `Suppressed:` / `... n more` 归入同一条错误一起上报，孤立栈帧只写原始日志；指纹归一化只折叠「非标识符内」的数字，`f123` / `f456` 这类混淆类名不能被合并。展示侧：历史库里遗留的栈帧行从总数/排行里排除，渲染时按 TAG + pid、3 秒内归并到最近一条头部记录，只在明细里显示「另归并 N 行栈帧（未计入错误数）」。来源分类：`FATAL EXCEPTION` / `Fatal signal` 标「崩溃」，按 `Process:` 与被测包名判断系统/应用；其余按 TAG 分「系统」「应用」。
 
 ---
 
@@ -78,11 +83,11 @@
 # 工作目录
 cd C:/Users/Admin/WorkBuddy/2026-11-10-13-46-16/perfbox
 
-# 自测（约 25 秒，24 项，改完必跑）
+# 自测（约 25 秒，29 项，改完必跑）
 python tools/selftest.py
 
-# 启动 Server（当前已在跑，重启前先停 PID 25032）
-python server/app.py --port 8765 --token perfbox
+# 启动 Server（重启前先查端口占用，确认后再停现有进程）
+python server/app.py --port 8765 --token perfbox --keep-days 30
 
 # 生成执行机部署包（自动注入本机 LAN IP + 打包 adb.exe）
 python tools/make_bundle.py            # → dist/perfbox-executor.zip (~4 MB)
@@ -90,8 +95,8 @@ python tools/make_bundle.py            # → dist/perfbox-executor.zip (~4 MB)
 # 看板链路校验（需 Server 在跑）
 python tools/viewer_check.py
 
-# 单台设备手动采样（跳过服务端，本地打印）
-cd agent && python agent.py --no-server --device 192.168.20.91:5555 --package com.youdoo.yd1038
+# 单台设备手动采样（需 Server 已启动；调试时加 --no-update 跳过自升级）
+cd agent && python agent.py --server "ws://192.168.20.192:8765/ws?role=agent&token=perfbox" --device 192.168.20.91:5555 --package com.youdoo.yd1038
 
 # 执行机侧自检（部署包里）
 check.bat        # TCP / HTTP 健康 / WS token / adb 设备，4 项
@@ -113,7 +118,9 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 - `sessions(id PK, device, pkg, agent, started_at, updated_at, ended_at)`
 - `samples(…, ts, seq, fps, jank, frame_p95_ms, frame_max_ms, cpu_app, cpu_total, mem_pss_mb, mem_avail_mb, temp_c)`，`UNIQUE(session_id, device, seq)`
 - `events(id, session_id, ts, label, device)` — 场景打点
-- `errors(id, session_id, device, agent, ts, level, tag, pid, fingerprint, message, stack, count, rec_seq, item_idx)`，`UNIQUE(session_id, device, rec_seq, item_idx)`
+- `errors(id, session_id, device, agent, ts, level, tag, pid, fingerprint, message, stack, evidence, count, rec_seq, item_idx)`，`UNIQUE(session_id, device, rec_seq, item_idx)`
+
+默认保留 30 天（`--keep-days`），过期只删数据行、保留 `sessions` 元数据；启动时 purge + `VACUUM`，运行期每 6 小时 purge。
 
 **HTTP**：`/api/health` `/api/devices` `/api/sessions` `/api/labels` `/api/history?session=` `/api/errors?session=` `/api/csv?session=` `/api/version` `/api/update`
 **WS**：`/ws?role=agent|viewer&token=`
@@ -127,7 +134,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 6. 验证清单（改完照打勾）
 
-- [ ] `python tools/selftest.py` → `24/24 checks passed`
+- [ ] `python tools/selftest.py` → `29/29 checks passed`
 - [ ] `python tools/viewer_check.py` → 10/10 PASS
 - [ ] 无头截图看板：7 个 KPI、6 组曲线、错误面板、设备卡无 `N/A` 异常
 - [ ] 真机（盒子）：日志出现 `frame=surfaceflinger layer=SurfaceView - <pkg>`（出现 `NONE -> gfxinfo fallback` 说明层名没解析到）
@@ -186,7 +193,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 9. 协作约定
 
-- 改完功能**先跑 selftest**，加功能就加断言（24 项是基线，只增不减）。
+- 改完功能**先跑 selftest**，加功能就加断言（29 项是基线，只增不减）。
 - 前端**不引 CDN / 外部字体 / 图标库**，内网可能无外网。
 - 提交信息用中文、写清「改了什么 + 为什么」，一次提交一件事。
 - 用户偏好：**先分析再动手**，改动前说清楚影响范围；涉及多台真机的操作要说明需要他手动做什么。

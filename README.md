@@ -7,17 +7,17 @@ Android 设备 --(adb / WiFi)--> Windows 执行机 Agent --(WebSocket / LAN)--> 
 ```
 
 纯 Python 标准库，**两端都不需要 `pip install`**；看板用原生 Canvas 自绘，不依赖 CDN，断外网也能用。
-消息协议见 [protocol.md](protocol.md)。已通过 24/24 端到端自测（含双设备并行、断网补传、定向指令、错误采集、自动升级端点）。
+消息协议见 [protocol.md](protocol.md)。已通过 29/29 端到端自测（含双设备并行、断网补传、定向指令、错误采集、自动升级端点、数据保留清理）。
 
 ## 已实现
 
 - **多设备并行**：Server 按 device 分片，每台设备独立会话 / 样本 / 控制指令；看板顶部设备条点击切换，执行机部署包一键自检
 - 单设备 1 Hz 实时采集：FPS、Jank、帧间隔 p95/max、App CPU、整机 CPU、内存 PSS、可用内存、温度
 - 4 个独立异步 probe，各自持有一条长连 `adb shell`，慢命令不阻塞快命令
-- **错误采集与统计**：流式 logcat 抓取被测应用 + 系统关键 tag 的错误（Java 崩溃 / ANR / native 崩溃 / 应用 E 日志），按指纹聚类去重后落库；看板新增错误率曲线、错误 KPI 与「错误 Top」列表，`/api/errors` 出聚合报告
+- **错误采集与统计**：流式 logcat 抓取被测应用 + 系统关键 tag 的错误（Java 崩溃 / ANR / native 崩溃 / 应用 E 日志），按指纹聚类去重后落库；看板新增错误率曲线、错误 KPI 与「错误 Top」列表，报错趋势图悬停时显示跟随鼠标的时间游标（横轴直接标出对应时间），`/api/errors` 出聚合报告
 - **执行端自动升级**：每次启动先与 Server 比对 agent/common 代码哈希，不一致自动下载覆盖并重启一次（只动 .py，不碰配置与数据），`config.json` 的 `auto_update: false` 可关
 - 本机 Server：会话管理、SQLite 落库、Viewer 广播、指令下行、CSV 导出
-- 实时看板：7 组曲线 + 数值卡、2/5/10 分钟窗口、场景打点、历史回放、断线自动重连与快照恢复
+- 实时看板：7 组曲线 + 数值卡、2/5/10 分钟窗口、场景打点、历史回放、断线自动重连与快照恢复；性能页内置「内存分析」——打点区间 PSS 阶差（同一场景再次到达应回到上次水准，抬高标「未回落」）+ 会话级斜率提示（疑似缓慢泄漏 / 无明显趋势 / 整体回落）
 - 断网不丢数据：本地 JSONL spool + `seq` 去重 + ack 清除 + 重连补传（样本与错误共用同一通道，崩溃记录也不丢）
 - 应用名映射：从 APK 的 `application label` 读中文游戏名，看板与会话列表显示「脑力训练营」而不是 `com.youdoo.yd1072`
 - `--mock` 模式：没有真机也能先把整条链路跑起来（mock 下同样合成崩溃 / ANR / 错误日志，可离线验证错误链路）
@@ -48,7 +48,7 @@ perfbox/
 │   └── start.bat            执行机双击启动
 ├── dist/executor/           一键部署包（tools/make_bundle.py 生成，整文件夹拷到执行机）
 └── tools/
-    ├── selftest.py          端到端自测（mock 模式，无需设备，24 项）
+    ├── selftest.py          端到端自测（mock 模式，无需设备，29 项）
     ├── viewer_check.py      对运行中的 Server 做看板侧校验（快照 / 设备条 / 切换 / 回放）
     └── make_bundle.py       生成 dist/executor 部署包
 ```
@@ -62,7 +62,7 @@ cd perfbox
 python tools/selftest.py
 ```
 
-会临时起一个 server + mock agent + viewer，验证实时推流、落库、CSV、打点、指令、断网补传、**双设备并行与定向指令、错误聚类上报与升级端点**。看到 `24/24 checks passed` 即环境没问题。
+会临时起一个 server + mock agent + viewer，验证实时推流、落库、CSV、打点、指令、断网补传、**双设备并行与定向指令、错误聚类上报与升级端点、保留期清理**。看到 `29/29 checks passed` 即环境没问题。
 
 ### 1. 本机启动 Server
 
@@ -78,6 +78,22 @@ agent url : ws://192.168.1.20:8765/ws?role=agent&token=perfbox
 ```
 
 浏览器打开 dashboard。**Windows 防火墙首次运行要允许 Python 访问专用网络**；若执行机连不上，手动放行 TCP 8765。改了 `--token`，页面 URL 也要带 `?token=你的token`。
+
+### 数据保留（磁盘不会无限涨）
+
+`perfbox.db` 默认只保留 **30 天**的样本 / 错误 / 事件：
+
+```bash
+python server/app.py --port 8765 --token perfbox --keep-days 30   # 默认值，可省略
+python server/app.py --port 8765 --token perfbox --keep-days 0    # 关闭清理，永久保留
+```
+
+- **启动时**先删一次过期数据，随后 `VACUUM` 把文件真正缩回去（控制台会打印 `retention : keep 30 days (startup purge removed N rows)`）
+- **运行中**每 6 小时再清一次，但**不做 VACUUM**：SQLite 删行只把页放回空闲表，后续写入复用这些页，文件大小会稳定在峰值附近，不会随运行时间继续涨
+- 只删 `samples` / `errors` / `events`；`sessions` 元数据（设备、包名、起止时间）保留，所以过期会话仍出现在历史列表里，只是打开后提示「该会话数据已超出 N 天保留期，仅保留会话记录」
+
+容量参考：单设备约 1200 条样本/小时 ≈ 0.3 MB/小时 ≈ 7 MB/天，两台设备按 30 天保留约 **400 MB** 量级；执行机侧文件都是硬上限（spool 2 万条、`errors_raw.log` 2 MB×2、`agent.log` 2 MB、`crashlogs/` 20 个 zip）。
+
 
 ### 2. 执行机部署（另一台 Windows PC）
 
@@ -238,13 +254,19 @@ Agent 启动后额外开一条**流式 logcat 通道**（`agent/logprobe.py`，�
 |---|---|---|
 | Java 崩溃 | `AndroidRuntime` 的 `FATAL EXCEPTION` + 完整栈 | 首次出现保留整栈，之后只计数 |
 | ANR | `ActivityManager` 的 `ANR in ...` | 卡死多数表现为 ANR 而非崩溃 |
-| native 崩溃 | `DEBUG` / `libc` / `tombstoned`（crash buffer） | `F/DEBUG: Fatal signal ...` |
-| 应用错误日志 | 被测进程 pid 的 `*:E`（可配 `*:W`） | pid 每 5 秒随 `pidof` 刷新，应用重启自动跟上 |
+| native 崩溃 | `DEBUG` / `libc` / `tombstoned`（crash buffer） | `F/DEBUG: Fatal signal ...`；`libc` 仅保留崩溃信号（`Fatal signal` / `SIGxxx`），其余（`Access denied finding property` 等 ROM 噪声）丢弃 |
+| 应用错误日志 | 被测进程 pid 的 `*:E`（可配 `*:W`） | pid 每 5 秒随 `pidof` 刷新，应用重启自动跟上；普通异常（`XxxException: ...`）会连同后续 `at ...` / `Caused by:` 栈帧合成一条上报 |
 | 系统关键行 | `lowmemorykiller` 杀进程、`ActivityManager` 死亡/强停 | 恰好发生在应用进程之外、但解释「游戏为什么死了」 |
 
-**指纹聚类**：异常类名 + 首帧（崩溃类）或 tag + 消息归一化（数字/十六进制地址替换为占位符）生成指纹；同指纹错误刷几百条也只占一条记录，`count` 累计。上报每 ~2 秒一批，与样本共用 spool/ack 通道——**断网期间发生的崩溃也不会丢**。原始错误行滚动写入 `agent/errors_raw.log`（2MB×2）供追溯。
+**指纹聚类**：异常类名 + 首帧（崩溃类）或 tag + 消息归一化生成指纹；同指纹错误刷几百条也只占一条记录，`count` 累计。归一化只折叠**不属于标识符**的数字/地址（`f123` 与 `f456` 保持两个指纹），行号、PID、十六进制地址统一成占位符。上报每 ~2 秒一批，与样本共用 spool/ack 通道——**断网期间发生的崩溃也不会丢**。原始错误行滚动写入 `agent/errors_raw.log`（2MB×2）供追溯。
 
-**看板**：错误率曲线（条/分钟，与 FPS/CPU 同时间轴）、「错误」KPI（本会话总条数）、「错误 Top」列表（按指纹聚类，显示级别与次数）。接口 `GET /api/errors?session=<id>` 返回 `total / summary / series`。
+普通应用异常同样保留栈：异常头之后的 `at ...` / `Caused by:` / `Suppressed:` / `... n more` 在 1.5 秒内归入同一条错误（去重指纹优先取首个业务包帧，如 `com.` / `org.`）；没有头部可挂的孤立栈帧只写原始日志、不上报，避免把一条异常拆成几十条“错误”。
+
+**看板**：报错页与性能页分 Tab。报错页含 KPI（总数/指纹数/最近 5 分钟速率/最高频 TAG）、「报错趋势」（每个 TAG 一条曲线，横轴覆盖整个会话，按跨度自动聚合粒度，悬停显示时间游标）、「指纹排行」（按条数取前 8，点击筛选明细）、「错误明细」（点击展开堆栈，含崩溃证据包文件名；跨天时间带日期）。总数与排行**不把栈帧当独立错误**：历史库里的 `at ...` 行会在渲染时按 TAG + pid、3 秒内归并到最近一条头部记录，明细里注明「另归并 N 行栈帧（未计入错误数）」。来源分三类：`FATAL EXCEPTION` / `Fatal signal` 显示「崩溃」（按 `Process:` 与被测包名区分系统/应用），其余按 TAG 分「系统」「应用」。接口 `GET /api/errors?session=<id>` 返回 `total / summary / series`。
+
+**崩溃证据包**（`agent/crashkit.py`）：每种崩溃 / ANR 指纹**首次出现**时，Agent 立即从设备抓一份现场快照并打包到 `agent/crashlogs/<时间>_<类型>_<指纹>.zip`（保留最近 20 个）：全量 `logcat -d -v time`（所有级别、所有进程，live 流按级别/范围过滤掉的就是这里的全部上下文）、崩溃后 `dumpsys meminfo`、最新 `/data/anr` traces、最新 tombstone。文件名随错误记录入库，看板错误明细里直接显示；证据包只在执行机本地，不上传。
+
+**看板**：报错页与性能页分 Tab。报错页含 KPI（总数/指纹数/最近 5 分钟速率/最高频 TAG）、「报错趋势」（每个 TAG 一条曲线，横轴覆盖整个会话，按跨度自动聚合粒度）、「指纹排行」（按条数取前 8，点击筛选明细）、「错误明细」（点击展开堆栈，含崩溃证据包文件名；跨天时间带日期）。接口 `GET /api/errors?session=<id>` 返回 `total / summary / series`。
 
 **配置**（`agent/config.json`）：`log_capture`（默认 true）、`log_level`（`E` 或 `W`）、`log_keywords`（正则数组，命中即抓不看级别，如 `\[YD-ERR-`）、`log_raw_path`。
 
@@ -335,3 +357,4 @@ Server（WLAN `192.168.20.192`）+ Agent 连同一 WiFi 的盒子，`tools/make_
 | 温度明显不合理（如 4 °C 或 100 °C 以上） | 检查 `adb shell dumpsys thermalservice \| grep Temperature`；TV 盒子的 `dumpsys battery` 是模拟值，不要用 |
 | Windows 终端中文乱码 | 先执行 `chcp 65001` |
 | 想清空历史 | 删掉 `server/perfbox.db` 和 `agent/spool_*.jsonl(l.seq)`，重启两端；应用名映射想重置就删 `server/labels.json` |
+| `perfbox.db` 太大 | 默认 30 天保留，启动时删旧数据并 `VACUUM`；想更短用 `--keep-days 7` 重启。运行期清理由 6 小时周期任务完成，文件大小停在峰值附近属正常（空闲页会复用） |

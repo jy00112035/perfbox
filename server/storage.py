@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS errors (
     ts REAL NOT NULL,
     level TEXT, tag TEXT, pid INTEGER,
     fingerprint TEXT NOT NULL,
-    message TEXT, stack TEXT,
+    message TEXT, stack TEXT, evidence TEXT,
     count INTEGER NOT NULL DEFAULT 1,
     rec_seq INTEGER NOT NULL, item_idx INTEGER NOT NULL,
     UNIQUE(session_id, device, rec_seq, item_idx)
@@ -59,10 +59,15 @@ def iso(ts):
 class Store:
     def __init__(self, path):
         self.lock = threading.RLock()
+        self.keep_days = 0  # retention window; 0 = disabled (set by app.py)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock:
             self.db.executescript(SCHEMA)
+            # errors.evidence was added after first deploy; older DBs need it
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(errors)")}
+            if "evidence" not in cols:
+                self.db.execute("ALTER TABLE errors ADD COLUMN evidence TEXT")
             self.db.commit()
 
     def create_session(self, session_id, device="", pkg="", agent=""):
@@ -146,6 +151,33 @@ class Store:
             self.db.commit()
             return cur.lastrowid
 
+    # ---- retention ---------------------------------------------------------
+    def purge_older_than(self, days):
+        """Drop time-series rows past the retention window.
+
+        Sessions survive as metadata so the history list still shows the run;
+        only the 3 s sample rows, errors and scene marks are removed. Returns
+        the number of deleted rows (0 when disabled with days <= 0).
+        """
+        if not days or days <= 0:
+            return 0
+        cutoff = time.time() - float(days) * 86400
+        deleted = 0
+        with self.lock:
+            for table in ("samples", "errors", "events"):
+                cur = self.db.execute("DELETE FROM %s WHERE ts < ?" % table, (cutoff,))
+                if cur.rowcount and cur.rowcount > 0:
+                    deleted += cur.rowcount
+            self.db.commit()
+        return deleted
+
+    def vacuum(self):
+        """Reclaim the pages the deletes freed; SQLite never shrinks itself.
+        Caller must not hold the lock's transaction state (VACUUM cannot run
+        inside a transaction)."""
+        with self.lock:
+            self.db.execute("VACUUM")
+
     # ---- logcat error rows -------------------------------------------------
     def insert_errors(self, session_id, device, agent, rec_seq, items):
         """Idempotent insert: a spool replay after a reconnect carries the
@@ -157,6 +189,7 @@ class Store:
                 str(it.get("level") or "E")[:1], str(it.get("tag") or "")[:40],
                 int(it.get("pid") or 0), str(it.get("fp") or "")[:80],
                 str(it.get("msg") or "")[:400], str(it.get("stack") or "")[:4000],
+                str(it.get("evidence") or "")[:120],
                 max(1, int(it.get("count") or 1)), int(rec_seq), idx,
             ))
         added = []
@@ -165,8 +198,8 @@ class Store:
                 cur = self.db.execute(
                     "INSERT OR IGNORE INTO errors"
                     "(session_id,device,agent,ts,level,tag,pid,fingerprint,"
-                    "message,stack,count,rec_seq,item_idx) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                    "message,stack,evidence,count,rec_seq,item_idx) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
                 if cur.rowcount:
                     added.append(row)
             self.db.commit()
@@ -176,7 +209,7 @@ class Store:
         """Flattened rows for replay / viewer snapshots (stacks trimmed)."""
         with self.lock:
             rows = self.db.execute(
-                "SELECT ts,level,tag,pid,fingerprint,message,stack,count "
+                "SELECT ts,level,tag,pid,fingerprint,message,stack,count,evidence "
                 "FROM errors WHERE session_id=? ORDER BY ts DESC LIMIT ?",
                 (session_id, limit)).fetchall()
         items = []
@@ -185,13 +218,15 @@ class Store:
             items.append({"ts": r["ts"], "level": r["level"], "tag": r["tag"],
                           "pid": r["pid"], "fp": r["fingerprint"],
                           "msg": r["message"], "count": r["count"],
-                          "stack": "\n".join(stack[:15])})
+                          "stack": "\n".join(stack[:15]),
+                          "evidence": r["evidence"] or ""})
         return items
 
     def error_summary(self, session_id, limit=100):
         with self.lock:
             rows = self.db.execute(
                 "SELECT fingerprint, level, tag, message, MAX(stack) AS stack, "
+                "MAX(NULLIF(evidence,'')) AS evidence, "
                 "SUM(count) AS count, MIN(ts) AS first_ts, MAX(ts) AS last_ts, "
                 "COUNT(*) AS batches "
                 "FROM errors WHERE session_id=? "
@@ -224,7 +259,7 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def history(self, session_id, limit=1800):
+    def history(self, session_id, limit=3600):
         with self.lock:
             rows = self.db.execute(
                 "SELECT * FROM samples WHERE session_id=? ORDER BY ts DESC LIMIT ?",

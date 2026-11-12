@@ -26,11 +26,36 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+
+def terminate_tree(proc):
+    """Stop the agent process and any children it spawned.
+
+    The self-updater re-execs via os.execv, which on Windows runs the new code
+    as a child of the original Popen wrapper. A plain terminate() then kills
+    only that wrapper and orphans the real agent, so the next start would run
+    two agents against the same spool. taskkill /T walks the whole tree.
+    """
+    if proc is None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            proc.terminate()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CONFIG_PATH = HERE / "config.json"
 LOG_PATH = HERE / "agent.log"
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(HERE))
+from update import local_code_hash  # noqa: E402  (agent dir on sys.path above)
 
 DEFAULT_PORT = 8765
 DEFAULT_TOKEN = "perfbox"
@@ -129,6 +154,17 @@ def python_exe():
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def server_version(host, port, timeout=3):
+    """The server computes /api/version per request from its own agent code,
+    so this reflects the code the executor *should* be running."""
+    try:
+        with _NO_PROXY.open("http://%s:%s/api/version" % (host, port),
+                            timeout=timeout) as resp:
+            return str((json.load(resp) or {}).get("hash") or "")
+    except Exception:
+        return ""
+
+
 def probe_server(host, port, token):
     """Same three checks as check_connectivity.py, for the GUI button."""
     results = []
@@ -222,6 +258,7 @@ class ExecutorApp:
                         "填好服务端地址后点「启动采集」；本机 IP %s" % lan_ip())
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(120, self._pump)
+        root.after(300, self._refresh_version)
 
     # ---- layout ---------------------------------------------------------
     def _build(self):
@@ -237,6 +274,9 @@ class ExecutorApp:
                   font=("Microsoft YaHei UI", 14, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Label(head, text="Android 性能采集 · 数据回传到本机 Server 的看板",
                   style="Hint.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 0))
+        self.lbl_ver = ttk.Label(head, text="版本 …", style="Hint.TLabel",
+                                 anchor="e", justify="right")
+        self.lbl_ver.grid(row=0, column=1, rowspan=2, sticky="ne")
 
         card = ttk.LabelFrame(root, text="运行状态", style="Card.TLabelframe")
         card.grid(row=1, column=0, sticky="ew", padx=14, pady=(8, 6))
@@ -483,6 +523,8 @@ class ExecutorApp:
         self._set_state("starting", "正在启动…", "连接 %s" % cfg["server"])
         threading.Thread(target=self._reader, args=(self.proc,),
                          daemon=True).start()
+        # agent 在子进程启动时会自升级（execv 重启），几秒后重算版本号
+        self.root.after(6000, self._refresh_version)
 
     def _reader(self, proc):
         try:
@@ -500,8 +542,8 @@ class ExecutorApp:
         self._log("[sys] 停止采集")
 
         def reap():
+            terminate_tree(proc)
             try:
-                proc.terminate()
                 proc.wait(timeout=3)
             except (subprocess.TimeoutExpired, OSError):
                 try:
@@ -590,6 +632,8 @@ class ExecutorApp:
                         self._on_exit(item[1])
                     elif item[0] == "__test__":
                         self._show_test(item[1])
+                    elif item[0] == "__ver__":
+                        self._on_ver(item[1])
                     continue
                 self._log(item)
                 self._parse(item)
@@ -597,6 +641,44 @@ class ExecutorApp:
             pass
         if not self._closing:
             self.root.after(120, self._pump)
+
+    def _refresh_version(self):
+        """Compare local code hash with the server's, off the Tk thread.
+
+        The agent self-updates only at process start, so this tells the
+        operator whether the next 启动采集 will upgrade (hash mismatch) or
+        already runs the latest code."""
+        host = (self.var_host.get() or "").strip()
+        try:
+            port = int(self.var_port.get() or DEFAULT_PORT)
+        except ValueError:
+            port = DEFAULT_PORT
+
+        def job():
+            try:
+                local = local_code_hash()
+            except Exception:
+                local = ""
+            srv = server_version(host, port) if host else ""
+            if not local:
+                text = "版本未知"
+            elif srv and srv != local:
+                text = "本机 v%s · 服务端 v%s（下次启动采集时自动升级）" % (
+                    local[:8], srv[:8])
+            elif srv:
+                text = "v%s · 与服务端一致" % local[:8]
+            else:
+                text = "v%s" % local[:8]
+            if not self._closing:
+                self.queue.put(("__ver__", text))
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _on_ver(self, text):
+        if self.lbl_ver is not None:
+            self.lbl_ver.config(text=text)
+        if not self._closing:
+            self.root.after(60000, self._refresh_version)
 
     def _show_test(self, results):
         lines = []
@@ -675,10 +757,7 @@ class ExecutorApp:
         self._closing = True
         if self.proc is not None:
             proc, self.proc = self.proc, None
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            terminate_tree(proc)
         self.root.destroy()
 
 

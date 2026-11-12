@@ -11,6 +11,7 @@ import os
 import socket
 import struct
 import threading
+import time
 from urllib.parse import urlparse
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -93,6 +94,7 @@ class WSConnection:
         self.mask = mask
         self.lock = threading.Lock()
         self.alive = True
+        self.last_rx = time.time()  # updated on every frame, for heartbeat
 
     def _send(self, opcode, payload):
         frame = build_frame(opcode, payload, mask=self.mask)
@@ -111,11 +113,15 @@ class WSConnection:
     def send_pong(self, payload=b""):
         self._send(OP_PONG, payload)
 
+    def send_ping(self, payload=b""):
+        self._send(OP_PING, payload)
+
     def recv_loop(self, on_message):
         """Block until the peer closes. on_message receives a decoded dict."""
         try:
             while self.alive:
                 opcode, payload = read_frame(self.reader)
+                self.last_rx = time.time()
                 if opcode == OP_TEXT:
                     try:
                         msg = json.loads(payload.decode("utf-8"))
@@ -159,6 +165,9 @@ class WSClient:
         self.reader = None
         self.last_error = ""
         self._stop = threading.Event()
+        self.ping_interval = 15.0
+        self.ping_timeout = 45.0
+        self._hb_stop = None
 
     def _connect(self):
         u = urlparse(self.url)
@@ -217,6 +226,27 @@ class WSClient:
         if self.on_message:
             self.on_message(self, msg)
 
+    def _start_heartbeat(self):
+        """Ping the peer regularly and force a reconnect when it goes silent.
+
+        Without this a half-open TCP connection (Wi-Fi drop, box power-off)
+        only surfaces when the OS notices, which can take minutes.
+        """
+        stop = threading.Event()
+        self._hb_stop = stop
+        conn = self.conn
+
+        def beat():
+            while not stop.wait(self.ping_interval):
+                if not conn.alive:
+                    return
+                if time.time() - conn.last_rx > self.ping_timeout:
+                    conn.close()
+                    return
+                conn.send_ping()
+
+        threading.Thread(target=beat, daemon=True).start()
+
     def run(self, retry=2.0):
         while not self._stop.is_set():
             try:
@@ -224,10 +254,14 @@ class WSClient:
                 self.last_error = ""
                 if self.on_open:
                     self.on_open(self)
+                self._start_heartbeat()
                 self.conn.recv_loop(self._dispatch)
             except (WSError, OSError) as exc:
                 self.last_error = str(exc)
             finally:
+                if self._hb_stop:
+                    self._hb_stop.set()
+                    self._hb_stop = None
                 if self.on_close:
                     self.on_close(self)
                 self._cleanup()

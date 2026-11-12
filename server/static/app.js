@@ -14,16 +14,17 @@
     cpu: { series: [{ key: "cpu_app", color: "#0d9488" },
                     { key: "cpu_total", color: "#94a3b8" }], min: 0, floorMax: 100 },
     mem: { series: [{ key: "mem_pss_mb", color: "#16a34a" },
-                    { key: "mem_avail_mb", color: "#94a3b8" }], min: 0, floorMax: 100 },
-    temp: { series: [{ key: "temp_c", color: "#dc2626" }], min: 0, floorMax: 60 },
-    errors: { series: [{ key: "err_rate", color: "#dc2626" }], min: 0, floorMax: 5 }
+                    { key: "mem_avail_mb", color: "#94a3b8" }],
+           min: 0, fitMin: true, fitSpan: 40, floorMax: 100 },
+    temp: { series: [{ key: "temp_c", color: "#dc2626" }], min: 0, floorMax: 60 }
   };
 
   const state = {
     ws: null, samples: [], events: [], errors: [], session: "", running: true,
     device: "", pkg: "", labels: {}, agentOnline: false, connected: false,
-    windowSec: 300, replay: false,
-    devices: [], deviceStats: {}
+    windowSec: 300, replay: false, archived: false, keepDays: 30,
+    devices: [], deviceStats: {},
+    tab: "perf", expandedErr: new Set(), errGroups: [], errSig: "", errFilter: ""
   };
 
   function getVal(sample, key) {
@@ -38,6 +39,20 @@
   function fmtTime(ts) {
     const d = new Date(ts * 1000);
     return d.toTimeString().slice(0, 8);
+  }
+
+  function fmtDateTime(ts) {
+    const d = new Date(ts * 1000);
+    const p = (n) => (n < 10 ? "0" : "") + n;
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + d.toTimeString().slice(0, 8);
+  }
+
+  // 列表列：当天只显示时分秒，跨天必须带月-日，否则昨天的记录看起来像"未来时间"
+  function fmtListTime(ts) {
+    const d = new Date(ts * 1000);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) return d.toTimeString().slice(0, 8);
+    return fmtDateTime(ts).slice(0, 11);
   }
 
   function appName(pkg) {
@@ -102,10 +117,17 @@
       const app = (d.pkg && (state.labels[d.pkg] || d.pkg)) || "—";
       const active = d.device === state.device ? " active" : "";
       const dot = d.agent_online ? " on" : "";
+      const hash = d.code_hash || "";
+      const stale = hash && d.server_hash && hash !== d.server_hash;
+      const hashTip = hash
+        ? "agent " + hash + " / 服务端 " + (d.server_hash || "")
+        : "agent 未上报版本（旧版）";
       return '<button type="button" class="device-card' + active +
         '" data-device="' + escapeHtml(d.device) + '">' +
         '<div class="dc-head"><span class="dc-dot' + dot + '"></span>' +
-        '<span class="dc-name">' + escapeHtml(d.device) + '</span></div>' +
+        '<span class="dc-name">' + escapeHtml(d.device) + '</span>' +
+        '<span class="dc-ver' + (stale ? " stale" : "") + '" title="' + escapeHtml(hashTip) + '">' +
+        (hash ? "v" + escapeHtml(hash.slice(0, 8)) : "v?") + '</span></div>' +
         '<div class="dc-app">' + escapeHtml(app) + '</div>' +
         '<div class="dc-metrics"><span>FPS <b class="m-fps">' + num(st.fps, 1) + '</b></span>' +
         '<span>CPU <b class="m-cpu">' + num(st.cpu, 0) + '</b></span>' +
@@ -135,6 +157,8 @@
     if (!device || device === state.device) return;
     state.device = device;
     state.samples = []; state.events = []; state.errors = []; state.replay = false;
+    state.archived = false;
+    resetErrorView();
     $("sessions").value = "";
     const d = (state.devices || []).find((x) => x.device === device);
     if (d) {
@@ -156,6 +180,30 @@
       this.ctx = this.el.getContext("2d");
       this.cfg = cfg;
       this.w = 0; this.h = 0;
+      this.hoverX = null;
+      this._geo = null; this._last = null; this._hraf = 0;
+    }
+    enableHover() {
+      this.el.addEventListener("mousemove", (e) => {
+        const g = this._geo;
+        if (!g) return;
+        const x = e.clientX - this.el.getBoundingClientRect().left;
+        if (x < g.pad.l || x > this.w - g.pad.r) { this.clearHover(); return; }
+        const nx = Math.round(x);
+        if (nx === this.hoverX) return;
+        this.hoverX = nx;
+        if (this._hraf) return;
+        this._hraf = requestAnimationFrame(() => {
+          this._hraf = 0;
+          if (this._last) this.draw(this._last.samples, this._last.events, this._last.t0, this._last.t1);
+        });
+      });
+      this.el.addEventListener("mouseleave", () => this.clearHover());
+    }
+    clearHover() {
+      if (this.hoverX === null) return;
+      this.hoverX = null;
+      if (this._last) this.draw(this._last.samples, this._last.events, this._last.t0, this._last.t1);
     }
     resize() {
       const dpr = window.devicePixelRatio || 1;
@@ -171,6 +219,7 @@
     }
     draw(samples, events, t0, t1) {
       if (!this.resize()) return;
+      this._last = { samples, events, t0, t1 };
       const ctx = this.ctx, w = this.w, h = this.h, cfg = this.cfg;
       const pad = { l: 42, r: 10, t: 10, b: 20 };
       const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
@@ -187,10 +236,41 @@
           if (v !== null && v > max) max = v;
         }
       }
-      max = Math.max(cfg.floorMax || 1, max * 1.12);
-      const min = cfg.min || 0;
+      let min = cfg.min || 0;
+      if (cfg.fitMin) {
+        // 绝对量级大、波动小的指标（内存）：纵轴贴合当前数据，
+        // 否则 0–1200 的刻度下几 MB 的变化在视觉上等于一条直线。
+        let dmin = Infinity, dmax = -Infinity;
+        for (const s of vis) {
+          for (const se of cfg.series) {
+            const v = getVal(s, se.key);
+            if (v === null) continue;
+            if (v < dmin) dmin = v;
+            if (v > dmax) dmax = v;
+          }
+        }
+        if (Number.isFinite(dmin)) {
+          const spanNeed = Math.max(dmax - dmin, cfg.fitSpan || 20);
+          const pad = spanNeed * 0.08;
+          const center = (dmin + dmax) / 2;
+          min = Math.floor(center - spanNeed / 2 - pad);
+          max = Math.ceil(center + spanNeed / 2 + pad);
+          const rnd = spanNeed >= 40 ? 5 : 1;  // 大区间刻度取整，标签更易读
+          min = Math.floor(min / rnd) * rnd;
+          max = Math.ceil(max / rnd) * rnd;
+          if (min < 0) { max -= min; min = 0; }
+        }
+      } else if (cfg.intY) {
+        const step = Math.max(1, Math.ceil(Math.ceil(max) / 4));
+        max = step * 4;
+      } else {
+        max = Math.max(cfg.floorMax || 1, max * 1.12);
+      }
       const yOf = (v) => pad.t + (1 - (v - min) / Math.max(1e-6, max - min)) * ph;
       const xOf = (ts) => pad.l + ((ts - t0) / span) * pw;
+      const axisLabel = cfg.labelFmt === "day"
+        ? (ts) => fmtDateTime(ts).slice(0, 11) : fmtTime;
+      this._geo = { pad: pad, t0: t0, t1: t1, span: span, pw: pw, ph: ph, axisLabel: axisLabel };
 
       ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
       ctx.lineWidth = 1;
@@ -201,13 +281,17 @@
         ctx.fillStyle = "#94a3b8";
         ctx.textAlign = "right";
         const val = min + ((max - min) * (4 - i)) / 4;
-        ctx.fillText(val >= 100 ? val.toFixed(0) : val.toFixed(1), pad.l - 6, y + 4);
+        ctx.fillText(cfg.intY ? String(Math.round(val))
+          : (val >= 100 ? val.toFixed(0) : val.toFixed(1)), pad.l - 6, y + 4);
       }
       ctx.fillStyle = "#94a3b8";
-      ctx.textAlign = "left";
-      ctx.fillText(fmtTime(t0), pad.l, h - 4);
-      ctx.textAlign = "right";
-      ctx.fillText(fmtTime(t1), w - pad.r, h - 4);
+      let xTicks = cfg.xTicks || 2;
+      if (cfg.xTicks === "auto") xTicks = pw >= 700 ? 5 : (pw >= 420 ? 3 : 2);
+      for (let i = 0; i < xTicks; i++) {
+        const x = pad.l + (pw * i) / (xTicks - 1);
+        ctx.textAlign = i === 0 ? "left" : (i === xTicks - 1 ? "right" : "center");
+        ctx.fillText(axisLabel(t0 + (span * i) / (xTicks - 1)), x, h - 4);
+      }
 
       if (cfg.refs) {
         ctx.setLineDash([4, 4]);
@@ -251,7 +335,7 @@
           const v = getVal(s, se.key);
           if (v === null) { started = false; continue; }
           const x = xOf(s.ts), y = yOf(v);
-          if (!started || (lastTs !== null && s.ts - lastTs > 3)) ctx.moveTo(x, y);
+          if (!started || (lastTs !== null && s.ts - lastTs > (cfg.maxGap || 3))) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
           started = true; lastTs = s.ts; lastX = x; lastY = y;
         }
@@ -266,38 +350,502 @@
       }
       ctx.restore();
 
+      if (this.hoverX !== null && vis.length) {
+        const hx = Math.max(pad.l, Math.min(w - pad.r, this.hoverX));
+        const ts = t0 + ((hx - pad.l) / pw) * span;
+        ctx.strokeStyle = "#94a3b8";
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke();
+
+        // 鼠标时间贴在横轴上，替代该位置的刻度文字
+        const label = axisLabel(ts);
+        ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+        const tw = Math.ceil(ctx.measureText(label).width) + 10;
+        const bx = Math.max(0, Math.min(w - tw, hx - tw / 2));
+        const by = h - 16, bh = 15, r = 3;
+        ctx.fillStyle = "#334155";
+        ctx.beginPath();
+        ctx.moveTo(bx + r, by);
+        ctx.lineTo(bx + tw - r, by);
+        ctx.quadraticCurveTo(bx + tw, by, bx + tw, by + r);
+        ctx.lineTo(bx + tw, by + bh - r);
+        ctx.quadraticCurveTo(bx + tw, by + bh, bx + tw - r, by + bh);
+        ctx.lineTo(bx + r, by + bh);
+        ctx.quadraticCurveTo(bx, by + bh, bx, by + bh - r);
+        ctx.lineTo(bx, by + r);
+        ctx.quadraticCurveTo(bx, by, bx + r, by);
+        ctx.closePath(); ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "center";
+        ctx.fillText(label, bx + tw / 2, by + 11);
+      }
+
       if (!vis.length) {
         ctx.fillStyle = "#94a3b8";
         ctx.textAlign = "center";
-        ctx.fillText("等待数据…", pad.l + pw / 2, pad.t + ph / 2);
+        ctx.fillText(cfg.emptyText || "等待数据…", pad.l + pw / 2, pad.t + ph / 2);
       }
     }
   }
 
   const charts = Object.keys(CONFIG).map((k) => new Chart(k, CONFIG[k]));
 
-  // Error-rate curve: logcat errors are sparse events, so they are bucketed
-  // into pseudo-samples (per-minute rate over 5 s buckets) and fed through the
-  // same chart machinery as the metric curves.
-  const ERR_BUCKET = 5;
-  function errSamples(t0, t1) {
-    const buckets = {};
-    for (const e of state.errors) {
-      const ts = Number(e.ts);
-      if (!Number.isFinite(ts) || ts < t0 - ERR_BUCKET || ts > t1 + ERR_BUCKET) continue;
-      const b = Math.floor(ts / ERR_BUCKET) * ERR_BUCKET;
-      buckets[b] = (buckets[b] || 0) + (Number(e.count) || 1);
+  // 报错趋势：每个 TAG 一条线，横轴覆盖整个会话（按跨度自动选聚合粒度）
+  const TREND_COLORS = ["#2563eb", "#dc2626", "#0d9488", "#d97706", "#7c3aed", "#db2777"];
+  const trendChart = new Chart("errtrend", {
+    series: [], min: 0, floorMax: 1, intY: true,
+    emptyText: "暂无错误", labelFmt: "day", maxGap: 15, xTicks: "auto"
+  });
+  trendChart.enableHover();
+
+  function sessionStartTs() {
+    const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(state.session || "");
+    if (!m) return 0;
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() / 1000;
+  }
+
+  function pickBucket(span) {
+    const opts = [10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
+    for (const b of opts) if (span / b <= 80) return b;
+    return opts[opts.length - 1];
+  }
+
+  function fmtBucket(sec) {
+    if (sec < 60) return sec + " 秒";
+    if (sec < 3600) return (sec / 60) + " 分钟";
+    return (sec / 3600) + " 小时";
+  }
+
+  function buildErrTrend(t0, t1) {
+    const src = state.errors || [];
+    if (!src.length) return { series: [], rows: [], bucket: 60, t0: t0 };
+    const bucket = pickBucket(Math.max(1, t1 - t0));
+    const start = Math.floor(t0 / bucket) * bucket;
+    const totals = {};
+    for (const e of src) {
+      const tag = e.tag || "(无 tag)";
+      totals[tag] = (totals[tag] || 0) + (Number(e.count) || 1);
     }
-    return Object.keys(buckets).map((b) => ({
-      ts: Number(b),
-      metrics: { err_rate: +(buckets[b] * (60 / ERR_BUCKET)).toFixed(1) }
-    })).sort((a, b) => a.ts - b.ts);
+    const top = Object.keys(totals).sort((a, b) => totals[b] - totals[a]).slice(0, 6);
+    const series = top.map((tag, i) => ({
+      key: "t" + i, tag: tag, color: TREND_COLORS[i % TREND_COLORS.length]
+    }));
+    const keyOf = {};
+    top.forEach((tag, i) => { keyOf[tag] = "t" + i; });
+    const hasOther = Object.keys(totals).length > top.length;
+    if (hasOther) series.push({ key: "other", tag: "其他", color: "#94a3b8" });
+
+    const rows = [];
+    const rowOf = {};
+    for (let b = start; b <= t1; b += bucket) {
+      const m = {};
+      for (const s of series) m[s.key] = 0;
+      const row = { ts: b, metrics: m };
+      rows.push(row);
+      rowOf[b] = row;
+    }
+    for (const e of src) {
+      const ts = Number(e.ts);
+      if (!Number.isFinite(ts) || ts < start || ts > t1 + bucket) continue;
+      const row = rowOf[Math.floor(ts / bucket) * bucket];
+      if (!row) continue;
+      const tag = e.tag || "(无 tag)";
+      const key = keyOf[tag] || (hasOther ? "other" : null);
+      if (!key) continue;
+      row.metrics[key] += Number(e.count) || 1;
+    }
+    return { series: series, rows: rows, bucket: bucket, t0: start };
+  }
+
+  function updateTrendLegend(tr) {
+    const el = $("errtrend-legend");
+    if (el) {
+      const sig = tr.series.map((s) => s.tag + s.color).join("|");
+      if (el.dataset.sig !== sig) {
+        el.dataset.sig = sig;
+        el.innerHTML = tr.series.map((s) =>
+          '<span class="legend"><i style="background:' + s.color + '"></i>' +
+          escapeHtml(s.tag) + "</span>").join("");
+      }
+    }
+    const hint = $("errtrend-hint");
+    if (hint) hint.textContent = "按 TAG 统计每 " + fmtBucket(tr.bucket) + "条数 · 覆盖整个会话 · 悬停查看时间";
+  }
+
+  // Frames/continuation lines are parts of the exception above them, not
+  // errors of their own. Historic rows (before the agent merged them) still
+  // arrive as separate items, so the display folds them back too.
+  const FRAME_MSG_RE = /^\s*(?:at\s|Caused by:|Suppressed:|\.\.\.\s+(?:\d+|<n>)\s+more\b)/;
+
+  function isFrameError(e) {
+    return FRAME_MSG_RE.test(String(e.msg || ""));
   }
 
   function errTotal() {
     let n = 0;
-    for (const e of state.errors) n += Number(e.count) || 1;
+    for (const e of state.errors || []) {
+      if (isFrameError(e)) continue;
+      n += Number(e.count) || 1;
+    }
     return n;
+  }
+
+  function errorKey(e) {
+    return e.fp || ((e.tag || "") + "|" + (e.msg || ""));
+  }
+
+  // Display-only heuristic: system tags whose lines usually do not belong to
+  // the app process. A FATAL crash is attributed by its Process: field, so a
+  // crash in a system app is not mistaken for a game crash.
+  const SYSTEM_TAGS = new Set([
+    "ActivityManager", "am_anr", "lowmemorykiller", "tombstoned", "DEBUG",
+    "libc", "AndroidRuntime"
+  ]);
+
+  function errorSource(tag, msg) {
+    const text = String(msg || "");
+    const crash = /FATAL EXCEPTION|Fatal signal/i.test(text);
+    if (crash) {
+      const m = /Process:\s*([A-Za-z0-9_.]+)/.exec(text);
+      const own = state.pkg || "";
+      return { crash: true, src: (m && own && m[1] !== own) ? "sys" : "app" };
+    }
+    return { crash: false, src: SYSTEM_TAGS.has(tag) ? "sys" : "app" };
+  }
+
+  function errorGroups() {
+    const groups = {};
+    const heads = [], frames = [];
+    for (const e of state.errors || []) (isFrameError(e) ? frames : heads).push(e);
+
+    for (const e of heads) {
+      const key = errorKey(e);
+      const g = groups[key] || (groups[key] = {
+        key: key, level: e.level || "E", tag: e.tag || "", msg: e.msg || "",
+        stack: "", count: 0, frames: 0, first: e.ts, last: e.ts
+      });
+      const info = errorSource(g.tag, e.msg);
+      g.src = info.src;
+      g.crash = info.crash;
+      g.count += Number(e.count) || 1;
+      const ts = Number(e.ts);
+      if (Number.isFinite(ts)) {
+        if (ts < g.first) g.first = ts;
+        if (ts > g.last) g.last = ts;
+      }
+      if (e.stack && String(e.stack).length > g.stack.length) g.stack = String(e.stack);
+      if (e.evidence && !g.evidence) g.evidence = String(e.evidence);
+    }
+
+    // Fold each frame into the latest head of the same TAG+PID within 3 s.
+    const seq = heads.concat(frames).sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+    const lastHead = {};
+    for (const e of seq) {
+      const tag = e.tag || "";
+      const byPid = tag + "|" + (e.pid || "");
+      if (!isFrameError(e)) {
+        lastHead[byPid] = e;
+        lastHead["#" + tag] = e;
+        continue;
+      }
+      const h = lastHead[byPid] || lastHead["#" + tag];
+      if (!h) continue;
+      const dt = (Number(e.ts) || 0) - (Number(h.ts) || 0);
+      if (dt < 0 || dt > 3) continue;
+      const g = groups[errorKey(h)];
+      if (g) g.frames += Number(e.count) || 1;
+    }
+    return Object.values(groups).sort((a, b) => b.count - a.count);
+  }
+
+  function renderRank(groups) {
+    const box = $("err-rank");
+    if (!box) return;
+    if (!groups.length) {
+      box.innerHTML = '<div class="rank-empty">暂无错误</div>';
+      return;
+    }
+    const top = groups.slice(0, 8);
+    const max = top[0].count || 1;
+    box.innerHTML = top.map((g, i) => {
+      const pct = Math.max(4, Math.round((g.count / max) * 100));
+      const srcText = g.crash ? "崩溃" : (g.src === "sys" ? "系统" : "应用");
+      return '<button type="button" class="rank-row ' + g.src +
+        (state.errFilter === g.key ? " active" : "") +
+        '" data-key="' + escapeHtml(g.key) + '" title="' + escapeHtml(g.tag + " · " + g.msg) + '">' +
+        '<span class="rank-fill" style="width:' + pct + '%"></span>' +
+        '<span class="rank-no">' + (i + 1) + '</span>' +
+        '<span class="src-badge ' + (g.crash ? "crash" : g.src) + '">' + srcText + '</span>' +
+        '<span class="rank-tag">' + escapeHtml(g.tag || "—") + '</span>' +
+        '<span class="rank-msg">' + escapeHtml(g.msg || "—") + '</span>' +
+        '<span class="rank-count">' + g.count + '</span>' +
+        '</button>';
+    }).join("");
+  }
+
+  function renderErrors() {
+    const groups = errorGroups();
+    const total = errTotal();
+    const visible = state.errFilter
+      ? groups.filter((g) => g.key === state.errFilter)
+      : groups;
+    state.errGroups = visible;
+
+    const badge = $("tab-err-badge");
+    if (badge) {
+      badge.textContent = total > 9999 ? "9999+" : String(total);
+      badge.hidden = !total;
+    }
+    const meta = $("err-meta");
+    if (meta) meta.textContent = groups.length + " 个指纹 · " + total + " 条";
+    const chip = $("err-filter-chip");
+    if (chip) {
+      const g = visible[0];
+      chip.hidden = !state.errFilter;
+      chip.textContent = state.errFilter && g ? "筛选：" + (g.tag || "—") + " ×" : "";
+      chip.title = "点击清除筛选";
+    }
+
+    const ref = (state.replay && state.samples.length)
+      ? state.samples[state.samples.length - 1].ts : Date.now() / 1000;
+    let recent = 0;
+    for (const e of state.errors) {
+      if (isFrameError(e)) continue;
+      const ts = Number(e.ts);
+      if (Number.isFinite(ts) && ts <= ref + 5 && ref - ts <= 300) {
+        recent += Number(e.count) || 1;
+      }
+    }
+    $("e-total").textContent = String(total);
+    $("e-fp").textContent = String(groups.length);
+    $("e-rate").textContent = (recent / 5).toFixed(1);
+
+    const tagTotals = {};
+    for (const g of groups) {
+      const tag = g.tag || "(无 tag)";
+      tagTotals[tag] = (tagTotals[tag] || 0) + g.count;
+    }
+    const topTag = Object.keys(tagTotals).sort((a, b) => tagTotals[b] - tagTotals[a])[0] || "";
+    $("e-tag").textContent = topTag || "—";
+    $("e-tag-count").textContent = topTag ? tagTotals[topTag] + " 条" : "—";
+
+    const sig = [state.session, state.errFilter, groups.length, total,
+                 groups.slice(0, 8).map((g) => g.key + ":" + g.count + ":" + g.frames).join(","),
+                 groups.length ? groups[0].key + groups[0].last : ""].join("|");
+    if (sig === state.errSig) return;
+    state.errSig = sig;
+    renderRank(groups);
+
+    const body = $("err-table-body");
+    if (!body) return;
+    if (!visible.length) {
+      body.innerHTML = '<tr><td colspan="6" class="err-empty">暂无错误</td></tr>';
+      return;
+    }
+    body.innerHTML = visible.slice(0, 200).map((g, i) => {
+      const open = state.expandedErr.has(g.key);
+      const level = g.level || "E";
+      const srcLabel = g.crash ? "崩溃" : (g.src === "sys" ? "系统" : "应用");
+      const detail = g.stack
+        ? '<pre class="err-stack">' + escapeHtml(g.stack) + '</pre>'
+        : '<div class="err-nostack">单行' + srcLabel + '日志，没有堆栈</div>';
+      const frameNote = g.frames
+        ? '<div class="err-frames">另归并 ' + g.frames + ' 行栈帧（未计入错误数）</div>'
+        : "";
+      return '<tr class="err-row' + (open ? " open" : "") + '" data-idx="' + i + '">' +
+        '<td><span class="err-badge' + (level === "W" ? " warn" : "") + '">' +
+        escapeHtml(level) + '</span></td>' +
+        '<td><span class="src-badge ' + (g.crash ? "crash" : g.src) + '">' + srcLabel + '</span></td>' +
+        '<td class="err-tag" title="' + escapeHtml(g.tag) + '">' +
+        escapeHtml(g.tag || "—") + '</td>' +
+        '<td class="err-msg-cell" title="' + escapeHtml(g.msg) + '">' +
+        escapeHtml(g.msg || "—") + '</td>' +
+        '<td class="num">' + g.count + '</td>' +
+        '<td class="num" title="' + fmtDateTime(g.last) + '">' + fmtListTime(g.last) + '</td></tr>' +
+        '<tr class="err-detail" data-detail="' + i + '"' + (open ? "" : " hidden") + '>' +
+        '<td colspan="6"><div class="err-detail-head">首次 ' + fmtDateTime(g.first) +
+        ' · 最近 ' + fmtDateTime(g.last) + ' · 共 ' + g.count + ' 条</div>' +
+        (g.evidence
+          ? '<div class="err-evidence">证据包：crashlogs/' + escapeHtml(g.evidence) +
+            '（执行机 agent 目录，含全量 logcat / meminfo / ANR traces / tombstone）</div>'
+          : "") +
+        detail + frameNote + '</td></tr>';
+    }).join("");
+  }
+
+  function resetErrorView() {
+    state.expandedErr.clear();
+    state.errFilter = "";
+    state.errSig = "";
+  }
+
+  // ---- memory analysis: scene-interval deltas + session slope -------------
+  const MEM_WIN = 10;        // 区间两端取均值的时间窗（秒）
+  const MEM_WARMUP = 60;     // 跳过启动预热，否则冷启动爬升会被算成斜率
+  const MEM_MIN_POINTS = 20;
+  const MEM_MIN_SPAN = 300;  // 至少 5 分钟才给趋势结论
+  let memSig = "";
+
+  function memPoints() {
+    const pts = [];
+    for (const s of state.samples) {
+      const v = getVal(s, "mem_pss_mb"), ts = Number(s.ts);
+      if (v !== null && v > 0 && Number.isFinite(ts)) pts.push({ ts: ts, v: v });
+    }
+    pts.sort((a, b) => a.ts - b.ts);
+    return pts;
+  }
+
+  function meanPss(pts, t0, t1) {
+    let sum = 0, n = 0;
+    for (const p of pts) {
+      if (p.ts >= t0 && p.ts <= t1) { sum += p.v; n++; }
+    }
+    return n ? sum / n : null;
+  }
+
+  function memSlope(pts) {
+    if (pts.length < MEM_MIN_POINTS) return null;
+    const cut = pts[0].ts + MEM_WARMUP;
+    const use = pts.filter((p) => p.ts >= cut);
+    if (use.length < MEM_MIN_POINTS) return null;
+    const span = use[use.length - 1].ts - use[0].ts;
+    if (span < MEM_MIN_SPAN) return null;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
+    for (const p of use) {
+      const x = (p.ts - use[0].ts) / 3600;
+      sx += x; sy += p.v; sxx += x * x; sxy += x * p.v; syy += p.v * p.v;
+    }
+    const n = use.length, den = n * sxx - sx * sx;
+    if (!den) return null;
+    const num = n * sxy - sx * sy;
+    const r2den = den * (n * syy - sy * sy);
+    // 首末都用 10 秒均值，避免端点的单点抖动被当成"全程净变化"
+    const first = meanPss(use, use[0].ts, use[0].ts + MEM_WIN);
+    const last = meanPss(use, use[n - 1].ts - MEM_WIN, use[n - 1].ts);
+    return {
+      slope: num / den,
+      r2: r2den > 0 ? (num * num) / r2den : 0,
+      net: (first !== null && last !== null) ? last - first : use[n - 1].v - use[0].v,
+      span: span, n: n
+    };
+  }
+
+  function fmtSpan(sec) {
+    sec = Math.round(sec);
+    if (sec < 60) return sec + " 秒";
+    const m = Math.floor(sec / 60);
+    if (m < 60) return m + " 分" + (sec % 60 ? " " + (sec % 60) + " 秒" : "");
+    return Math.floor(m / 60) + " 小时 " + (m % 60) + " 分";
+  }
+
+  function fmtMb(v, signed) {
+    const sign = v > 0 ? "+" : (v < 0 ? "-" : "±");
+    return (signed ? sign : "") + Math.abs(v).toFixed(1) + " MB";
+  }
+
+  function memLabel(ev) {
+    return (ev && ev.label) || "标记";
+  }
+
+  function updateMemAnalysis() {
+    const pts = memPoints();
+    const evs = state.events.filter((e) => Number.isFinite(Number(e.ts)))
+      .slice().sort((a, b) => a.ts - b.ts);
+    const lastTs = pts.length ? pts[pts.length - 1].ts : 0;
+    const sig = [state.session, evs.length, pts.length, lastTs,
+                 evs.length ? evs[evs.length - 1].ts : 0].join("|");
+    if (sig === memSig) return;
+    memSig = sig;
+
+    const badge = $("mem-slope"), hint = $("mem-slope-hint");
+    const sl = memSlope(pts);
+    if (!sl) {
+      badge.textContent = "样本不足";
+      badge.className = "mem-slope";
+      hint.textContent = "开始采集 5 分钟后给出会话内存趋势（已跳过前 60 秒预热）";
+    } else {
+      const label = (sl.slope >= 10 && sl.r2 >= 0.5 && sl.net >= 10) ? "疑似缓慢泄漏"
+        : (sl.slope <= -5 ? "整体回落" : "无明显趋势");
+      badge.textContent = label + " · " + fmtMb(sl.slope, true) + "/小时";
+      badge.className = "mem-slope" +
+        (label === "疑似缓慢泄漏" ? " warn" : label === "整体回落" ? " ok" : "");
+      hint.textContent = "全程 " + fmtMb(sl.net, true) + " · R² " + sl.r2.toFixed(2) + " · " +
+        fmtSpan(sl.span) + " · " + sl.n + " 点 · 趋势仅为提示，不代表确认泄漏";
+    }
+
+    const body = $("mem-delta-body"), rep = $("mem-repeat-hint");
+    if (!body) return;
+    if (evs.length < 2) {
+      body.innerHTML = '<tr class="empty"><td colspan="5">' +
+        '至少打两个点后显示相邻标记之间的内存阶差（如「进入战斗」「退出战斗」）</td></tr>';
+      rep.textContent = "";
+      return;
+    }
+    const rows = [];
+    const lastEnd = {};    // 场景 label -> 上一次到达时的终点 PSS
+    const arrivals = {};   // 场景 label -> 到达次数
+    for (let i = 1; i < evs.length; i++) {
+      const a = evs[i - 1], b = evs[i];
+      const span = b.ts - a.ts;
+      if (span > 0) {
+        const w = Math.min(MEM_WIN, span / 2);
+        const s0 = meanPss(pts, a.ts, a.ts + w);
+        const s1 = meanPss(pts, b.ts - w, b.ts);
+        if (s0 !== null && s1 !== null) {
+          // 同一场景再次到达应回到上次水准；比上次高说明上一轮没释放干净
+          const dest = memLabel(b);
+          const visit = (arrivals[dest] || 0) + 1;
+          arrivals[dest] = visit;
+          const ref = (visit > 1 && lastEnd[dest] !== undefined)
+            ? s1 - lastEnd[dest] : null;
+          lastEnd[dest] = s1;
+          rows.push({
+            a: a, b: b, span: span, s0: s0, s1: s1, d: s1 - s0,
+            visit: visit, ref: ref, noDrop: ref !== null && ref > 5
+          });
+        }
+      }
+    }
+    if (!rows.length) {
+      body.innerHTML = '<tr class="empty"><td colspan="5">打点区间内没有内存样本</td></tr>';
+      rep.textContent = "";
+      return;
+    }
+    body.innerHTML = rows.slice(-40).reverse().map((r) => {
+      const cls = r.d > 2 ? "d-up" : (r.d < -2 ? "d-down" : "d-flat");
+      return "<tr><td>" + escapeHtml(memLabel(r.a)) + " → " + escapeHtml(memLabel(r.b)) +
+        ' <span class="mem-time">' + fmtListTime(r.a.ts) + " – " + fmtListTime(r.b.ts) +
+        "</span></td>" +
+        '<td class="num">' + fmtSpan(r.span) + "</td>" +
+        '<td class="num">' + r.s0.toFixed(0) + "</td>" +
+        '<td class="num">' + r.s1.toFixed(0) + "</td>" +
+        '<td class="num ' + cls + '" title="' +
+        (r.noDrop
+          ? "第 " + r.visit + " 次到达「" + escapeHtml(memLabel(r.b)) + "」，" +
+            "PSS 比上次高 " + fmtMb(r.ref, true) + "；应回到上次水准"
+          : "区间内存变化") + '">' +
+        fmtMb(r.d, true) + (r.noDrop ? ' <span class="mem-flag">未回落</span>' : "") +
+        "</td></tr>";
+    }).join("");
+
+    const pairs = {};
+    for (const r of rows) {
+      const k = memLabel(r.a) + "→" + memLabel(r.b);
+      (pairs[k] = pairs[k] || []).push(r);
+    }
+    const reps = Object.keys(pairs).filter((k) => {
+      const arr = pairs[k];
+      return arr.length >= 2 && arr.every((r) => Math.abs(r.d) >= 5) &&
+        (arr.every((r) => r.d > 0) || arr.every((r) => r.d < 0));
+    });
+    rep.textContent = reps.length
+      ? "重复区间同向变化：" + reps.slice(0, 3).map((k) => {
+          const arr = pairs[k];
+          const avg = arr.reduce((s, r) => s + r.d, 0) / arr.length;
+          return k + " " + arr.length + " 次，每次 " + fmtMb(avg, true);
+        }).join("；") + " · 进入场景持续抬升时重点看退出后是否回落"
+      : "";
   }
 
   function updateKpis() {
@@ -325,34 +873,14 @@
       ).join("");
     }
 
-    $("k-err").textContent = errTotal() || "0";
-    const errList = $("error-list");
-    if (!state.errors.length) {
-      errList.innerHTML = '<li class="empty">暂无错误</li>';
-    } else {
-      const groups = {};
-      for (const e of state.errors) {
-        const g = groups[e.fp] || (groups[e.fp] = {
-          count: 0, level: e.level || "E", tag: e.tag || "",
-          msg: e.msg || "", first: e.ts, last: e.ts
-        });
-        g.count += Number(e.count) || 1;
-        if (e.ts < g.first) g.first = e.ts;
-        if (e.ts > g.last) g.last = e.ts;
-      }
-      const top = Object.values(groups).sort((a, b) => b.count - a.count).slice(0, 12);
-      errList.innerHTML = top.map((g) =>
-        '<li><span class="err-badge' + (g.level === "W" ? " warn" : "") + '">' +
-        escapeHtml(g.level) + '</span><span class="err-msg" title="' +
-        escapeHtml(g.msg) + '">' + escapeHtml(g.msg.slice(0, 64)) +
-        '</span><span class="err-count">× ' + g.count + "</span></li>"
-      ).join("");
-    }
+    renderErrors();
     const newest = state.samples.length ? state.samples[state.samples.length - 1].ts : 0;
-    $("latency").textContent = newest
-      ? "最新样本 " + fmtTime(newest) + " · 共 " + state.samples.length + " 点 · " +
-        (state.replay ? "历史回放" : "实时")
-      : "尚未收到样本";
+    $("latency").textContent = state.archived
+      ? "该会话数据已超出 " + state.keepDays + " 天保留期，仅保留会话记录"
+      : (newest
+        ? "最新样本 " + fmtTime(newest) + " · 共 " + state.samples.length + " 点 · " +
+          (state.replay ? "历史回放" : "实时")
+        : "尚未收到样本");
   }
 
   function escapeHtml(s) {
@@ -366,10 +894,27 @@
       : Date.now() / 1000;
     const t1 = now + 1, t0 = t1 - state.windowSec;
     for (const c of charts) {
-      const data = c.cfg === CONFIG.errors ? errSamples(t0, t1) : state.samples;
-      c.draw(data, state.events, t0, t1);
+      c.draw(state.samples, state.events, t0, t1);
     }
+
+    let trendT0 = sessionStartTs();
+    if (!trendT0) {
+      for (const e of state.errors) {
+        const ts = Number(e.ts);
+        if (Number.isFinite(ts) && (!trendT0 || ts < trendT0)) trendT0 = ts;
+      }
+    }
+    if (!trendT0) trendT0 = now - 3600;
+    const trend = buildErrTrend(trendT0, now);
+    trendChart.cfg = {
+      series: trend.series, min: 0, floorMax: 1, intY: true,
+      emptyText: "暂无错误", labelFmt: "day", maxGap: trend.bucket * 1.5, xTicks: "auto"
+    };
+    trendChart.draw(trend.rows, [], trend.t0, now);
+    updateTrendLegend(trend);
+
     updateKpis();
+    updateMemAnalysis();
   }
 
   let pending = false;
@@ -421,6 +966,7 @@
         state.events = matches(msg) ? (msg.events || []).slice() : [];
         state.errors = matches(msg) ? (msg.errors || []).slice() : [];
         state.replay = false;
+        state.archived = false;
         for (const s of state.samples) noteSample(s);
         for (const d of state.devices) {
           const st = devStat(d.device);
@@ -444,6 +990,8 @@
           state.samples = []; state.events = []; state.errors = [];
           state.session = msg.session_id;
           state.replay = false;
+          state.archived = false;
+          resetErrorView();
           $("sessions").value = "";
           loadSessions();
         }
@@ -477,6 +1025,8 @@
         state.events = (msg.events || []).slice();
         state.errors = (msg.errors || []).slice();
         state.replay = false;
+        state.archived = false;
+        resetErrorView();
         for (const s of state.samples) noteSample(s);
         renderDevices(); refreshStatus(); render();
         break;
@@ -499,7 +1049,11 @@
         state.events = (msg.events || []).slice();
         state.errors = (msg.errors || []).slice();
         state.session = msg.session_id || state.session;
+        state.archived = !!msg.archived;
+        if (msg.keep_days) state.keepDays = msg.keep_days;
         if (msg.device) state.device = msg.device;
+        if (msg.pkg) setPkg(msg.pkg);
+        resetErrorView();
         renderDevices(); refreshStatus(); render();
         break;
       case "errors":
@@ -516,6 +1070,23 @@
       default:
         break;
     }
+  }
+
+  function setTab(name, remember) {
+    state.tab = name === "errors" ? "errors" : "perf";
+    Array.prototype.forEach.call(document.querySelectorAll(".tab"), (b) => {
+      const on = b.getAttribute("data-tab") === state.tab;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    $("sheet-perf").classList.toggle("active", state.tab === "perf");
+    $("sheet-errors").classList.toggle("active", state.tab === "errors");
+    if (remember) {
+      try {
+        history.replaceState(null, "", state.tab === "errors" ? "#errors" : "#perf");
+      } catch (err) { /* file:// or old browsers */ }
+    }
+    render();
   }
 
   function connect() {
@@ -588,6 +1159,47 @@
     refreshDeviceMetrics();
   }, 1000);
 
+  Array.prototype.forEach.call(document.querySelectorAll(".tab"), (b) => {
+    b.onclick = () => setTab(b.getAttribute("data-tab"), true);
+  });
+  const errBody = $("err-table-body");
+  if (errBody) {
+    errBody.addEventListener("click", (ev) => {
+      const row = ev.target.closest("tr.err-row");
+      if (!row) return;
+      const idx = Number(row.getAttribute("data-idx"));
+      const g = (state.errGroups || [])[idx];
+      if (!g) return;
+      const open = !state.expandedErr.has(g.key);
+      if (open) state.expandedErr.add(g.key);
+      else state.expandedErr.delete(g.key);
+      row.classList.toggle("open", open);
+      const detail = errBody.querySelector('tr[data-detail="' + idx + '"]');
+      if (detail) detail.hidden = !open;
+    });
+  }
+
+  const rank = $("err-rank");
+  if (rank) {
+    rank.addEventListener("click", (ev) => {
+      const row = ev.target.closest(".rank-row");
+      if (!row) return;
+      const key = row.getAttribute("data-key") || "";
+      state.errFilter = state.errFilter === key ? "" : key;
+      state.errSig = "";
+      renderErrors();
+    });
+  }
+  const errChip = $("err-filter-chip");
+  if (errChip) {
+    errChip.addEventListener("click", () => {
+      state.errFilter = "";
+      state.errSig = "";
+      renderErrors();
+    });
+  }
+
+  setTab(location.hash === "#errors" ? "errors" : "perf", false);
   refreshStatus();
   renderDevices();
   loadSessions();

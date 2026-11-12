@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfBox · 安卓性能实时看板</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=20261112-1755">
 </head>
 <body>
 <div class="wrap">
@@ -60,65 +60,136 @@
     <button id="btn-csv" class="btn">导出 CSV</button>
   </section>
 
-  <section class="kpis" id="kpis">
-    <div class="kpi"><span class="k-label">FPS</span><strong id="k-fps">—</strong><small>帧 / 秒</small></div>
-    <div class="kpi"><span class="k-label">Jank</span><strong id="k-jank">—</strong><small>次 / 秒</small></div>
-    <div class="kpi"><span class="k-label">帧间隔 p95</span><strong id="k-frame">—</strong><small>ms</small></div>
-    <div class="kpi"><span class="k-label">App CPU</span><strong id="k-cpu">—</strong><small>%</small></div>
-    <div class="kpi"><span class="k-label">内存 PSS</span><strong id="k-mem">—</strong><small>MB</small></div>
-    <div class="kpi"><span class="k-label">温度</span><strong id="k-temp">—</strong><small>°C</small></div>
-    <div class="kpi"><span class="k-label">错误</span><strong id="k-err">—</strong><small>条 / 本会话</small></div>
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab active" data-tab="perf" role="tab" aria-selected="true">性能</button>
+    <button type="button" class="tab" data-tab="errors" role="tab" aria-selected="false">报错<span class="tab-badge" id="tab-err-badge" hidden>0</span></button>
+  </nav>
+
+  <section class="sheet active" id="sheet-perf" role="tabpanel">
+
+    <section class="kpis" id="kpis">
+      <div class="kpi"><span class="k-label">FPS</span><strong id="k-fps">—</strong><small>帧 / 秒</small></div>
+      <div class="kpi"><span class="k-label">Jank</span><strong id="k-jank">—</strong><small>次 / 秒</small></div>
+      <div class="kpi"><span class="k-label">帧间隔 p95</span><strong id="k-frame">—</strong><small>ms</small></div>
+      <div class="kpi"><span class="k-label">App CPU</span><strong id="k-cpu">—</strong><small>%</small></div>
+      <div class="kpi"><span class="k-label">内存 PSS</span><strong id="k-mem">—</strong><small>MB</small></div>
+      <div class="kpi"><span class="k-label">温度</span><strong id="k-temp">—</strong><small>°C</small></div>
+    </section>
+
+    <section class="grid" id="charts">
+      <article class="panel" data-chart="fps">
+        <div class="panel-head"><h2>帧率 FPS</h2><span class="legend"><i style="background:#2563eb"></i>FPS</span></div>
+        <canvas></canvas>
+        <div class="hint">虚线为 60 fps 参考线 · 体感游戏优先看稳定性而非峰值</div>
+      </article>
+      <article class="panel" data-chart="jank">
+        <div class="panel-head"><h2>掉帧 Jank</h2><span class="legend"><i style="background:#d97706"></i>Jank/s</span></div>
+        <canvas></canvas>
+        <div class="hint">帧间隔超过 2 个刷新周期即计一次</div>
+      </article>
+      <article class="panel" data-chart="frame">
+        <div class="panel-head"><h2>帧间隔</h2><span class="legend"><i style="background:#7c3aed"></i>p95</span><span class="legend"><i style="background:#c4b5fd"></i>max</span></div>
+        <canvas></canvas>
+        <div class="hint">虚线 33.3 ms 为 60 Hz 双倍帧周期</div>
+      </article>
+      <article class="panel" data-chart="cpu">
+        <div class="panel-head"><h2>CPU 占用</h2><span class="legend"><i style="background:#0d9488"></i>App</span><span class="legend"><i style="background:#94a3b8"></i>整机</span></div>
+        <canvas></canvas>
+        <div class="hint">App 为单核归一化口径，多核满载可超过 100%</div>
+      </article>
+      <article class="panel" data-chart="mem">
+        <div class="panel-head"><h2>内存</h2><span class="legend"><i style="background:#16a34a"></i>PSS</span><span class="legend"><i style="background:#94a3b8"></i>可用</span></div>
+        <canvas></canvas>
+        <div class="hint">dumpsys meminfo 约 3 秒刷新一次 · 纵轴随波动自适应</div>
+      </article>
+      <article class="panel" data-chart="temp">
+        <div class="panel-head"><h2>温度</h2><span class="legend"><i style="background:#dc2626"></i>°C</span></div>
+        <canvas></canvas>
+        <div class="hint">部分 TV 盒子无 thermal_zone 节点，会显示 N/A</div>
+      </article>
+    </section>
+
+    <article class="panel mem-analysis">
+      <div class="panel-head">
+        <h2>内存分析</h2>
+        <span class="mem-slope" id="mem-slope">—</span>
+      </div>
+      <div class="hint" id="mem-slope-hint">开始采集 5 分钟后给出会话内存趋势（已跳过前 60 秒预热）</div>
+      <div class="mem-delta-wrap">
+        <table class="mem-delta">
+          <thead><tr><th>打点区间</th><th class="num">时长</th><th class="num">起点 PSS</th>
+            <th class="num">终点 PSS</th><th class="num">阶差</th></tr></thead>
+          <tbody id="mem-delta-body">
+            <tr class="empty"><td colspan="5">至少打两个点后显示相邻标记之间的内存阶差</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="hint" id="mem-repeat-hint"></div>
+      <div class="hint">阶差取两端各 10 秒均值（区间短时自动收窄）· 同一场景再次到达应回到上次水准，抬高标「未回落」· 仅为提示，泄漏定位仍需研发用 Perfetto / hprof</div>
+    </article>
+
+    <article class="panel events-panel">
+      <div class="panel-head"><h2>场景标记</h2></div>
+      <div class="events"><ul id="event-list"><li class="empty">暂无标记</li></ul></div>
+    </article>
+
   </section>
 
-  <section class="grid" id="charts">
-    <article class="panel" data-chart="fps">
-      <div class="panel-head"><h2>帧率 FPS</h2><span class="legend"><i style="background:#2563eb"></i>FPS</span></div>
+  <section class="sheet" id="sheet-errors" role="tabpanel">
+
+    <section class="kpis kpis-4" id="err-kpis">
+      <div class="kpi"><span class="k-label">错误总数</span><strong id="e-total">0</strong><small>条 · 本会话</small></div>
+      <div class="kpi"><span class="k-label">指纹数</span><strong id="e-fp">0</strong><small>独立问题</small></div>
+      <div class="kpi"><span class="k-label">最近 5 分钟</span><strong id="e-rate">0.0</strong><small>条 / 分钟</small></div>
+      <div class="kpi"><span class="k-label">最高频 TAG</span><strong id="e-tag" class="tag-value">—</strong><small id="e-tag-count">—</small></div>
+    </section>
+
+    <article class="panel trend" data-chart="errtrend">
+      <div class="panel-head">
+        <h2>报错趋势</h2>
+        <span class="trend-legend" id="errtrend-legend"></span>
+      </div>
       <canvas></canvas>
-      <div class="hint">虚线为 60 fps 参考线 · 体感游戏优先看稳定性而非峰值</div>
+      <div class="hint" id="errtrend-hint">按 TAG 统计每段条数 · 覆盖整个会话 · 悬停查看时间</div>
     </article>
-    <article class="panel" data-chart="jank">
-      <div class="panel-head"><h2>掉帧 Jank</h2><span class="legend"><i style="background:#d97706"></i>Jank/s</span></div>
-      <canvas></canvas>
-      <div class="hint">帧间隔超过 2 个刷新周期即计一次</div>
+
+    <article class="panel">
+      <div class="panel-head">
+        <h2>指纹排行</h2>
+        <span class="legend"><i style="background:#0f766e"></i>应用</span>
+        <span class="legend"><i style="background:#64748b"></i>系统</span>
+      </div>
+      <div class="err-rank" id="err-rank"></div>
+      <div class="hint">按条数排序，取前 8 个指纹 · 点击条形筛选下方明细，再次点击取消</div>
     </article>
-    <article class="panel" data-chart="frame">
-      <div class="panel-head"><h2>帧间隔</h2><span class="legend"><i style="background:#7c3aed"></i>p95</span><span class="legend"><i style="background:#c4b5fd"></i>max</span></div>
-      <canvas></canvas>
-      <div class="hint">虚线 33.3 ms 为 60 Hz 双倍帧周期</div>
+
+    <article class="panel">
+      <div class="panel-head"><h2>错误明细</h2>
+        <button type="button" class="filter-chip" id="err-filter-chip" hidden></button>
+        <span class="err-meta" id="err-meta">—</span></div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead>
+            <tr><th>级别</th><th>来源</th><th>TAG</th><th>消息</th><th class="num">次数</th><th class="num">最近</th></tr>
+          </thead>
+          <tbody id="err-table-body"><tr><td colspan="6" class="err-empty">暂无错误</td></tr></tbody>
+        </table>
+      </div>
+      <div class="hint">点击任意一行展开堆栈 · 消息为指纹聚类后的首条内容</div>
     </article>
-    <article class="panel" data-chart="cpu">
-      <div class="panel-head"><h2>CPU 占用</h2><span class="legend"><i style="background:#0d9488"></i>App</span><span class="legend"><i style="background:#94a3b8"></i>整机</span></div>
-      <canvas></canvas>
-      <div class="hint">App 为单核归一化口径，多核满载可超过 100%</div>
-    </article>
-    <article class="panel" data-chart="mem">
-      <div class="panel-head"><h2>内存</h2><span class="legend"><i style="background:#16a34a"></i>PSS</span><span class="legend"><i style="background:#94a3b8"></i>可用</span></div>
-      <canvas></canvas>
-      <div class="hint">dumpsys meminfo 约 3 秒刷新一次</div>
-    </article>
-    <article class="panel" data-chart="temp">
-      <div class="panel-head"><h2>温度</h2><span class="legend"><i style="background:#dc2626"></i>°C</span></div>
-      <canvas></canvas>
-      <div class="hint">部分 TV 盒子无 thermal_zone 节点，会显示 N/A</div>
-    </article>
-    <article class="panel" data-chart="errors">
-      <div class="panel-head"><h2>错误率</h2><span class="legend"><i style="background:#dc2626"></i>条 / 分钟</span></div>
-      <canvas></canvas>
-      <div class="hint">logcat 错误按指纹聚类去重后统计 · 点击右下「错误 Top」看详情</div>
-    </article>
+
   </section>
 
   <footer class="footer">
-    <div class="events"><h3>场景标记</h3><ul id="event-list"><li class="empty">暂无标记</li></ul></div>
-    <div class="events"><h3>错误 Top（按指纹聚类）</h3><ul id="error-list"><li class="empty">暂无错误</li></ul></div>
     <div class="meta">
       <p><strong>数据链路</strong>：Android 设备 → 执行机 Agent（adb）→ 本机 Server（WebSocket）→ 本页；每台设备独立会话，点击上方设备卡切换</p>
       <p><strong>回放 / 导出</strong>：选择历史会话可回放，CSV 导出当前选中设备 / 会话的全部样本</p>
       <p id="latency">—</p>
+      <p class="ui-build">界面版本 2026-11-12 17:55（若此处没有「界面版本」，说明打开的是旧页面，请重新加载本机 8765 地址）</p>
     </div>
   </footer>
 
 </div>
-<script src="/app.js"></script>
+<script src="/app.js?v=20261112-1755"></script>
 </body>
 </html>

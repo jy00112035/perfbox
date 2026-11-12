@@ -9,7 +9,9 @@ Noise control, in order:
   1. level filter (default E and up; W optional via config)
   2. scope filter: the app's own pid, plus a small whitelist of system tags
      whose lines explain "why the game died" (lowmemorykiller, ANR, native
-     crash) -- and, when the app pid is unknown, nothing else
+     crash) -- and, when the app pid is unknown, nothing else; libc is further
+     gated to crash signals because its other lines are ROM noise (SELinux
+     property denials) the app cannot act on
   3. fingerprint clustering: identical errors (same exception class + first
      frame, or same tag + digit/hex-normalised message) collapse into one
      cluster; only the first occurrence keeps the full stack, later ones
@@ -26,6 +28,7 @@ import re
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from adb_shell import AdbShell, AdbShellError
@@ -41,20 +44,38 @@ _LINE_RE = re.compile(
 )
 
 # System tags that may not belong to the app process but explain its death.
-# ActivityManager carries "ANR in ..." / "has died" / "Force stopping".
-_SYS_TAGS = {"ActivityManager", "DEBUG", "libc", "tombstoned",
+# ActivityManager carries "ANR in ..." / "has died" / "Force stopping";
+# AndroidRuntime carries Java crash stacks (FATAL EXCEPTION) whose pid is the
+# app pid but which must still be captured even before pidof has caught up.
+_SYS_TAGS = {"ActivityManager", "AndroidRuntime", "DEBUG", "libc", "tombstoned",
              "lowmemorykiller", "am_anr"}
+
+# How many raw lines to remember for replay de-duplication. logcat without a
+# -T marker replays its whole ring buffer on every stream restart, so without
+# this the same crash would be counted again after each reconnect.
+_DEDUP_MAX = 8000
 _AM_RE = re.compile(r"ANR in|ANR detected|died|Kill|Force stopping|Process .* has died")
 
+# libc is mostly ROM noise on TV boxes ("Access denied finding property …" and
+# friends are SELinux denials the app cannot act on); only its crash signals
+# carry diagnostic value, so libc lines are gated on this pattern.
+_LIBC_CRASH_RE = re.compile(r"Fatal signal|SIGSEGV|SIGABRT|SIGBUS|SIGFPE|SIGILL", re.I)
+
 _HEX_RE = re.compile(r"\b0x[0-9a-fA-F]{3,}\b|\b[0-9a-fA-F]{8,}\b")
-_DIGIT_RE = re.compile(r"\d+")
+# Only numbers that are NOT part of an identifier are volatile.  Collapsing
+# every digit (the old behaviour) merged obfuscated class names f123/f456 into
+# one fingerprint and erased which frame actually differed.
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9_$.])\d+")
 _FRAME_RE = re.compile(r"at\s+([A-Za-z0-9_.$]+)\.")
+# A non-fatal exception logged by the app is also followed by stack records.
+_EXC_HEAD_RE = re.compile(r"(?:^|[\s:])([A-Za-z_$][\w.$]*(?:Exception|Error))(?::|\s|$)")
+_FRAME_LINE_RE = re.compile(r"^\s*(?:at\s|Caused by:|Suppressed:|\.\.\.\s+\d+\s+more\b)")
 
 
 def normalize(message):
     """Collapse volatile parts so 500 identical errors share one fingerprint."""
     s = _HEX_RE.sub("<h>", str(message))
-    s = _DIGIT_RE.sub("<n>", s)
+    s = _NUM_RE.sub("<n>", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s[:160]
 
@@ -87,14 +108,19 @@ class LogCapture(threading.Thread):
 
         self.clusters = {}      # fp -> dict(level, tag, pid, msg, count, ...)
         self._stack_buf = None  # crash collector while it lasts
+        self._exc_buf = None    # ordinary exception stack while it lasts
         self.lines_seen = 0
         self.uploaded = 0
+        self._recent = deque()  # raw lines already processed (replay guard)
+        self._recent_set = set()
 
         raw = str(cfg.get("log_raw_path", "errors_raw.log") or "")
         path = Path(raw) if raw else Path("errors_raw.log")
         if not path.is_absolute():
             path = Path(base_dir) / path
         self.raw_path = path
+        # crash evidence packs live next to the raw log (agent/crashlogs/)
+        self.ev_dir = path.parent / "crashlogs"
 
     # ---- public API --------------------------------------------------------
     def set_pkg(self, pkg):
@@ -110,10 +136,16 @@ class LogCapture(threading.Thread):
         # crash: finalise it once no continuation arrived for a while.
         if self._stack_buf is not None and time.time() - self._stack_wall > 2.0:
             self._finish_crash(time.time())
+        if self._exc_buf is not None and time.time() - self._exc_buf["wall"] > 1.5:
+            self._finish_exc()
         with self.lock:
             items = []
             for fp, c in self.clusters.items():
                 if not c["pending"]:
+                    continue
+                # hold the item while the evidence pack is being written so
+                # its file name lands on the first upload (max ~10 s)
+                if c.get("ev_state") == "pending" and time.time() - c.get("ev_wait", 0) < 10:
                     continue
                 item = {"ts": c["first_pending"], "level": c["level"], "tag": c["tag"],
                         "pid": c["pid"], "fp": fp, "msg": c["msg"][:300],
@@ -121,6 +153,8 @@ class LogCapture(threading.Thread):
                 if c["stack"] and not c["stack_sent"]:
                     item["stack"] = "\n".join(c["stack"][:40])[:4000]
                     c["stack_sent"] = True
+                if c.get("evidence"):
+                    item["evidence"] = str(c["evidence"])[:120]
                 c["pending"] = 0
                 c["first_pending"] = None
                 items.append(item)
@@ -152,7 +186,9 @@ class LogCapture(threading.Thread):
                     self.pid_shell.close()
                 self.pid_shell = AdbShell(self.adb, self.serial, "logpid")
             out = self.pid_shell.run("pidof %s" % self.pkg, timeout=5)
-            pids = {p.strip() for p in " ".join(out).split() if p.strip().isdigit()}
+            # compare against the int pid parsed in handle_line; storing str
+            # here silently made `pid in self.app_pids` always False on device.
+            pids = {int(p) for p in " ".join(out).split() if p.strip().isdigit()}
             if pids:
                 self.app_pids = pids
         except (AdbShellError, OSError, ValueError) as exc:
@@ -209,18 +245,43 @@ class LogCapture(threading.Thread):
         ]
         for line in crash:
             self.handle_line("%s %s" % (head(), line), time.time())
+        # Ordinary (non-fatal) exception with its stack: frames must collapse
+        # onto the exception head instead of becoming separate errors.
+        exc = [
+            "E/Lobby:LobbyRepository( 4242): java.net.SocketTimeoutException: timeout",
+            "E/Lobby:LobbyRepository( 4242):     at com.example.game.Net.get(Net.java:42)",
+            "E/Lobby:LobbyRepository( 4242):     at com.example.game.Game.loop(Game.java:17)",
+        ]
+        for line in exc:
+            self.handle_line("%s %s" % (head(), line), time.time())
+        # libc gate: the noise line below must be dropped, the crash signal kept.
+        self.handle_line("%s E/libc(  921): Fatal signal 11 (SIGSEGV) in tid 4242 (game)" % head(),
+                         time.time())
         while not self.stop_event.wait(1):
             n += 1
             now = time.time()
             if n % 3 == 0:
                 self.handle_line("%s E/ActivityManager(  921): ANR in com.example.game "
                                  "(com.example.game/.MainActivity)" % head(), now)
+            elif n % 4 == 0:
+                self.handle_line("%s E/libc(  921): Access denied finding property "
+                                 "\"media.omx.width\"" % head(), now)
             else:
                 self.handle_line("%s E/GameEngine( 4242): Failed to load texture %d"
                                  % (head(), 1000 + n), now)
 
     # ---- parsing -----------------------------------------------------------
     def handle_line(self, line, wall):
+        # logcat replays its whole ring buffer whenever the stream restarts
+        # (see _spawn_stream), so the same physical line would otherwise be
+        # counted again after every reconnect. Timestamped lines are unique
+        # per event, so dropping exact repeats only removes genuine replays.
+        if line in self._recent_set:
+            return
+        if len(self._recent) >= _DEDUP_MAX:
+            self._recent_set.discard(self._recent.popleft())
+        self._recent.append(line)
+        self._recent_set.add(line)
         self.lines_seen += 1
         m = _LINE_RE.match(line)
         if m:
@@ -230,6 +291,8 @@ class LogCapture(threading.Thread):
             # Continuation of a multi-line record (no logcat header).
             if self._stack_buf is not None:
                 self._stack_buf.append(line)
+            elif self._exc_buf is not None:
+                self._exc_buf["lines"].append(line)
             return
         rank = LEVEL_RANK.get(level, 0)
         if self._stack_buf is not None:
@@ -243,17 +306,39 @@ class LogCapture(threading.Thread):
                     self._finish_crash(wall)
                 return
             self._finish_crash(wall)  # fall through and process this line anew
+        if self._exc_buf is not None:
+            # Non-fatal exception stacks are also emitted as same-tag/pid
+            # records (at ... / Caused by: / ... n more). Keep them on the
+            # exception head instead of counting every frame as an error.
+            b = self._exc_buf
+            same = tag == b["tag"] and pid == b["pid"]
+            if same and _FRAME_LINE_RE.match(msg):
+                b["lines"].append(msg)
+                if len(b["lines"]) >= 40:
+                    self._finish_exc()
+                return
+            self._finish_exc()
         take = False
         if pid in self.app_pids:
             take = rank >= self.min_rank or any(k.search(msg) for k in self.keywords)
         elif tag in _SYS_TAGS:
-            take = rank >= self.min_rank and (
-                tag not in ("lowmemorykiller", "ActivityManager")
-                or not self.pkg or self.pkg in msg or _AM_RE.search(msg))
+            if tag == "libc":
+                take = rank >= self.min_rank and _LIBC_CRASH_RE.search(msg)
+            else:
+                take = rank >= self.min_rank and (
+                    tag not in ("lowmemorykiller", "ActivityManager")
+                    or not self.pkg or self.pkg in msg or _AM_RE.search(msg))
         if not take:
             return
 
         self._write_raw(line)
+        if self._exc_buf is not None and ("FATAL EXCEPTION" in msg or "ANR in" in msg):
+            self._finish_exc()
+        # A frame without its exception head carries no standalone meaning
+        # (and the head may have been below the capture threshold). It stays
+        # in errors_raw.log, but is not uploaded as its own error.
+        if self._exc_buf is None and _FRAME_LINE_RE.match(msg):
+            return
         if ("FATAL EXCEPTION" in msg or tag == "DEBUG" and "Fatal signal" in msg):
             self._stack_buf = [msg]
             self._stack_tag = tag
@@ -264,8 +349,30 @@ class LogCapture(threading.Thread):
         if "ANR in" in msg:
             fp = "anr:" + normalize(msg.split("ANR in", 1)[1].split("(")[0])
             self._cluster(fp, "E", tag, pid, "ANR " + msg, None, wall)
+            self._request_evidence(fp, "anr")
+            return
+        if pid in self.app_pids and rank >= 4 and _EXC_HEAD_RE.search(msg):
+            self._exc_buf = {"lines": [msg], "tag": tag, "pid": pid,
+                             "level": level, "wall": wall}
             return
         self._cluster("line:" + normalize(level + tag + msg), level, tag, pid, msg, None, wall)
+
+    def _finish_exc(self):
+        buf, self._exc_buf = self._exc_buf, None
+        if not buf:
+            return
+        lines = buf["lines"]
+        head = lines[0]
+        body = lines[1:]
+        frame = ""
+        for l in body:
+            m = _FRAME_RE.search(l)
+            if m:
+                frame = m.group(1)
+                if frame.startswith("com.") or frame.startswith("org."):
+                    break
+        fp = "exc:%s@%s" % (normalize(head)[:120], frame or "-")
+        self._cluster(fp, buf["level"], buf["tag"], buf["pid"], head, body, buf["wall"])
 
     def _finish_crash(self, wall):
         buf, self._stack_buf = self._stack_buf, None
@@ -287,6 +394,41 @@ class LogCapture(threading.Thread):
         fp = "crash:%s@%s" % (cls, pkg_frame or "-")
         self._cluster(fp, self._stack_level, self._stack_tag, self._stack_pid,
                       " ".join([header] + body[:3]), body, wall)
+        self._request_evidence(fp, "crash")
+
+    # ---- crash evidence packs ----------------------------------------------
+    def _request_evidence(self, fp, kind):
+        """First sighting of a crash/ANR fingerprint: snapshot the phone.
+
+        The live stream only keeps scoped lines; the full logcat dump, meminfo
+        and ANR traces/tombstones are what actually let a dev find the root
+        cause. Runs off the parsing thread; drain() holds the item a few
+        seconds so the pack's file name rides the first upload."""
+        if self.mock or not self.adb:
+            return
+        with self.lock:
+            c = self.clusters.get(fp)
+            if not c or c.get("ev_state"):
+                return
+            c["ev_state"] = "pending"
+            c["ev_wait"] = time.time()
+        threading.Thread(target=self._collect_evidence, args=(fp, kind),
+                         daemon=True).start()
+
+    def _collect_evidence(self, fp, kind):
+        import crashkit
+        name = None
+        try:
+            name = crashkit.collect(
+                crashkit.adb_runner(self.adb, self.serial, timeout=20),
+                self.pkg, kind, fp, self.ev_dir, log=self.log)
+        except Exception as exc:  # noqa: BLE001 - evidence is best-effort
+            self.last_error = "evidence: %s" % exc
+        with self.lock:
+            c = self.clusters.get(fp)
+            if c is not None:
+                c["ev_state"] = "done"
+                c["evidence"] = name or ""
 
     def _cluster(self, fp, level, tag, pid, msg, stack, wall):
         with self.lock:

@@ -108,6 +108,7 @@ class DeviceState:
     def __init__(self, device):
         self.device = device
         self.agent_id = ""
+        self.code_hash = ""
         self.pkg = ""
         self.session_id = ""
         self.running = True
@@ -117,11 +118,13 @@ class DeviceState:
         self.online = False
         self.last_seen = time.time()
 
-    def status(self, labels, primary=False):
+    def status(self, labels, primary=False, server_hash=""):
         return {
             "device": self.device,
             "agent_id": self.agent_id,
             "agent_online": self.online,
+            "code_hash": self.code_hash,
+            "server_hash": server_hash,
             "session_id": self.session_id,
             "running": self.running,
             "pkg": self.pkg,
@@ -159,8 +162,11 @@ class Hub:
     def save_labels(self):
         with self.lock:
             data = dict(self.labels)
+        # Unique temp name: concurrent saves from several agent threads must
+        # not clobber each other's half-written file. os.replace is atomic.
+        tmp = self.labels_path.with_name(
+            "%s.%d.tmp" % (self.labels_path.name, threading.get_ident()))
         try:
-            tmp = self.labels_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                            encoding="utf-8")
             tmp.replace(self.labels_path)
@@ -179,21 +185,26 @@ class Hub:
             device = str(row.get("device") or "").strip()
             if not device or device in self.devices:
                 continue
-            if now - float(row.get("started_at") or 0) > 12 * 3600:
+            sid = row["id"]
+            samples, events = self.store.history(sid, limit=3600)
+            restored = 0.0
+            for r in samples:
+                restored = max(restored, float(r.get("ts") or 0))
+            # Age by the last sample, not by when the session opened: a
+            # long-running run that started >12h ago is still current.
+            last_ts = restored or float(row.get("started_at") or 0)
+            if now - last_ts > 12 * 3600:
                 continue  # ignore stale leftovers from an old run
             st = self._state(device)
-            st.session_id = row["id"]
+            st.session_id = sid
             st.pkg = row.get("pkg") or ""
             st.agent_id = row.get("agent") or ""
             st.running = True
-            samples, events = self.store.history(st.session_id, limit=3600)
-            restored = 0.0
             for r in samples:
                 st.recent.append(self._row_to_msg(r))
-                restored = max(restored, float(r.get("ts") or 0))
             # Use the real last-sample time, not "now": a device whose executor
             # has been off for hours must not look freshly seen.
-            st.last_seen = restored or float(row.get("started_at") or now)
+            st.last_seen = last_ts
             for ev in events:
                 st.events.append({"type": "event", "ts": ev.get("ts", 0),
                                   "label": ev.get("label", ""), "device": device,
@@ -242,7 +253,8 @@ class Hub:
             primary = self._primary_unlocked()
             visible = sorted(self._visible_unlocked(now),
                              key=lambda kv: (not kv[1].online, kv[0]))
-            return [st.status(self.labels, key == primary)
+            server_hash = agent_hash()
+            return [st.status(self.labels, key == primary, server_hash)
                     for key, st in visible]
 
     def session_for_device(self, device):
@@ -296,7 +308,7 @@ class Hub:
     def new_session(self, st, pkg=None):
         with self.lock:
             sid = new_session_id()
-            if pkg:
+            if pkg and valid_pkg(pkg):
                 st.pkg = pkg
             self.store.create_session(sid, st.device, st.pkg, st.agent_id)
             st.session_id = sid
@@ -434,8 +446,11 @@ class Hub:
                 st.last_seen = time.time()
                 if msg.get("agent_id"):
                     st.agent_id = str(msg["agent_id"])[:120]
-                if msg.get("pkg"):
-                    st.pkg = str(msg["pkg"])[:120]
+                code_hash = str(msg.get("code_hash") or "").strip().lower()
+                st.code_hash = code_hash if re.fullmatch(r"[0-9a-f]{6,32}", code_hash) else ""
+                pkg_in = str(msg.get("pkg") or "")[:120]
+                if pkg_in and valid_pkg(pkg_in):
+                    st.pkg = pkg_in
                 self._ensure_session(st)
                 self.store.bind_session(st.session_id, st.device, st.pkg, st.agent_id)
                 self.primary = device
@@ -459,12 +474,11 @@ class Hub:
                 self._ensure_session(st)
                 if not msg.get("session"):
                     msg["session"] = st.session_id
-                if msg.get("pkg"):
-                    if msg["pkg"] != st.pkg:
-                        st.pkg = msg["pkg"]
-                        self.store.set_pkg(st.session_id, st.pkg)
-                else:
-                    msg["pkg"] = st.pkg
+                pkg_in = str(msg.get("pkg") or "")[:120]
+                if pkg_in and valid_pkg(pkg_in) and pkg_in != st.pkg:
+                    st.pkg = pkg_in
+                    self.store.set_pkg(st.session_id, st.pkg)
+                msg["pkg"] = st.pkg
                 msg["device"] = device
                 msg["srv_ts"] = time.time()
                 current = st.session_id
@@ -497,7 +511,8 @@ class Hub:
                 live = [{"ts": r[3], "level": r[4], "tag": r[5], "pid": r[6],
                          "fp": r[7], "msg": r[8],
                          "stack": "\n".join((r[9] or "").splitlines()[:15]),
-                         "count": r[10]} for r in added]
+                         "evidence": r[10] or "",
+                         "count": r[11]} for r in added]
                 self.broadcast({"type": "errors", "device": device,
                                 "session": sid, "items": live})
             conn.send_json({"type": "ack", "seq": seq, "session": sid})
@@ -549,6 +564,8 @@ class Hub:
             self.push_status()
         elif cmd == "pkg":
             pkg = str(msg.get("pkg", ""))[:120]
+            if pkg and not valid_pkg(pkg):
+                return
             with self.lock:
                 st.pkg = pkg
                 self.store.set_pkg(st.session_id, pkg)
@@ -570,10 +587,42 @@ class Hub:
             sid_req = str(msg.get("session") or sid)[:64]
             samples, events = self.store.history(sid_req)
             info = self.store.session_info(sid_req)
+            keep = self.store.keep_days or 0
+            started = float(info.get("started_at") or 0) if info else 0
+            archived = bool(keep > 0 and info and not samples
+                            and started and started < time.time() - keep * 86400)
             conn.send_json({"type": "history", "session_id": sid_req,
                             "samples": samples, "events": events,
                             "errors": self.store.error_items(sid_req, 2000),
-                            "device": info.get("device", device), "replay": True})
+                            "device": info.get("device", device),
+                            "pkg": info.get("pkg", ""), "replay": True,
+                            "archived": archived, "keep_days": keep})
+
+
+def _pump(conn, dispatch, on_close, ping=15.0, timeout=45.0):
+    """Run the receive loop with a ping watchdog.
+
+    A client that vanishes without a FIN (Wi-Fi drop, box power-off) would
+    otherwise stay "online" until the OS gives up on the TCP socket. Pinging
+    keeps last_rx fresh; a stale last_rx forces the connection closed.
+    """
+    stop = threading.Event()
+
+    def watchdog():
+        while not stop.wait(ping):
+            if not conn.alive:
+                return
+            if time.time() - conn.last_rx > timeout:
+                conn.close()
+                return
+            conn.send_ping()
+
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        conn.recv_loop(dispatch)
+    finally:
+        stop.set()
+        on_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -673,8 +722,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/csv":
             sid = self._resolve_session(q)
             data = "\ufeff" + self.hub.store.export_csv(sid)
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(sid)) or "session"
             self._send(data, "text/csv; charset=utf-8", 200,
-                       {"Content-Disposition": 'attachment; filename="perfbox_%s.csv"' % sid})
+                       {"Content-Disposition": 'attachment; filename="perfbox_%s.csv"' % safe})
             return
         if p == "/favicon.ico":
             self._send(b"", "image/x-icon", 204)
@@ -703,16 +753,12 @@ class Handler(BaseHTTPRequestHandler):
         conn = WSConnection(self.connection, self.rfile, mask=False)
         if role == "agent":
             self.hub.add_agent(conn)
-            try:
-                conn.recv_loop(lambda msg: self.hub.on_agent_message(conn, msg))
-            finally:
-                self.hub.remove_agent(conn)
+            _pump(conn, lambda msg: self.hub.on_agent_message(conn, msg),
+                  lambda: self.hub.remove_agent(conn))
         else:
             self.hub.add_viewer(conn)
-            try:
-                conn.recv_loop(lambda msg: self.hub.on_viewer_message(conn, msg))
-            finally:
-                self.hub.remove_viewer(conn)
+            _pump(conn, lambda msg: self.hub.on_viewer_message(conn, msg),
+                  lambda: self.hub.remove_viewer(conn))
         conn.alive = False
 
 
@@ -725,15 +771,42 @@ class Server(ThreadingHTTPServer):
         self.hub = Hub(store, token)
 
 
+def _retention_loop(store, days, every=6 * 3600):
+    """Strip rows past the retention window on a long-running server.
+
+    VACUUM is left to startup only: freed pages go straight to SQLite's
+    freelist and are reused by new samples, so the file plateaus instead of
+    growing forever. Running a full VACUUM while agents are writing would
+    stall their inserts.
+    """
+    while True:
+        time.sleep(every)
+        try:
+            n = store.purge_older_than(days)
+            if n:
+                print("[retention] purged %d rows older than %d days" % (n, days))
+        except Exception as exc:  # noqa: BLE001 - retention must never kill the server
+            print("[retention] failed: %s" % exc)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--token", default="perfbox")
     ap.add_argument("--db", default=str(ROOT / "perfbox.db"))
+    ap.add_argument("--keep-days", type=int, default=30,
+                    help="retention window for samples/errors/events; 0 disables")
     args = ap.parse_args()
 
     store = Store(args.db)
+    store.keep_days = args.keep_days
+    purged = store.purge_older_than(args.keep_days)
+    if purged:
+        store.vacuum()  # startup only: nothing else is writing yet
+    if args.keep_days > 0:
+        threading.Thread(target=_retention_loop, args=(store, args.keep_days),
+                         daemon=True).start()
     srv = Server((args.host, args.port), Handler, store, args.token)
     ip = lan_ip()
     print("PerfBox server listening on %s:%d" % (args.host, args.port))
@@ -742,6 +815,9 @@ def main():
     print("             (put this exact url in config.json on EVERY executor PC)")
     print("  agent code: %s (executors auto-update against this hash)" % agent_hash())
     print("  database  : %s" % args.db)
+    print("  retention : %s" % (
+        "keep %d days (startup purge removed %d rows)" % (args.keep_days, purged)
+        if args.keep_days > 0 else "disabled"))
     print("  firewall  : allow inbound TCP %d on this PC" % args.port)
     print("  devices   : %s" % (", ".join(d["device"] for d in srv.hub.devices_status())
                                   or "none yet (waiting for agents)"))

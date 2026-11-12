@@ -8,6 +8,7 @@ replays whatever is left.
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 FIELDS = [
@@ -23,6 +24,7 @@ class Spool:
         self.max_items = max_items
         self.lock = threading.Lock()
         self.items = []
+        self._last_trim_warn = 0.0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.exists():
             try:
@@ -31,10 +33,15 @@ class Spool:
                         line = line.strip()
                         if not line:
                             continue
-                        rec = json.loads(line)
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            # One truncated line (power loss mid-append) must
+                            # not throw away every other buffered sample.
+                            continue
                         if isinstance(rec.get("seq"), int):
                             self.items.append(rec)
-            except (OSError, ValueError):
+            except OSError:
                 self.items = []
             self._rewrite()
 
@@ -51,15 +58,24 @@ class Spool:
             if len(self.items) > self.max_items:
                 self.items = self.items[-self.max_items:]
                 self._rewrite()
+                now = time.monotonic()
+                if now - self._last_trim_warn > 60:
+                    self._last_trim_warn = now
+                    print("[spool] buffer full (%d); dropping oldest unacked "
+                          "samples" % self.max_items)
             else:
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             self._save_seq(rec.get("seq", 0))
 
     def ack(self, seq):
+        # Remove exactly the record the server confirmed. A cumulative
+        # "everything <= seq" removal let a live sample's ack wipe replay
+        # records that had not been sent yet when the link dropped mid-replay,
+        # silently losing those points.
         with self.lock:
             before = len(self.items)
-            self.items = [r for r in self.items if r.get("seq", 0) > seq]
+            self.items = [r for r in self.items if r.get("seq", 0) != seq]
             if len(self.items) != before:
                 self._rewrite()
 

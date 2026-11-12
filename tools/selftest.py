@@ -21,7 +21,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "server"))
+sys.path.insert(0, str(ROOT / "agent"))
 from common.ws import WSClient  # noqa: E402
+from storage import Store  # noqa: E402
+from logprobe import normalize  # noqa: E402
 
 PORT = 8799
 TOKEN = "selftest"
@@ -76,6 +80,36 @@ def main():
         check("server health", wait_health())
         if not checks[-1][1]:
             return 1
+        frame = normalize("at f123.a(Unknown Source:42)")
+        check("fingerprint keeps obfuscated class names",
+              frame != normalize("at f456.a(Unknown Source:42)") and ":<n>" in frame,
+              frame)
+
+        # --- retention: old time-series rows go, session metadata stays ---
+        ret = Store(str(tmp / "retention.db"))
+        now = time.time()
+        old_ts, new_ts = now - 40 * 86400, now - 3600
+        ret.create_session("old-sess", "DEV-A")
+        ret.create_session("new-sess", "DEV-A")
+        for sid, ts in (("old-sess", old_ts), ("new-sess", new_ts)):
+            for seq in (1, 2):
+                ret.insert_sample({"session": sid, "device": "DEV-A", "ts": ts + seq,
+                                   "seq": seq, "metrics": {"fps": 60}})
+            ret.add_event(sid, ts + 1, "开局", "DEV-A")
+            ret.insert_errors(sid, "DEV-A", "a", 1,
+                              [{"ts": ts, "msg": sid, "fp": "fp-" + sid, "level": "E"}])
+        deleted = ret.purge_older_than(30)
+        count = lambda sid: sum(  # noqa: E731
+            ret.db.execute("SELECT COUNT(*) FROM %s WHERE session_id=?" % t,
+                           (sid,)).fetchone()[0] for t in ("samples", "errors", "events"))
+        old_left, new_left = count("old-sess"), count("new-sess")
+        sessions_left = ret.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        ret.vacuum()
+        ret.db.close()
+        check("retention purges old rows, keeps sessions",
+              deleted == 4 and old_left == 0 and new_left == 4 and sessions_left == 2,
+              "deleted=%d old=%d new=%d sessions=%d" %
+              (deleted, old_left, new_left, sessions_left))
 
         messages = []
         viewer = WSClient("ws://127.0.0.1:%d/ws?role=viewer&token=%s" % (PORT, TOKEN),
@@ -128,6 +162,14 @@ def main():
                      for i in (m.get("items") or [])]
         check("logcat errors fan out to viewers", len(err_items) >= 5,
               "%d items" % len(err_items))
+        exc_items = [i for i in err_items if i.get("tag") == "Lobby:LobbyRepository"]
+        check("ordinary exception keeps its stack",
+              any("com.example.game.Net.get" in str(i.get("stack") or "")
+                  for i in exc_items),
+              "%d lobby items" % len(exc_items))
+        check("stack frames are not separate errors",
+              not any(str(i.get("msg") or "").lstrip().startswith("at ")
+                      for i in err_items))
 
         time.sleep(0.6)
         acked_spool_empty = not spool.exists() or not spool.read_text(encoding="utf-8").strip()
@@ -153,6 +195,9 @@ def main():
                   for s in errdata.get("summary", [])),
               "total=%s clusters=%d" % (errdata.get("total"),
                                          len(errdata.get("summary", []))))
+        check("error summary includes generic exception cluster",
+              any(str(s.get("fingerprint", "")).startswith("exc:")
+                  for s in errdata.get("summary", [])))
 
         with urllib.request.urlopen(BASE + "/api/version", timeout=3) as resp:
             ver = json.load(resp)
