@@ -1,6 +1,6 @@
 # PerfBox 交接文档（Agent 接手用）
 
-> 更新：2026-11-12 17:55 · 基线提交 `85b4530` · 作者会话：报错页口径与普通异常栈归并
+> 更新：2026-11-15 · P2 收尾 + App 更新服务端 + Excel/CSV 用例导入（P3）+ 复测保留历史（P4）+ 项目与版本管理
 > 面向对象：**接管本项目的另一个 AI Agent**。读完这份就能独立改代码、部署、验证。
 > 更细的协议与真机校准记录在 `protocol.md` / `README.md`，本文不重复，只给「必须知道」和「别踩」。
 
@@ -24,7 +24,9 @@
 | 在线执行机① | `焦糖布叮` / 设备 `YDG01010000291`（USB 直连），会话 `20261110-164514-9eaa`，running |
 | 在线执行机② | `LAPTOP-TG7JLB86` / 设备 `192.168.20.170:5555`（WiFi adb），会话 `20261110-164633-351c`，running |
 | 数据 | `server/perfbox.db`（**未入库**，`*.db` 已 gitignore），两台各 3600 样本 |
+| 测试平台 | 阶段 1–3 + 项目与版本 **P1/P2** 已完成（`server/testapi.py` + `server/static/test.html|test.js`）：http://127.0.0.1:8765/test.html?token=perfbox ；run 开工自动新建性能会话并写 `sessions.case_run_id`，结单关闭；结果页真实性能汇总 + 看板 `#session=` 回放；录制端 `/ws?role=recorder` 已接通 start/stop/cancel 与重连补发；P1 四表 + 种子「体感游戏 A / 基线 / v1.0」；P2 版本内维护（拉取/追加/未纳入/差异四计数/本版不要/版本内新增修改）与分配页三级模块树 + 类型筛选 + 分页 + 跨页勾选 + 分配预览（基线不可分配）；P3 Excel/CSV 用例导入只进基线（预览/重复策略/逐行错误/整批回滚/digest 防串）已完成；P4 复测保留历史（`POST /assignments/<id>/rerun`、结果默认按「版本+用例+人」取最新、`results/history`、`runs/completed`）已完成；**项目与版本管理已完成**：用例页顶部统一「项目 / 版本 / 你现在在」导航（用例、分配、结果三页同步），「管理项目与版本」支持新建项目（自动基线 + v1.0）、改名、停用/启用、新建版本/归档/恢复，停用与归档均不删历史；**连接总览已完成**：工位页顶部三路状态（采集端 / 执行 App / 录制端）+「多久前还在」+ 可点开的红灯人话，口径见 `protocol.md`「连接总览口径」；**车间地图首页已完成**：默认首页按工位铺方块（灰/蓝/橙/红）、方块内三盏灯与实时计时、今日账可点跳转、方块右侧详情含曲线与视频入口，导航统一为 首页/用例/分配/结果/工位/监控台，数据源 `GET /api/test/home`，口径见 `protocol.md`「车间地图口径」；**首页方块已放大**（360–460 px 自适应、字号同步提升、单块封顶，1366/1920 无横向滚动）；**连接总览已显示执行 App 人员**（`X-PerfBox-Person`/`person_id` 上报 id，显示时取人员名，未上报「未选人员」、历史「未记录」，`stations.app_person_id`）；**记录页按天筛选 + 关键字搜索已完成**（三接口统一 `q`，匹配标题/编号/备注，`date` 按结束时间落天，备注命中给片段），口径见 `protocol.md`「记录页筛选与搜索」；**录制机拆分已完成**：`recorders` 台账（稳定 `recorder_id`、改名、未绑工位 `station_id=0` 可跨工位）、`GET/PUT /api/test/recorders`、run/rerun 支持 `recorder_id` 与 `rec_reason`、命令按 uid 精确下发、结果/连接总览显示「录制手机 · 名字」；**首页三路灯已改为可换行不省略**（盒子尾号、App 人员名/未选人员、录制手机机器名 + 工位），1366/1920 无横向滚动 |
 | 代码 | 工作区干净，`main` 分支，`baeca50` 首次提交 |
+| App 更新 | **服务端已就绪**（`/api/test/app/version|download|report`、`server/apks/`、`tools/publish_apk.py`，selftest 覆盖）；两个 App 端的检查/下载/签名校验由另一条线实现。生产 8765 与 8771 尚未重启加载，需要时按用户授权重启 |
 | ⚠️ 关键遗留 | **两台执行机跑的还是旧代码**（没有 `agent/logprobe.py`、`agent/update.py`、`agent/gui.py` 的最近改动）。自动升级只对「已经在跑新代码」的机器生效，所以**必须手动各拷一次** `dist/perfbox-executor.zip` 解压重启，之后才能靠自动升级。 |
 
 清空历史数据：停两端 → 删 `server/perfbox.db` + `agent/spool_*.jsonl(.seq)` → 重启（`labels.json` 想重置一起删）。
@@ -37,9 +39,11 @@
 |---|---|---|---|
 | `common/ws.py` | 239 | 手写 RFC6455 帧编解码 + `WSClient`（含线程收帧、ping/pong） | 协议层、重连、心跳。**不要引入 websockets 库** |
 | `common/version.py` | 20 | `code_hash()`：对 `agent/*.py` + `common/*.py` 做 md5 内容哈希 | 版本号机制的唯一实现处 |
-| `server/app.py` | 832 | HTTP 路由 + `/ws` 升级 + `Hub`（设备分片）+ `DeviceState` + 指令下行 + 保留期清理循环 | 新增接口、改看板数据、改聚合逻辑 |
-| `server/storage.py` | 285 | SQLite 建表与写入/查询：sessions / samples / events / **errors**；`purge_older_than(days)` / `vacuum()` | 加指标列、加查询 |
-| `server/static/*` | 1597 | 看板：7 KPI + 6 组曲线 + 内存分析 + 错误面板 + 设备卡（原生 JS，无框架、无 CDN） | 改 UI。**禁止外链资源**（内网离线） |
+| `server/app.py` | 1229 | HTTP 路由 + `/ws` 升级 + `Hub`（设备分片、viewer、**recorder**）+ `DeviceState` + 指令下行 + 保留期清理循环 + 测试平台路由分发（`_maybe_test`）+ 端口重复绑定防护（`_port_listening`） | 新增接口、改看板数据、改聚合逻辑 |
+| `server/testapi.py` | 2366 | **测试平台全部业务**：用例 / 分配 / 结果 / 工位人员 CRUD、run 生命周期与工位软锁、run↔`sessions.case_run_id` 绑定、录制指令中转（`rec_command_message`）、multipart 流式上传、视频 Range 点播、按 run 整组过期清理、项目/版本下发与 `version_id` 过滤、P2 版本维护（tree/types/ids/impact、versions pull/append/unpulled/diff、assignments preview） | 测试平台功能都加在这里，别往 `app.py` 堆 |
+| `server/storage.py` | 2132 | SQLite 建表与写入/查询：sessions / samples / events / **errors** + persons / stations（`app_seen`、`app_person_id`）/ cases / assignments / runs + **projects / project_versions / version_pull_items / version_case_changes** + **recorders**；9+7 列迁移与存量回填、`version_case_rows()` 生效集解析、`baseline_case_index()` / `apply_case_import()`（导入单事务）、`list_results(..., q=)`（标题/编号/备注 LIKE）、`upsert_recorder/rename_recorder/list_recorders/last_recorder_for`、`purge_older_than(days)` / `vacuum()` / `expire_stale_runs()` / `session_perf_summary()` / `set_run_rec()` / `pending_rec_runs()` | 加指标列、加查询 |
+| `server/caseimport.py` | 560 | Excel/CSV 导入：xlsx 用 `zipfile + ElementTree` 解析（sharedStrings / inlineStr / 合并单元格提示）、表头别名词典、16 列映射、优先级与步骤校验、缺测试项计数、重复策略分类、digest、模板生成 | 改导入列、别名、校验规则、错误码 |
+| `server/static/*` | 2400 | 看板：7 KPI + 6 组曲线 + 内存分析 + 错误面板 + 设备卡，`#session=` 深链回放；测试管理页 `test.html` + `test.js`（原生 JS，无框架、无 CDN；工位表含 Agent / 录制端双状态；用例页顶部统一项目/版本导航 + 「你现在在」+ 管理项目与版本弹层（新建/改名/停用、版本新建/归档）+ Excel/CSV 导入弹层；分配页三级模块树 + 类型筛选 + 分页 + 跨页勾选，版本范围与用例页同步） | 改 UI。**禁止外链资源**（内网离线） |
 | `agent/agent.py` | 430 | 主循环：hello/session、1 Hz 采样上报、seq/spool/ack、包名跟随、错误上报循环、启动自升级 | 采集调度、连接生命周期 |
 | `agent/probes.py` | 641 | Frame / Cpu / Mem / Thermal 四个探针，`build_probes()` 是**可插拔入口** | 加指标（GPU、功耗）从这里进 |
 | `agent/logprobe.py` | 476 | 流式 `adb logcat`、普通异常栈归并、指纹归一化聚类、2 s 批量上报、原始日志滚动 2MB×2、mock 合成 | 错误采集规则、过滤噪音 |
@@ -50,7 +54,9 @@
 | `agent/adb_shell.py` | — | 长连交互式 `adb shell`（省掉每次起进程的开销） | adb 交互性能 |
 | `agent/spool.py` | — | JSONL spool 读写、原子重写、seq 持久化 | 断线补传 |
 | `tools/make_bundle.py` | 479 | 生成 `dist/perfbox-executor.zip`：注入 LAN IP、打进 `bin/adb.exe`、写 `AGENT_PROMPT.md` | 改部署包内容 |
-| `tools/selftest.py` | 322 | **29 项**端到端自测（起真 server + mock agent + viewer） | 加断言。改完功能必须补一条 |
+| `tools/selftest.py` | 1681 | **114 项**端到端自测（起真 server + mock agent + viewer + recorder；测试平台用独立临库与临时 artifacts/apks 目录；stdout 分线程抽干，防 PIPE 满导致假挂死） | 加断言。改完功能必须补一条 |
+| `tools/publish_apk.py` | 132 | 发布执行端/录制端 APK：校验 `x.y.z` 只增、算 SHA-256、原子写 `index.json`、留 5 版并删旧包 | 发布入口；不要手工改 index.json |
+| `tools/reset_cases.py` | 97 | 一次性清库：备份后只删 cases/assignments/runs，保留性能会话与采样；默认 dry run | 清测试数据、不要扩表范围 |
 | `tools/viewer_check.py` | 108 | 看板链路校验 10 项（快照/设备条/select 切换/回放） | 改前端后跑一遍 |
 
 `dist/`、`yd1072_20261109/`（145 MB 游戏 APK）、`tmp/`（截图）、`*.db`、`*.jsonl`、`*.log` 都已 **gitignore**，不要提交。`dist/` 由 `python tools/make_bundle.py` 重新生成。
@@ -74,6 +80,18 @@
 13. **`bat` 脚本必须 CRLF**；终端中文依赖 `chcp 65001`。
 14. **保留策略只删数据行，不删会话元数据**：`purge_older_than(days)` 按 `ts` 删 `samples/errors/events`，`sessions` 保留（过期会话在历史里仍可见，`load` 回 `archived: true` 让前端提示「仅保留会话记录」）。`VACUUM` **只在启动时**做；运行期 6 小时清理不 VACUUM（会锁库、拖慢写盘），删掉的页留给后续写入复用，文件大小稳定在峰值。`--keep-days 0` 关闭全部清理。
 15. **栈帧不算独立错误**。采集侧：普通应用异常头之后 1.5 秒内的 `at ...` / `Caused by:` / `Suppressed:` / `... n more` 归入同一条错误一起上报，孤立栈帧只写原始日志；指纹归一化只折叠「非标识符内」的数字，`f123` / `f456` 这类混淆类名不能被合并。展示侧：历史库里遗留的栈帧行从总数/排行里排除，渲染时按 TAG + pid、3 秒内归并到最近一条头部记录，只在明细里显示「另归并 N 行栈帧（未计入错误数）」。来源分类：`FATAL EXCEPTION` / `Fatal signal` 标「崩溃」，按 `Process:` 与被测包名判断系统/应用；其余按 TAG 分「系统」「应用」。
+16. **测试平台代码放 `server/testapi.py`**，`app.py` 只保留 `_maybe_test()` 分发与 `do_PUT/do_DELETE`。所有 `/api/test/*` 必须校验 `?token=`（401 `bad_token`），`/test.html`、`/test.js` 本身不需要 token。
+17. **工位同时只允许 1 条 run**。开工前用 `runs.station_id + status='running'` 查重，占用中返回 409 `station_busy`；Server 启动时 `expire_stale_runs(12)` 把超过 12 小时仍 running 的置 `error`。结单只能从 `running` 出发，同状态重复 200 `duplicate:true`，改状态 409 `run_finished`。
+18. **视频分段按 run 归组，按段幂等、按组清理**。命名 `<run_id>.mp4`（seg 0）/ `<run_id>-NN.mp4`（seg N），统一前缀即 run_id，`_run_group_files()` 从目录重建组。上传先写 `.part` 再 `os.replace`；同段重传是覆盖而非 409；单文件 500 MB 上限。清理按组内最新 mtime 判年龄、按组最旧优先整组删（`--artifact-days` 14 / `--artifact-gb` 300），删完置 `video_state='expired'`。点播文件名必须过白名单正则，且 `resolve().parent` 必须等于 `server/artifacts/`。
+19. **开发验证绝不动生产**。生产 8765 + `server/perfbox.db` 正在真实采集：验证一律用 8773+ 临时端口与 `sqlite3 backup()` 拷出的库副本（`tmp/devdb/`），artifacts 用 `PERFBOX_ARTIFACTS` 指向临时目录；`selftest.py` 自己起临时实例、临时库、临时 artifacts。
+20. **同一端口只允许一个 Server**。`app.py` 的 `_port_listening()` 在打开数据库前探活 `127.0.0.1:<port>`，已有监听则打印原因并以退出码 2 退出。Windows 的 `SO_REUSEADDR` 会让两个实例静默共存并把请求随机分走，曾造成「样本丢失」假象；不要为了「重启快一点」去掉这个探活。selftest 也每次用 `bind(0)` 取空闲端口 + 唯一 token，并发跑互不干扰。
+21. **录制端走 `/ws?role=recorder`，Server 中转**。录制 APK 上线发 `hello{station_id,device}` 绑定工位；开工/结单/取消由 `testapi.recorder_command()` 经 Hub 下发 `rec_start/rec_stop/rec_cancel`（同一帧同时带 `type` 与 `action`，录两种格式）。录制端回 `rec_event{run_id,event}` 落 `runs.rec_state/rec_reason`。离线不阻塞 run：指令留 pending，重连后 `Hub.replay_rec()` 补发；**已确认 `stopped` 的 run 不重复下发**（`pending_rec_runs()` 只取 pending 状态）。录入失败置 `failed`，不要吞。
+22. **版本生效集只有 `Store.version_case_rows()` 一个解析入口**：基线视图 = 基线行 + 存量 `version_id=0` 行；发布版本 = `version_pull_items` 中**未被 `modify/drop` 覆盖**的基线行 + `add/modify` 的版本行。已拉取又被修改的基线行必须排除（否则会重复计数）。`version_pull_items` 是唯一来源，`baseline_cutoff` 只作快照凭据，不参与解析。
+23. **版本内维护的边界**：`drop`（本版不要）只能打在已拉入条目上（未拉入 400 `case_not_pulled`，本版新增行 `drop_added_not_allowed`），只写 `version_case_changes` 不删内容；`PUT` 在版本视图遇到基线行时复制成本版独立行（`owner_kind=version` + `baseline_case_id` + `op=modify`），基线行不动；改基线前 `GET /cases/<id>/impact` 提示受影响版本数。四个计数口径固定：本版用例数 = 已拉入 − 剔除 + 新增，差异合计 = 新增 + 修改 + 剔除，未纳入数 = 基线总数 − 已拉入。
+24. **分配只认版本、基线不可分配**：`POST /assignments` 与 `/preview` 必须带发布 `version_id`（基线 400 `baseline_cannot_assign`），只接受该版本生效集内的 id（其余进 `invalid`），判重键 `version_id + case_id + person_id + station_id` 且 `state=0`。三级模块树（`cases.module_l1/l2/l3`，缺级补「未分类」）与类型筛选（`func/perf/other`，由原「测试项」归一）是「并且」关系；切换任一条件前端重算计数、清空勾选、回第 1 页；勾选是前端 id 集合，跨页保留。
+25. **App 更新必须 fail-open**：`/app/version` 只在「清单完整且 APK 文件大小匹配」时给 `update/mandatory`；清单缺失 → `policy=no_release`、损坏/文件缺失 → `policy=degraded`，都是 200 + `update=false` + `mandatory=false`，App 拿到即放行，不要让它自己猜异常。`app` 参数非法才 404。版本码 `x*10000+y*100+z` 只增不减，发布只走 `tools/publish_apk.py`（原子写 index，留 5 版）。下载只服务 `server/apks/<app>/` 下 `<app>-<code>-<x.y.z>.apk`，支持 Range；`server/apks/` 不参与 artifacts 保留清理。
+26. **复测只追加、不覆盖**：`rerun` 在旧 run 之后新开一条，`runs.rerun_of` 指向上一条有效 run；旧的 run/视频/会话一律不动。结果列表默认 `latest=1`，去重键是 **（version_id, case_id, person_id）**，同用例不同人各一行；`attempt/attempts/is_latest` 同键编号。`cancelled` 的 run 不占号、不进历史、不计入「今天跑完」，`tasks.done_today` 与 `runs/completed` 统一按 `ended_at`。复测前置：分配至少有一次已结束的有效 run（否则 400 `rerun_not_ready`），同分配还有 `running` 的 run 则 409 `run_running`。
+27. **项目/版本只停用、只归档，绝不删除**：`projects.active=0` 与 `project_versions.state='archived'` 都是软状态，默认下拉隐藏、`all=1` 仍可查，历史 run 与结果不受影响；基线不可归档。新建项目在一个事务里同时建「基线」和 `v1.0`，不允许留下没有可分配版本的空项目。用例页顶部的项目/版本是**全局唯一范围**，分配页与结果页不得各存一份：选基线时结果按 `project_id` 看整个项目，选发布版本时按 `version_id` 只看本版。
 
 ---
 
@@ -83,14 +101,18 @@
 # 工作目录
 cd C:/Users/Admin/WorkBuddy/2026-11-10-13-46-16/perfbox
 
-# 自测（约 25 秒，29 项，改完必跑）
+# 自测（约 60 秒，114 项，改完必跑）
 python tools/selftest.py
 
 # 启动 Server（重启前先查端口占用，确认后再停现有进程）
-python server/app.py --port 8765 --token perfbox --keep-days 30
+python server/app.py --port 8765 --token perfbox --keep-days 30 --artifact-days 14 --artifact-gb 300
 
 # 生成执行机部署包（自动注入本机 LAN IP + 打包 adb.exe）
 python tools/make_bundle.py            # → dist/perfbox-executor.zip (~4 MB)
+
+# 发布 App 安装包（版本码只增不减；写 server/apks/<app>/index.json）
+python tools/publish_apk.py --app executor --file path/to/app-release.apk --version 1.2.0 --notes "..." [--mandatory] [--min-supported 1.1.0]
+python tools/publish_apk.py --app recorder --file path/to/recorder.apk --version 1.0.1
 
 # 看板链路校验（需 Server 在跑）
 python tools/viewer_check.py
@@ -110,6 +132,8 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
   "http://127.0.0.1:8765/?token=perfbox"
 ```
 
+测试管理页的四个 Tab 需要实际点击切换，用 CDP 驱动 Edge（参考 `tmp/cdp_test_shot.py`：`--remote-debugging-port` + `Page.navigate` / `Runtime.evaluate` / `Page.captureScreenshot`，stdout 加 `line_buffering=True`），截图在 `tmp/shot/`。
+
 ---
 
 ## 5. 数据模型 / 接口速查
@@ -119,14 +143,18 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 - `samples(…, ts, seq, fps, jank, frame_p95_ms, frame_max_ms, cpu_app, cpu_total, mem_pss_mb, mem_avail_mb, temp_c)`，`UNIQUE(session_id, device, seq)`
 - `events(id, session_id, ts, label, device)` — 场景打点
 - `errors(id, session_id, device, agent, ts, level, tag, pid, fingerprint, message, stack, evidence, count, rec_seq, item_idx)`，`UNIQUE(session_id, device, rec_seq, item_idx)`
+- 测试平台五张表（阶段 1）：`persons` / `stations` / `cases` / `assignments` / `runs`，字段见 `protocol.md` v1.0；`runs` 含 `assignment_id, station_id, session_id, pkg, video, video_state, uploaded_bytes, executor_version, executor_code, recorder_version, recorder_code, recorder_uid, recorder_name, rerun_of`（`recorder_uid/recorder_name/rerun_of` 迁移时自动补列，旧行空串），`sessions` 新增 `case_run_id`（阶段 3 接线用）；`stations` 增 `app_seen`（执行 App 最后一次带工位身份的请求时间，连接总览用）；`recorders` 台账 `uid PK, name, model, station_id, station_name, device, version, version_code, legacy, renamed, last_seen, created_at, updated_at`（`renamed=1` 后 APK 重连不再覆盖名字）
+- 项目与版本（P1/P2）：`cases` 增 `project_id/version_id/case_no/owner_kind/baseline_case_id/case_type/case_type_raw/module_l1/module_l2/module_l3`；P3 再增 `test_item/design_method/coverage/body_action/test_data/overlap_refs/requirement_ref`（导入 16 列中的文本列，旧行为空串）；`assignments` 增 `version_id/station_id`；另四表 `projects` / `project_versions` / `version_pull_items` / `version_case_changes`（定义见 `protocol.md` v0.9）。启动时把 `module_l1` 为空且 `suite` 非空的存量行回填 `module_l1=suite`
+- App 更新：不建表。`server/apks/<app>/index.json` + 安装包（`--apk-dir`/`PERFBOX_APKS` 可改），App 上报追加到 `server/apks/<app>/report.log`；`runs` 四列只做版本对账
 
-默认保留 30 天（`--keep-days`），过期只删数据行、保留 `sessions` 元数据；启动时 purge + `VACUUM`，运行期每 6 小时 purge。
+默认保留 30 天（`--keep-days`），过期只删数据行、保留 `sessions` 元数据；启动时 purge + `VACUUM`，运行期每 6 小时 purge。视频另按 `--artifact-days 14` / `--artifact-gb 300` 双上限**按 run 整组**清理。App 安装包在 `--apk-dir`（默认 `server/apks`，或 `PERFBOX_APKS`），**不参与**上述保留策略。
 
 **HTTP**：`/api/health` `/api/devices` `/api/sessions` `/api/labels` `/api/history?session=` `/api/errors?session=` `/api/csv?session=` `/api/version` `/api/update`
-**WS**：`/ws?role=agent|viewer&token=`
-**消息类型**：agent→`hello/sample/labels/label/errors/status`；server→agent `session/ack/command`；viewer→`command{select,start,stop,pkg,tag,load}`；server→viewer `snapshot/focus/sample/errors/session/status/labels/label/event/history/command`
+**测试平台 HTTP**：`/test.html` `/test.js` + `/api/test/{bootstrap,projects,versions,cases,assignments,tasks,results,persons,stations,runs,upload,video,app/version,app/download,app/report}`（P2 新增 `cases/tree|types|ids|<id>/impact|restore`、`versions/<id>/pull|append|unpulled|diff`、`assignments/preview`；P3 新增 `cases/import/template`、`cases/import`（multipart，`dry_run` 预览 + `digest` 提交，只写基线）；P4 新增 `assignments/<id>/rerun`、`results/history`、`runs/completed`，`results` 支持 `latest`；项目/版本管理新增 `POST projects`、`PUT projects/<id>`、`GET projects/<id>/versions`、`PUT versions/<id>`，`GET projects` 带 `case_count/version_count/last_activity`（`all=1` 含停用），`results` 支持 `project_id`；连接总览新增 `GET connections`（三路 `online/last_seen/ago_s/never` + `rules`，执行 App 请求头 `X-PerfBox-Station` 记账）；车间地图新增 `GET home`（`today` 今日账 + `stations[].state/run/latest/recorder_name/recorder_model/recorder_station_name`，只读不写库）；录制机拆分新增 `GET recorders`（`online=1`/`station_id` 过滤）、`PUT recorders/<uid>`（改名），`runs`/`rerun` 接受 `recorder_id` 并输出 `recorder{name,online}` + `rec_reason`；App 更新三件套见 `protocol.md` v1.0；全部要 `?token=`）
+**WS**：`/ws?role=agent|viewer|recorder&token=`
+**消息类型**：agent→`hello/sample/labels/label/errors/status`；server→agent `session/ack/command`；viewer→`command{select,start,stop,pkg,tag,load}`；server→viewer `snapshot/focus/sample/errors/session/status/labels/label/event/history/command/rec_event`；recorder→`hello/rec_event`；server→recorder `rec_hello_ack/rec_start/rec_stop/rec_cancel`
 
-完整字段见 `protocol.md`（v0.3）。
+完整字段见 `protocol.md`（v1.0）。
 
 **采集口径**：reporter 1 Hz（`hz`）；`auto_package` 每 3 秒跟随前台应用并重置 FPS 层名与基线；温度优先 `dumpsys thermalservice` HAL（盒子无电池），手机侧退 `dumpsys battery /10`；FPS 主通道 `SurfaceFlinger --latency '<layer>'`，Android 16+ 才降级 `gfxinfo framestats`。离线设备在 `/api/devices` 里只保留 10 分钟（`OFFLINE_VISIBLE_SEC=600`）。
 
@@ -134,9 +162,10 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 6. 验证清单（改完照打勾）
 
-- [ ] `python tools/selftest.py` → `29/29 checks passed`
+- [ ] `python tools/selftest.py` → `114/114 checks passed`
 - [ ] `python tools/viewer_check.py` → 10/10 PASS
 - [ ] 无头截图看板：7 个 KPI、6 组曲线、错误面板、设备卡无 `N/A` 异常
+- [ ] 无头截图测试管理页：用例 / 分配 / 结果 / 工位人员四个 Tab 都能渲染（结果页有视频时点开可播）
 - [ ] 真机（盒子）：日志出现 `frame=surfaceflinger layer=SurfaceView - <pkg>`（出现 `NONE -> gfxinfo fallback` 说明层名没解析到）
 - [ ] 错误通道：日志有 `[errlog] capture enabled`，`agent/errors_raw.log` 在增长
 - [ ] 升级通道：执行端日志 `[upd] ... applied N files` 后必须有 `restarting`
@@ -175,6 +204,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 2. V2 设备端 daemon（APK）：给 Android 16+ 设备用 `FrameTimeline` / `atrace gfx` 抓真实呈现帧；`build_probes()` 已留插拔位。**盒子当前不需要**。
 3. GPU 占用率 / 频率、电流功耗：按芯片平台读 sysfs，做成可插拔 probe，拿不到就明确 `N/A`。
 4. 时钟 offset 目前只在握手时校正一次，长跑漂移需周期性重校正。
+5. **测试平台后续**（阶段 1–3 已完成：表 + CRUD + run 生命周期 + 上传/点播/清理 + 页面 + run↔会话绑定 + 录制端通道；**项目与版本 P1 已完成**：四表 + 9 列迁移 + 种子「体感游戏 A / 基线 / v1.0」+ 用例页只读项目/版本下拉 + `tools/reset_cases.py` 备份清库；**P2 已完成**：版本拉取/追加/未纳入清单/差异四计数/版本内新增修改与本版不要、分配页三级模块树 + 类型筛选 + 分页 + 跨页勾选 + 分配预览，基线不可分配；**App 更新服务端已完成**：`/app/version|download|report` + `server/apks/` + `tools/publish_apk.py`；**P3 Excel/CSV 导入已完成**：`POST /api/test/cases/import` + 模板下载 + 用例页导入弹层，只写基线、预览/逐行错误/失败整体回滚/digest 防串，默认重复策略 `skip`，覆盖需手动切换）：工位心跳（现由 Agent 连接与设备列表推导）；pending 视频超 24 小时置 `failed`；两个 App 端的检查/下载/签名校验逻辑（另一条线实现，服务端已就绪）。
 
 **P2**
 5. 用例脚本化 / 基线回归告警。
@@ -193,7 +223,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 9. 协作约定
 
-- 改完功能**先跑 selftest**，加功能就加断言（29 项是基线，只增不减）。
+- 改完功能**先跑 selftest**，加功能就加断言（114 项是当前基线，只增不减）。
 - 前端**不引 CDN / 外部字体 / 图标库**，内网可能无外网。
 - 提交信息用中文、写清「改了什么 + 为什么」，一次提交一件事。
 - 用户偏好：**先分析再动手**，改动前说清楚影响范围；涉及多台真机的操作要说明需要他手动做什么。

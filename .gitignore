@@ -12,11 +12,22 @@ venv/
 *.jsonl
 *.jsonl.seq
 *.log
+*.log.*
 agent.log
+server/artifacts/
+server/apks/
 tmp/
 dist/
 yd1072_20261109/
 *.apk
+
+# Android / Gradle
+apps/**/build/
+apps/**/.gradle/
+apps/**/local.properties
+apps/keystore/
+*.jks
+*.keystore
 
 # IDE / OS
 .idea/

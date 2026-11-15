@@ -8,13 +8,20 @@ control commands and spool acknowledgement. No adb or real device required.
     python tools/selftest.py
 """
 
+import collections
+import hashlib
 import io
 import json
+import os
+import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -26,10 +33,63 @@ sys.path.insert(0, str(ROOT / "agent"))
 from common.ws import WSClient  # noqa: E402
 from storage import Store  # noqa: E402
 from logprobe import normalize  # noqa: E402
+import testapi  # noqa: E402
+import caseimport  # noqa: E402
 
-PORT = 8799
+# Filled in by main(): a fixed port let two concurrent selftest runs bind the
+# same number on Windows (SO_REUSEADDR allows it) and silently answer each
+# other's requests, which looked like lost samples after the restart step.
+PORT = 0
 TOKEN = "selftest"
-BASE = "http://127.0.0.1:%d" % PORT
+BASE = ""
+
+
+def pick_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def port_in_use(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def api(method, path, body=None, headers=None, raw=None, timeout=10):
+    """Call /api/test/* with the token; 4xx is returned, not raised."""
+    url = BASE + path + ("&" if "?" in path else "?") + "token=" + TOKEN
+    hdrs = dict(headers or {})
+    data = raw
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.getheaders()), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
+def multipart(field, filename, blob, boundary):
+    return b"".join([
+        ("--%s\r\n" % boundary).encode(),
+        ('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' %
+         (field, filename)).encode(),
+        b"Content-Type: video/mp4\r\n\r\n", blob, b"\r\n",
+        ("--%s--\r\n" % boundary).encode(),
+    ])
+
+
+def upload_import(filename, blob, mode="skip", dry_run=True, digest=""):
+    """POST one file to the P3 import endpoint (multipart, no dependencies)."""
+    boundary = "----selftest" + hashlib.md5(blob).hexdigest()[:10]
+    path = "/api/test/cases/import?" + urllib.parse.urlencode({
+        "mode": mode, "dry_run": "1" if dry_run else "0",
+        **({"digest": digest} if digest else {})})
+    return api("POST", path, raw=multipart("file", filename, blob, boundary),
+               headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
 
 
 def wait_health(timeout=10):
@@ -45,6 +105,10 @@ def wait_health(timeout=10):
 
 
 def main():
+    global PORT, TOKEN, BASE
+    PORT = pick_port()
+    TOKEN = "selftest-%d" % PORT  # unique per run: a stray server answers 401
+    BASE = "http://127.0.0.1:%d" % PORT
     tmp = Path(tempfile.mkdtemp(prefix="perfbox-selftest-"))
     db = tmp / "test.db"
     spool = tmp / "spool.jsonl"
@@ -59,12 +123,34 @@ def main():
         "mock": True,
     }), encoding="utf-8")
 
+    def pump(proc, sink):
+        """Drain stdout in a thread: an unread PIPE fills up and then the
+        server blocks inside log_message(), which looks like a hung request."""
+        def run():
+            try:
+                for line in proc.stdout:
+                    sink.append(line.rstrip("\n"))
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    server_log = collections.deque(maxlen=200)
+    agent_log = collections.deque(maxlen=200)
+    agent2_log = collections.deque(maxlen=200)
+
     def start_server():
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, str(ROOT / "server" / "app.py"),
              "--host", "127.0.0.1", "--port", str(PORT), "--token", TOKEN, "--db", str(db)],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env=dict(os.environ, PERFBOX_ARTIFACTS=str(tmp / "artifacts"),
+                     PERFBOX_APKS=str(tmp / "apks")))
+        pump(proc, server_log)
+        return proc
 
+    if port_in_use(PORT):
+        raise SystemExit("selftest: port %d is already taken; refusing to run "
+                         "against a foreign server" % PORT)
     server = start_server()
     agent = None
     agent2 = None
@@ -124,6 +210,7 @@ def main():
             [sys.executable, str(ROOT / "agent" / "agent.py"),
              "--config", str(cfg), "--mock"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        pump(agent, agent_log)
 
         end = time.time() + 15
         while time.time() < end:
@@ -215,6 +302,1169 @@ def main():
             html = resp.read().decode("utf-8")
         check("dashboard served", "PerfBox" in html and "app.js" in html)
 
+        # ---- stage 1 test platform ----------------------------------------
+        try:
+            urllib.request.urlopen(BASE + "/api/test/bootstrap", timeout=3)
+            no_token = 0
+        except urllib.error.HTTPError as exc:
+            no_token = exc.code
+        st, _, body = api("GET", "/api/test/bootstrap")
+        boot = json.loads(body)
+        check("test bootstrap and token gate",
+              st == 200 and no_token == 401
+              and {"persons", "stations", "server_time", "projects", "versions"} <= set(boot),
+              "status=%s no_token=%s" % (st, no_token))
+
+        projects = boot.get("projects") or []
+        versions = boot.get("versions") or []
+        pid0 = projects[0].get("id") if projects else 0
+        base_ver = next((v for v in versions if v.get("kind") == "baseline"), {})
+        first_ver = next((v for v in versions if v.get("name") == "v1.0"), {})
+        check("test seed project, baseline and v1.0",
+              bool(projects) and projects[0].get("name") == "体感游戏 A"
+              and base_ver.get("name") == "基线" and bool(base_ver.get("id"))
+              and bool(first_ver.get("id"))
+              and first_ver.get("project_id") == pid0,
+              "projects=%s versions=%s" % (projects, versions))
+
+        legacy = Store(str(tmp / "legacy.db"))
+        legacy.db.execute(
+            "INSERT INTO cases(suite,title,precondition,steps,expected,priority,enabled,"
+            "created_at,updated_at) VALUES('旧套件','旧用例','','[]','',2,1,0,0)")
+        legacy.db.commit()
+        legacy.db.close()
+        legacy = Store(str(tmp / "legacy.db"))
+        legacy_row = legacy.db.execute(
+            "SELECT project_id, version_id, owner_kind FROM cases").fetchone()
+        legacy_base = legacy.baseline_version_id()
+        legacy.db.close()
+        check("legacy cases backfilled into the first baseline",
+              legacy_row[0] == pid0 and legacy_row[1] == legacy_base
+              and legacy_row[2] == "baseline",
+              "row=%s baseline=%s" % (tuple(legacy_row), legacy_base))
+
+        tag = str(int(time.time() * 1000))[-6:]
+        st, _, body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "自测用例 " + tag,
+            "precondition": "已登录", "steps": ["启动应用", "观察首帧"],
+            "expected": "无卡顿", "priority": 1})
+        cid = json.loads(body).get("id")
+        st_list, _, list_body = api("GET", "/api/test/cases?q=" + tag)
+        st_upd, _, upd_body = api("PUT", "/api/test/cases/%s" % cid,
+                                  {"title": "改名 " + tag, "steps": ["启动", "滑动"]})
+        st_del, _, _ = api("DELETE", "/api/test/cases/%s" % cid)
+        _, _, gone_body = api("GET", "/api/test/cases?enabled=1&q=" + tag)
+        api("PUT", "/api/test/cases/%s" % cid, {"enabled": 1})  # back for the run below
+        check("test case CRUD",
+              st == 201 and st_list == 200 and json.loads(list_body)["total"] == 1
+              and st_upd == 200 and json.loads(upd_body)["case"]["title"].startswith("改名")
+              and st_del == 200 and json.loads(gone_body)["total"] == 0,
+              "create=%s list=%s update=%s delete=%s" % (st, st_list, st_upd, st_del))
+
+        _, _, scoped_body = api("GET", "/api/test/cases?q=%s&version_id=%s" %
+                                (tag, base_ver.get("id")))
+        scoped = (json.loads(scoped_body).get("cases") or [{}])[0]
+        _, _, empty_body = api("GET", "/api/test/cases?version_id=%s" % first_ver.get("id"))
+        check("test cases carry project/version; other versions stay empty",
+              scoped.get("project_id") == pid0
+              and scoped.get("version_id") == base_ver.get("id")
+              and scoped.get("owner_kind") == "baseline"
+              and json.loads(empty_body).get("total") == 0,
+              "version=%s v1.0=%s" % (scoped.get("version_id"),
+                                      json.loads(empty_body).get("total")))
+        _, _, proj_body = api("GET", "/api/test/projects")
+        _, _, ver_body = api("GET", "/api/test/versions?project_id=%s" % pid0)
+        check("test project/version endpoints",
+              json.loads(proj_body).get("projects")
+              and len(json.loads(ver_body).get("versions") or []) >= 2,
+              "versions=%s" % len(json.loads(ver_body).get("versions") or []))
+
+        # ---- P5: project / version management --------------------------
+        st_proj, _, proj_new = api("POST", "/api/test/projects",
+                                   {"name": "自测项目-" + tag})
+        created_proj = json.loads(proj_new)
+        new_pid = (created_proj.get("project") or {}).get("id")
+        new_base = created_proj.get("baseline") or {}
+        new_first = created_proj.get("version") or {}
+        _, _, all_proj_body = api("GET", "/api/test/projects?all=1")
+        proj_row = next((p for p in json.loads(all_proj_body).get("projects", [])
+                         if p.get("id") == new_pid), {})
+        check("project management: new project seeds baseline and v1.0",
+              st_proj == 201 and bool(new_pid)
+              and new_base.get("kind") == "baseline"
+              and new_first.get("name") == "v1.0"
+              and proj_row.get("version_count") == 2
+              and proj_row.get("case_count") == 0,
+              "id=%s versions=%s cases=%s" % (new_pid, proj_row.get("version_count"),
+                                              proj_row.get("case_count")))
+
+        st_ren, _, ren_body = api("PUT", "/api/test/projects/%s" % new_pid,
+                                  {"name": "自测项目改名-" + tag})
+        st_off, _, off_body = api("PUT", "/api/test/projects/%s" % new_pid,
+                                  {"active": 0})
+        _, _, boot2_body = api("GET", "/api/test/bootstrap")
+        boot_pids = [p["id"] for p in json.loads(boot2_body).get("projects", [])]
+        _, _, all2_body = api("GET", "/api/test/projects?all=1")
+        row2 = next((p for p in json.loads(all2_body).get("projects", [])
+                     if p.get("id") == new_pid), {})
+        check("project management: rename and disable keep history addressable",
+              st_ren == 200 and st_off == 200
+              and (json.loads(ren_body).get("project") or {}).get("name") ==
+              "自测项目改名-" + tag
+              and new_pid not in boot_pids and row2.get("active") == 0,
+              "rename=%s off=%s in_boot=%s" % (st_ren, st_off, new_pid in boot_pids))
+
+        st_nv, _, nv_body = api("POST", "/api/test/versions", {
+            "project_id": new_pid, "name": "v1.1-" + tag, "case_ids": []})
+        new_ver = json.loads(nv_body)
+        st_arch_v, _, arch_v_body = api(
+            "PUT", "/api/test/versions/%s" % new_ver.get("id"), {"state": "archived"})
+        st_arch_base, _, arch_base_body = api(
+            "PUT", "/api/test/versions/%s" % new_base.get("id"), {"state": "archived"})
+        _, _, pv_body = api("GET", "/api/test/projects/%s/versions" % new_pid)
+        pv_versions = json.loads(pv_body).get("versions") or []
+        archived_row = next((v for v in pv_versions
+                             if v.get("id") == new_ver.get("id")), {})
+        check("project management: version create/archive; baseline protected",
+              st_nv == 201 and new_ver.get("id")
+              and st_arch_v == 200 and archived_row.get("state") == "archived"
+              and st_arch_base == 400
+              and json.loads(arch_base_body).get("error") == "baseline_not_archivable",
+              "create=%s archive=%s baseline=%s" %
+              (st_nv, st_arch_v, st_arch_base))
+
+        st, _, body = api("POST", "/api/test/persons", {"name": "自测张三-" + tag, "code": "ST"})
+        pid = json.loads(body).get("id")
+
+        # 基线再补两条带三级模块/类型的用例，供 P2 版本内维护断言使用
+        st_b, _, b_body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "自测性能 " + tag,
+            "case_type": "性能", "module_l1": "冷启动",
+            "module_l2": "应用启动", "module_l3": "首帧",
+            "steps": ["冷启"], "priority": 1})
+        bid = json.loads(b_body).get("id")
+        st_c, _, c_body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "自测功能 " + tag,
+            "case_type": "功能", "module_l1": "冷启动",
+            "module_l2": "登录", "module_l3": "",
+            "steps": ["登录"], "priority": 2})
+        cid2 = json.loads(c_body).get("id")
+        st_d, _, d_body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "版本内覆盖 " + tag,
+            "case_type": "功能", "module_l1": "冷启动",
+            "module_l2": "账号", "module_l3": "",
+            "steps": ["登录"], "priority": 2})
+        cov_id = json.loads(d_body).get("id")
+        check("P2 extra baseline rows carry module/type",
+              st_b == 201 and st_c == 201 and st_d == 201
+              and bool(bid) and bool(cid2) and bool(cov_id),
+              "b=%s c=%s d=%s" % (bid, cid2, cov_id))
+
+        # ---- P2: version pull / tree / in-version maintenance ------------
+        st_ver, _, ver_new = api("POST", "/api/test/versions", {
+            "project_id": pid0, "name": "自测版本-" + tag, "case_ids": [cid, cov_id]})
+        ver_json = json.loads(ver_new)
+        avid = ver_json.get("id") or 0
+        new_diff = ver_json.get("diff") or {}
+        check("P2 create version from selected baseline rows",
+              st_ver == 201 and bool(avid) and new_diff.get("pulled") == 2
+              and new_diff.get("case_count") == 2,
+              "status=%s version=%s diff=%s" % (st_ver, avid, new_diff))
+
+        _, _, unpulled_body = api("GET", "/api/test/versions/%s/unpulled" % avid)
+        unpulled = json.loads(unpulled_body)
+        unpulled_ids = [i["id"] for i in unpulled.get("items") or []]
+        other_id = bid if bid in unpulled_ids else (unpulled_ids[0] if unpulled_ids else 0)
+        st_app, _, app_body = api("POST", "/api/test/versions/%s/append" % avid,
+                                  {"case_ids": [other_id]})
+        diff_app = json.loads(app_body).get("diff") or {}
+        check("P2 unpulled list, append and four counters",
+              len(unpulled_ids) >= 2 and st_app == 200
+              and json.loads(app_body).get("pulled") == 1
+              and diff_app.get("case_count") == 3
+              and diff_app.get("diff_total") == 0
+              and diff_app.get("unpulled") == diff_app.get("baseline_total") - 3,
+              "unpulled=%s diff=%s" % (len(unpulled_ids), diff_app))
+
+        _, _, tree_body = api("GET", "/api/test/cases/tree?version_id=%s&enabled=1" % avid)
+        tree = json.loads(tree_body)
+        _, _, types_body = api("GET", "/api/test/cases/types?version_id=%s&enabled=1" % avid)
+        types = json.loads(types_body)
+        tree_nodes = tree.get("tree") or []
+        cold = next((n for n in tree_nodes
+                     if (n.get("path") or [""])[0] == "冷启动"), {})
+        unc = next((n for n in tree_nodes
+                    if (n.get("path") or [""])[0] == "未分类"), {})
+        _, _, filtered_body = api(
+            "GET", "/api/test/cases?version_id=%s&enabled=1&nodes=%s"
+            % (avid, urllib.parse.quote(json.dumps([["冷启动", "", ""]]))))
+        _, _, unc_body = api(
+            "GET", "/api/test/cases?version_id=%s&enabled=1&nodes=%s"
+            % (avid, urllib.parse.quote(json.dumps([["未分类", "", ""]]))))
+        check("P2 module tree, type counts and AND-ed filter",
+              tree.get("total") == 3 and types.get("total") == 3
+              and cold.get("count") == 2 and unc.get("count") == 1
+              and sum(t["count"] for t in types.get("types") or []
+                      if t["key"] != "all") == 3
+              and json.loads(filtered_body).get("total") == cold.get("count")
+              and json.loads(unc_body).get("total") == unc.get("count"),
+              "tree=%s types=%s cold=%s unc=%s filtered=%s"
+              % (tree.get("total"), types.get("total"), cold.get("count"),
+                 unc.get("count"), json.loads(filtered_body).get("total")))
+
+        st_vedit, _, vedit = api("PUT", "/api/test/cases/%s" % cov_id,
+                                 {"version_id": avid, "title": "版本内改名 " + tag,
+                                  "steps": ["启动"]})
+        ver_edit = json.loads(vedit)
+        _, _, base_after = api("GET", "/api/test/cases?version_id=%s&q=%s" %
+                               (base_ver.get("id"), tag))
+        base_rows = json.loads(base_after).get("cases") or []
+        base_cov = next((c for c in base_rows if c.get("id") == cov_id), {})
+        _, _, vdiff_body = api("GET", "/api/test/versions/%s/diff" % avid)
+        vdiff = json.loads(vdiff_body)
+        check("P2 in-version edit copies the row, baseline untouched",
+              st_vedit == 200
+              and (ver_edit.get("result") or {}).get("owner_kind") == "version"
+              and (ver_edit.get("case") or {}).get("id") != cov_id
+              and base_cov.get("title") == "版本内覆盖 " + tag
+              and vdiff.get("modified") == 1 and vdiff.get("case_count") == 3,
+              "edit=%s baseline=%s diff=%s" %
+              (st_vedit, base_cov.get("title"), vdiff))
+
+        _, _, impact_body = api("GET", "/api/test/cases/%s/impact" % other_id)
+        affected = json.loads(impact_body).get("versions") or []
+        check("P2 baseline edit impact lists inheriting versions",
+              any(v.get("id") == avid for v in affected),
+              "affected=%s" % affected)
+
+        _, _, drop_body = api("DELETE", "/api/test/cases/%s?version_id=%s" % (other_id, avid))
+        st_bad_drop, _, _ = api("DELETE", "/api/test/cases/%s?version_id=%s"
+                                % (cid2, avid))
+        _, _, d_body = api("GET", "/api/test/versions/%s/diff" % avid)
+        d_after = json.loads(d_body)
+        _, _, restore_body = api("POST", "/api/test/cases/%s/restore" % other_id,
+                                 {"version_id": avid})
+        check("P2 本版不要 only applies to pulled rows and can be undone",
+              json.loads(drop_body).get("dropped") is True and st_bad_drop == 400
+              and d_after.get("dropped") == 1 and d_after.get("case_count") == 2
+              and json.loads(restore_body).get("baseline_case_id") == other_id,
+              "drop=%s bad=%s after=%s" %
+              (json.loads(drop_body).get("dropped"), st_bad_drop, d_after))
+
+        st_prev, _, prev_body = api("POST", "/api/test/assignments/preview",
+                                    {"version_id": avid, "person_id": pid,
+                                     "case_ids": [cid, other_id]})
+        st_prev_base, _, _ = api("POST", "/api/test/assignments/preview",
+                                 {"version_id": base_ver.get("id"), "person_id": pid,
+                                  "case_ids": [cid]})
+        check("P2 assignment preview and baseline rejection",
+              st_prev == 200 and json.loads(prev_body).get("total") == 2
+              and json.loads(prev_body).get("already") == 0
+              and st_prev_base == 400,
+              "preview=%s base=%s" % (json.loads(prev_body), st_prev_base))
+
+        # ---- P3: Excel / CSV import (baseline only) ----------------------
+        st_tpl, tpl_hdr, tpl_blob = api("GET", "/api/test/cases/import/template")
+        check("P3 xlsx template downloads",
+              st_tpl == 200 and tpl_blob[:2] == b"PK"
+              and "spreadsheetml" in tpl_hdr.get("Content-Type", ""),
+              "status=%s bytes=%s" % (st_tpl, len(tpl_blob)))
+
+        _, _, base_pre_body = api("GET", "/api/test/cases?version_id=%s"
+                                  % base_ver.get("id"))
+        base_pre = json.loads(base_pre_body).get("total")
+        st_ip, _, ip_body = upload_import("template.xlsx", tpl_blob)
+        ip = json.loads(ip_body)
+        st_ic, _, ic_body = upload_import("template.xlsx", tpl_blob,
+                                          dry_run=False, digest=ip.get("digest", ""))
+        ic = json.loads(ic_body)
+        _, _, mod_body = api("GET", "/api/test/cases?version_id=%s&case_no=MOD-001"
+                             % base_ver.get("id"))
+        mod_row = (json.loads(mod_body).get("cases") or [{}])[0]
+        _, _, base_post_body = api("GET", "/api/test/cases?version_id=%s"
+                                   % base_ver.get("id"))
+        base_post = json.loads(base_post_body).get("total")
+        check("P3 xlsx import lands in the baseline with module/type fields",
+              st_ip == 200 and ip.get("to_create") == 1
+              and st_ic == 200 and ic.get("created") == 1
+              and base_post == base_pre + 1
+              and mod_row.get("module_l1") == "冷启动"
+              and mod_row.get("module_l2") == "应用启动"
+              and mod_row.get("module_l3") == "首帧"
+              and mod_row.get("case_type") == "perf"
+              and mod_row.get("test_item") == "性能"
+              and mod_row.get("steps") == ["启动应用", "等待首帧渲染", "记录耗时"],
+              "preview=%s created=%s fields=%s" %
+              (ip.get("to_create"), ic.get("created"),
+               {k: mod_row.get(k) for k in ("module_l1", "case_type", "test_item")}))
+
+        _, _, ver_after_body = api("GET", "/api/test/cases?version_id=%s" % avid)
+        check("P3 import never writes into a release version",
+              json.loads(ver_after_body).get("total") == 3,
+              "version_total=%s" % json.loads(ver_after_body).get("total"))
+
+        csv_text = (
+            "用例编号,一级模块,二级模块,三级模块,用例名称,优先级,测试项,测试步骤,预期结果,备注\n"
+            "MOD-001,冷启动,应用启动,首帧,导入覆盖标题,P2,功能,"
+            "\"启动应用\n等待首帧渲染\n记录耗时\",首帧耗时低于 1.5 秒,MOD-002\n"
+            "IMP-900,导入模块,启动,冷启,新增用例,P1,,\"一步\n两步\",结果,\n")
+        csv_blob = csv_text.encode("gb18030")
+        st_cp, _, cp_body = upload_import("cases.csv", csv_blob, mode="overwrite")
+        cp = json.loads(cp_body)
+        check("P3 csv preview classifies create/update and counts missing test item",
+              st_cp == 200 and cp.get("to_create") == 1
+              and cp.get("to_update") == 1 and cp.get("to_skip") == 0
+              and cp.get("missing_test_item") == 1,
+              "preview=%s" % {k: cp.get(k) for k in
+                              ("to_create", "to_update", "to_skip", "missing_test_item")})
+        st_cc, _, cc_body = upload_import("cases.csv", csv_blob, mode="overwrite",
+                                          dry_run=False, digest=cp.get("digest", ""))
+        cc = json.loads(cc_body)
+        _, _, mod2_body = api("GET", "/api/test/cases?version_id=%s&case_no=MOD-001"
+                              % base_ver.get("id"))
+        mod2 = (json.loads(mod2_body).get("cases") or [{}])[0]
+        check("P3 overwrite updates the baseline row and re-derives its type",
+              st_cc == 200 and cc.get("created") == 1 and cc.get("updated") == 1
+              and mod2.get("title") == "导入覆盖标题"
+              and mod2.get("priority") == 3 and mod2.get("case_type") == "func"
+              and mod2.get("test_item") == "功能",
+              "commit=%s row=%s" % (cc, {k: mod2.get(k) for k in
+                                        ("title", "priority", "case_type")}))
+
+        st_sp, _, sp_body = upload_import("cases.csv", csv_blob)
+        sp = json.loads(sp_body)
+        check("P3 default is skip for duplicate case numbers",
+              st_sp == 200 and sp.get("mode") == "skip" and sp.get("to_skip") == 2
+              and sp.get("to_create") == 0 and sp.get("to_update") == 0,
+              "preview=%s" % {k: sp.get(k) for k in
+                              ("mode", "to_skip", "to_create", "to_update")})
+
+        total_pre_bad = json.loads(api("GET", "/api/test/cases")[2]).get("total")
+        bad_blob = ("用例编号,一级模块,用例名称,优先级,测试步骤,预期结果\n"
+                    "BAD-001,导入模块,坏用例,P9,一步,结果\n"
+                    "BAD-002,导入模块,好用例,P1,一步,结果\n").encode("utf-8")
+        st_bp, _, bp_body = upload_import("bad.csv", bad_blob)
+        bp = json.loads(bp_body)
+        st_bc, _, _ = upload_import("bad.csv", bad_blob, dry_run=False,
+                                    digest=bp.get("digest", ""))
+        total_post_bad = json.loads(api("GET", "/api/test/cases")[2]).get("total")
+        check("P3 a bad row blocks the whole batch (no partial write)",
+              st_bp == 200 and bp.get("blocked") and bp.get("errors")
+              and st_bc == 400 and total_post_bad == total_pre_bad,
+              "errors=%s commit=%s total=%s->%s" %
+              (bp.get("errors"), st_bc, total_pre_bad, total_post_bad))
+
+        st_dm, _, _ = upload_import("template.xlsx", tpl_blob, dry_run=False,
+                                    digest="deadbeef")
+        check("P3 commit rejects a stale preview digest with 409", st_dm == 409,
+              "status=%s" % st_dm)
+
+        _, _, p3_tree_body = api("GET", "/api/test/cases/tree?version_id=%s&enabled=1"
+                                 % base_ver.get("id"))
+        _, _, p3_types_body = api("GET", "/api/test/cases/types?version_id=%s&enabled=1"
+                                  % base_ver.get("id"))
+        p3_tree = json.loads(p3_tree_body)
+        p3_types = json.loads(p3_types_body)
+        import_node = next((n for n in p3_tree.get("tree") or []
+                            if (n.get("path") or [""])[0] == "导入模块"), {})
+        total_now = json.loads(api("GET", "/api/test/cases?version_id=%s&enabled=1"
+                                   % base_ver.get("id"))[2]).get("total")
+        check("P3 imported rows are visible to the module tree and type counts",
+              p3_tree.get("total") == total_now and p3_types.get("total") == total_now
+              and import_node.get("count", 0) >= 1,
+              "tree=%s types=%s import_node=%s" %
+              (p3_tree.get("total"), p3_types.get("total"), import_node.get("count")))
+
+        st2, _, body2 = api("POST", "/api/test/assignments",
+                            {"person_id": pid, "case_ids": [cid], "version_id": avid})
+        first = json.loads(body2)
+        st3, _, body3 = api("POST", "/api/test/assignments",
+                            {"person_id": pid, "case_ids": [cid], "version_id": avid})
+        second = json.loads(body3)
+        check("test assignment batch",
+              st == 201 and st2 == 201 and first.get("ids")
+              and st3 == 201 and second.get("skipped") == first.get("ids"),
+              "person=%s ids=%s skipped=%s" % (pid, first.get("ids"), second.get("skipped")))
+        aid = (first.get("ids") or [None])[0]
+
+        with urllib.request.urlopen(BASE + "/api/devices", timeout=3) as resp:
+            dev0 = json.load(resp)["devices"][0]["device"]
+        st, _, body = api("POST", "/api/test/stations", {"name": "自测工位-" + tag, "device": dev0})
+        station = json.loads(body)
+        sid = station.get("id")
+        st_run, _, body_run = api("POST", "/api/test/runs", {
+            "case_id": cid, "person_id": pid, "station_id": sid, "assignment_id": aid,
+            "version_id": avid, "executor_version": "1.2.0", "executor_code": 10200})
+        started = json.loads(body_run)
+        rid = started.get("run_id")
+        st_busy, _, busy_body = api("POST", "/api/test/runs", {
+            "case_id": cid, "person_id": pid, "station_id": sid})
+        _, _, tasks_body = api("GET", "/api/test/tasks?person_id=%s" % pid)
+        running_ids = [r["run_id"] for r in json.loads(tasks_body).get("running", [])]
+        check("test run lifecycle + station lock",
+              st == 201 and st_run == 201 and rid and started.get("perf") is True
+              and bool(started.get("session_id"))
+              and started.get("recorder_online") is False
+              and st_busy == 409
+              and json.loads(busy_body).get("error") == "station_busy"
+              and rid in running_ids,
+              "run=%s station=%s busy=%s" % (rid, sid, st_busy))
+
+        conn = sqlite3.connect(str(db))
+        try:
+            assign_ver = conn.execute("SELECT version_id FROM assignments WHERE id=?",
+                                      (aid,)).fetchone()[0]
+            run_ver = conn.execute("SELECT version_id FROM runs WHERE id=?",
+                                   (rid,)).fetchone()[0]
+        finally:
+            conn.close()
+        check("test assignments and runs record the case version",
+              assign_ver == avid and run_ver == avid,
+              "assignment=%s run=%s version=%s" % (assign_ver, run_ver, avid))
+        # Let the mock agent feed samples into the session opened by the run.
+        time.sleep(3.0)
+
+        st_res, _, body_res = api("POST", "/api/test/runs/%s/result" % rid, {"status": "pass"})
+        st_dup, _, body_dup = api("POST", "/api/test/runs/%s/result" % rid, {"status": "pass"})
+        st_bad, _, body_bad = api("POST", "/api/test/runs/%s/result" % rid, {"status": "fail"})
+        check("test result idempotent",
+              st_res == 200 and json.loads(body_res).get("expect_video") is True
+              and json.loads(body_res).get("recorder_online") is False
+              and st_dup == 200 and json.loads(body_dup).get("duplicate") is True
+              and st_bad == 409 and json.loads(body_bad).get("error") == "run_finished",
+              "first=%s dup=%s conflict=%s" % (st_res, st_dup, st_bad))
+
+        blob = b"\x00\x00\x00\x18ftypmp42" + os.urandom(256 * 1024)
+        boundary = "----selftest" + tag
+        payload = multipart("file", "rec.mp4", blob, boundary)
+        upload_headers = {"Content-Type": "multipart/form-data; boundary=" + boundary}
+        st_up, _, body_up = api("POST", "/api/test/upload?run=" + rid,
+                                headers=upload_headers, raw=payload)
+        st_again, _, body_again = api("POST", "/api/test/upload?run=" + rid,
+                                      headers=upload_headers, raw=payload)
+        st_seg, _, body_seg = api("POST", "/api/test/upload?run=%s&seg=1" % rid,
+                                  headers=upload_headers, raw=payload)
+        up, again, seg2 = (json.loads(b) for b in (body_up, body_again, body_seg))
+        art_dir = tmp / "artifacts"
+        check("test multipart upload, per-segment idempotent",
+              st_up == 200 and up.get("bytes") == len(blob) and up.get("segments") == 1
+              and st_again == 200 and again.get("total_bytes") == len(blob)
+              and st_seg == 200 and seg2.get("segments") == 2
+              and seg2.get("total_bytes") == 2 * len(blob)
+              and (art_dir / (rid + ".mp4")).exists()
+              and (art_dir / (rid + "-01.mp4")).exists()
+              and not list(art_dir.glob("*.part")),
+              "up=%s again=%s seg=%s" % (st_up, st_again, st_seg))
+
+        st_range, hdr_range, body_range = api(
+            "GET", "/api/test/video/%s.mp4" % rid, headers={"Range": "bytes=0-99"})
+        st_trav, _, _ = api("GET", "/api/test/video/..%2F..%2Fserver%2Fapp.py")
+        check("test video range + filename whitelist",
+              st_range == 206 and body_range == blob[:100]
+              and hdr_range.get("Content-Range") == "bytes 0-99/%d" % len(blob)
+              and hdr_range.get("Accept-Ranges") == "bytes"
+              and st_trav == 404,
+              "range=%s traversal=%s" % (st_range, st_trav))
+
+        st_suffix, hdr_suffix, body_suffix = api(
+            "GET", "/api/test/video/%s.mp4" % rid, headers={"Range": "bytes=-100"})
+        st_head, hdr_head, body_head = api("HEAD", "/api/test/video/%s.mp4" % rid)
+        check("test video suffix range + HEAD",
+              st_suffix == 206 and body_suffix == blob[-100:]
+              and hdr_suffix.get("Content-Range") ==
+              "bytes %d-%d/%d" % (len(blob) - 100, len(blob) - 1, len(blob))
+              and st_head == 200 and body_head == b""
+              and hdr_head.get("Content-Type") == "video/mp4"
+              and hdr_head.get("Content-Length") == str(len(blob)),
+              "suffix=%s head=%s len=%s" %
+              (st_suffix, st_head, hdr_head.get("Content-Length")))
+
+        st_rows, _, body_rows = api("GET", "/api/test/results?case_id=%s" % cid)
+        row = (json.loads(body_rows).get("results") or [{}])[0]
+        perf = row.get("perf") or {}
+        run_session = started.get("session_id") or ""
+        check("test results expose video and perf fields",
+              st_rows == 200 and row.get("run_id") == rid
+              and str(row.get("video", "")).endswith(rid + ".mp4")
+              and row.get("uploaded_bytes") == 2 * len(blob)
+              and row.get("session") == run_session
+              and row.get("executor_version") == "1.2.0"
+              and row.get("executor_code") == 10200
+              and row.get("recorder_version") == ""
+              and row.get("recorder_code") == 0
+              and perf.get("samples", 0) >= 2,
+              "video=%s bytes=%s ver=%s/%s perf_samples=%s" %
+              (row.get("video"), row.get("uploaded_bytes"),
+               row.get("executor_version"), row.get("executor_code"),
+               perf.get("samples")))
+
+        # ---- rerun (复测): a finished assignment can start again, old runs stay --
+        st_rr, _, body_rr = api("POST", "/api/test/assignments/%s/rerun" % aid, {})
+        rerun = json.loads(body_rr or "{}")
+        rid2 = rerun.get("run_id")
+        check("test rerun starts a new run on the finished assignment",
+              st_rr == 201 and bool(rid2) and rid2 != rid
+              and rerun.get("rerun_of") == rid
+              and rerun.get("attempt") == 2
+              and rerun.get("assignment_id") == aid
+              and rerun.get("version_id") == avid
+              and str(rerun.get("history_url", "")).endswith("case_id=%s" % cid)
+              and (rerun.get("station") or {}).get("id") == sid,
+              "status=%s run=%s attempt=%s of=%s" %
+              (st_rr, rid2, rerun.get("attempt"), rerun.get("rerun_of")))
+
+        st_rr_busy, _, body_rr_busy = api("POST", "/api/test/assignments/%s/rerun" % aid, {})
+        check("test rerun refuses while the previous run is still running",
+              st_rr_busy == 409
+              and json.loads(body_rr_busy).get("error") == "run_running",
+              "status=%s body=%s" % (st_rr_busy, body_rr_busy))
+        st_fin2, _, _ = api("POST", "/api/test/runs/%s/result" % rid2, {"status": "pass"})
+        check("test rerun run finishes", st_fin2 == 200, "status=%s" % st_fin2)
+
+        _, _, latest_body = api("GET", "/api/test/results?case_id=%s" % cid)
+        latest_rows = json.loads(latest_body).get("results") or []
+        _, _, all_body = api("GET", "/api/test/results?case_id=%s&latest=0" % cid)
+        all_rows = json.loads(all_body).get("results") or []
+        check("test results default to latest per case+person",
+              len(latest_rows) == 1 and latest_rows[0].get("run_id") == rid2
+              and latest_rows[0].get("attempt") == 2
+              and latest_rows[0].get("attempts") == 2
+              and latest_rows[0].get("is_latest") is True
+              and len(all_rows) == 2
+              and [r.get("attempt") for r in all_rows] == [2, 1]
+              and all_rows[1].get("is_latest") is False,
+              "latest=%s all=%s" %
+              ([(r.get("run_id"), r.get("attempt")) for r in latest_rows],
+               [(r.get("run_id"), r.get("attempt")) for r in all_rows]))
+
+        _, _, hist_body = api("GET", "/api/test/results/history?case_id=%s" % cid)
+        hist = json.loads(hist_body)
+        st_hist_bad, _, hist_bad = api("GET", "/api/test/results/history")
+        check("test result history keeps every attempt",
+              hist.get("total") == 2
+              and [r.get("run_id") for r in hist.get("results") or []] == [rid2, rid]
+              and (hist.get("results") or [{}])[0].get("rerun_of") == rid
+              and st_hist_bad == 400
+              and json.loads(hist_bad).get("error") == "case_id_required",
+              "total=%s ids=%s bad=%s" %
+              (hist.get("total"),
+               [r.get("run_id") for r in hist.get("results") or []], st_hist_bad))
+
+        # 同一用例、不同人各算一行，各自都有“最新”
+        _, _, body_p2 = api("POST", "/api/test/persons", {"name": "自测复测员-" + tag})
+        pid2 = json.loads(body_p2).get("id")
+        _, _, body_a5 = api("POST", "/api/test/assignments",
+                            {"case_ids": [cid], "person_id": pid2, "version_id": avid})
+        aid5 = (json.loads(body_a5).get("ids") or [None])[0]
+        _, _, body_r6 = api("POST", "/api/test/runs",
+                            {"case_id": cid, "person_id": pid2, "station_id": sid,
+                             "assignment_id": aid5, "version_id": avid})
+        rid6 = json.loads(body_r6).get("run_id")
+        st_fin6, _, _ = api("POST", "/api/test/runs/%s/result" % rid6, {"status": "pass"})
+        _, _, latest2_body = api("GET", "/api/test/results?case_id=%s" % cid)
+        latest2 = json.loads(latest2_body).get("results") or []
+        by_person = {r.get("person_id"): r for r in latest2}
+        check("test latest keeps one row per case+person",
+              st_fin6 == 200 and len(latest2) == 2
+              and set(by_person) == {pid, pid2}
+              and (by_person.get(pid) or {}).get("attempt") == 2
+              and (by_person.get(pid) or {}).get("attempts") == 2
+              and (by_person.get(pid2) or {}).get("attempt") == 1
+              and (by_person.get(pid2) or {}).get("attempts") == 1
+              and all(r.get("is_latest") for r in latest2),
+              "rows=%s" % [(r.get("person_id"), r.get("attempt"), r.get("attempts"))
+                           for r in latest2])
+
+        _, _, comp_body = api("GET", "/api/test/runs/completed?person_id=%s" % pid)
+        comp = json.loads(comp_body)
+        st_comp_bad, _, comp_bad = api("GET", "/api/test/runs/completed")
+        check("test completed list is by ended_at and shaped for the app",
+              comp.get("total") == 2
+              and [r.get("run_id") for r in comp.get("runs") or []] == [rid2, rid]
+              and (comp.get("runs") or [{}])[0].get("ended_at")
+              and (comp.get("runs") or [{}])[0].get("attempt") == 2
+              and (comp.get("runs") or [{}])[0].get("station_id") == sid
+              and st_comp_bad == 400
+              and json.loads(comp_bad).get("error") == "person_id_required",
+              "total=%s ids=%s bad=%s" %
+              (comp.get("total"),
+               [r.get("run_id") for r in comp.get("runs") or []], st_comp_bad))
+
+        _, _, asg_body = api("GET", "/api/test/assignments?person_id=%s&version_id=%s"
+                             % (pid, avid))
+        asg = next((a for a in json.loads(asg_body).get("assignments") or []
+                    if a.get("id") == aid), {})
+        check("test assignments expose last run info",
+              asg.get("last_run_id") == rid2 and asg.get("last_status") == "pass"
+              and asg.get("last_ended_at") and asg.get("run_count") == 2,
+              "last=%s/%s/%s count=%s" %
+              (asg.get("last_run_id"), asg.get("last_status"),
+               asg.get("last_ended_at"), asg.get("run_count")))
+
+        _, _, body_p3 = api("POST", "/api/test/persons", {"name": "自测未跑员-" + tag})
+        pid3 = json.loads(body_p3).get("id")
+        _, _, body_a6 = api("POST", "/api/test/assignments",
+                            {"case_ids": [cid], "person_id": pid3, "version_id": avid})
+        aid6 = (json.loads(body_a6).get("ids") or [None])[0]
+        st_rr2, _, body_rr2 = api("POST", "/api/test/assignments/%s/rerun" % aid6, {})
+        st_rr3, _, body_rr3 = api("POST", "/api/test/assignments/999999/rerun", {})
+        check("test rerun validates readiness and existence",
+              st_rr2 == 400 and json.loads(body_rr2).get("error") == "rerun_not_ready"
+              and st_rr3 == 404
+              and json.loads(body_rr3).get("error") == "assignment_not_found",
+              "not_ready=%s missing=%s" % (st_rr2, st_rr3))
+
+        conn = sqlite3.connect(str(db))
+        linked = conn.execute("SELECT case_run_id FROM sessions WHERE id=?",
+                              (run_session,)).fetchone()
+        conn.close()
+        check("test session carries case_run_id",
+              linked is not None and linked[0] == rid,
+              "session=%s case_run_id=%s" % (run_session, linked[0] if linked else None))
+
+        with urllib.request.urlopen(BASE + "/api/csv?session=" + run_session,
+                                    timeout=3) as resp:
+            csv_rows = len(resp.read().decode("utf-8-sig").strip().splitlines()) - 1
+        check("test perf summary matches csv",
+              perf.get("samples") == csv_rows and csv_rows >= 2,
+              "samples=%s csv=%s" % (perf.get("samples"), csv_rows))
+
+        replay = row.get("replay") or ""
+        with urllib.request.urlopen(BASE + "/", timeout=3) as resp:
+            dash_html = resp.read().decode("utf-8", "replace")
+        check("test dashboard replay link",
+              replay.startswith("/?token=") and ("#session=" + run_session) in replay
+              and "app.js" in dash_html,
+              replay)
+
+        # Artifacts: one run = one group; age/size caps must drop groups whole.
+        purge_dir = tmp / "purge-artifacts"
+        purge_dir.mkdir(exist_ok=True)
+        pstore = Store(str(tmp / "purge.db"))
+        now = time.time()
+        old_run, new_run = "20260101-010101-aaaa", "20260202-020202-bbbb"
+        for run_id in (old_run, new_run):
+            pstore.create_run(run_id, 1, 1, 1, "DEV-P")
+        old_files = [old_run + ".mp4", old_run + "-01.mp4", old_run + "-02.mp4"]
+        fresh_files = [new_run + ".mp4", new_run + "-01.mp4"]
+        for name in old_files + fresh_files:
+            path = purge_dir / name
+            path.write_bytes(b"x" * 1024)
+            if name.startswith(old_run):
+                os.utime(path, (now - 10 * 86400, now - 10 * 86400))
+        pstore.set_run_video(old_run, old_run + ".mp4", 3 * 1024)
+        pstore.set_run_video(new_run, new_run + ".mp4", 2 * 1024)
+        by_age = testapi.purge_artifacts(pstore, days=3, limit_gb=0,
+                                         artifacts=purge_dir, now=now)
+        old_left = [n for n in old_files if (purge_dir / n).exists()]
+        fresh_left = [n for n in fresh_files if (purge_dir / n).exists()]
+        state_old = pstore.get_run(old_run)["video_state"]
+        state_new = pstore.get_run(new_run)["video_state"]
+        by_size = testapi.purge_artifacts(pstore, days=0, limit_gb=0.000001,
+                                          artifacts=purge_dir, now=now)
+        check("test artifact retention drops whole run groups",
+              not old_left and fresh_left == fresh_files and state_old == "expired"
+              and state_new == "uploaded" and len(by_age["removed"]) == 3
+              and by_size["groups_removed"] == 1 and not list(purge_dir.glob("*.mp4")),
+              "old_left=%s fresh=%d states=%s/%s" %
+              (old_left, len(fresh_left), state_old, state_new))
+        pstore.db.close()
+
+        # --- recorder APK channel: hello / rec_start / rec_stop / replay ----
+        station_id = station["id"]
+        rec_messages = []
+
+        def open_recorder(sink):
+            client = WSClient(
+                "ws://127.0.0.1:%d/ws?role=recorder&token=%s" % (PORT, TOKEN),
+                on_message=lambda c, m: sink.append(m))
+            threading.Thread(target=client.run, daemon=True).start()
+            end = time.time() + 5
+            while time.time() < end and not client.is_connected():
+                time.sleep(0.1)
+            return client
+
+        def wait_rec(kind, run_id, timeout=4):
+            end = time.time() + timeout
+            while time.time() < end:
+                hit = next((m for m in rec_messages
+                            if m.get("type") == kind and m.get("run_id") == run_id), None)
+                if hit:
+                    return hit
+                time.sleep(0.1)
+            return None
+
+        recorder = open_recorder(rec_messages)
+        recorder.send_json({"type": "hello", "station_id": station_id,
+                            "device": dev0})
+        end = time.time() + 3
+        while time.time() < end and not any(
+                m.get("type") == "rec_hello_ack" for m in rec_messages):
+            time.sleep(0.1)
+        _, _, boot_body = api("GET", "/api/test/bootstrap")
+        rec_online = next((s.get("recorder_online")
+                           for s in json.loads(boot_body).get("stations", [])
+                           if s.get("id") == station_id), None)
+        check("test recorder registers station",
+              recorder.is_connected() and rec_online is True,
+              "station=%s online=%s" % (station_id, rec_online))
+
+        st_r2, _, body_r2 = api("POST", "/api/test/runs",
+                                {"case_id": cid, "person_id": pid,
+                                 "station_id": station_id, "version_id": avid})
+        run2 = json.loads(body_r2)
+        rid2 = run2.get("run_id")
+        start_msg = wait_rec("rec_start", rid2)
+        api("POST", "/api/test/runs/%s/result" % rid2, {"status": "pass"})
+        stop_msg = wait_rec("rec_stop", rid2)
+        check("test run relays rec_start and rec_stop",
+              st_r2 == 201 and run2.get("recorder_online") is True
+              and start_msg is not None and start_msg.get("action") == "start"
+              and start_msg.get("station_id") == station_id
+              and stop_msg is not None and stop_msg.get("action") == "stop",
+              "start=%s stop=%s" % (bool(start_msg), bool(stop_msg)))
+
+        # Offline recorder: a finished run keeps stop_pending, replayed on hello.
+        recorder.stop()
+        time.sleep(0.6)
+        st_r3, _, body_r3 = api("POST", "/api/test/runs",
+                                {"case_id": cid, "person_id": pid,
+                                 "station_id": station_id, "version_id": avid})
+        run3 = json.loads(body_r3)
+        rid3 = run3.get("run_id")
+        api("POST", "/api/test/runs/%s/result" % rid3, {"status": "pass"})
+        rec_messages2 = []
+        recorder2 = open_recorder(rec_messages2)
+        recorder2.send_json({"type": "hello", "station_id": station_id,
+                             "device": dev0})
+        end = time.time() + 4
+        replay_stop = None
+        while time.time() < end:
+            replay_stop = next((m for m in rec_messages2
+                                if m.get("type") == "rec_stop"
+                                and m.get("run_id") == rid3), None)
+            if replay_stop:
+                break
+            time.sleep(0.1)
+        check("test recorder reconnect replays stop",
+              st_r3 == 201 and run3.get("recorder_online") is False
+              and replay_stop is not None,
+              "run=%s online=%s replay=%s" %
+              (rid3, run3.get("recorder_online"), bool(replay_stop)))
+
+        # Acknowledge it, reconnect again: the stop must not be repeated.
+        recorder2.send_json({"type": "rec_event", "run_id": rid3,
+                             "event": "stopped"})
+        time.sleep(0.4)
+        recorder2.stop()
+        time.sleep(0.6)
+        rec_messages3 = []
+        recorder3 = open_recorder(rec_messages3)
+        recorder3.send_json({"type": "hello", "station_id": station_id,
+                             "device": dev0})
+        time.sleep(1.2)
+        dup_stop = any(m.get("type") == "rec_stop" and m.get("run_id") == rid3
+                       for m in rec_messages3)
+        check("test acknowledged stop is not repeated", not dup_stop,
+              "duplicate=%s" % dup_stop)
+
+        # --- connection overview: app=HTTP window, agent/recorder=WS ---------
+        def conn_row(station):
+            _, _, body = api("GET", "/api/test/connections")
+            data = json.loads(body)
+            row = next((r for r in data.get("rows", [])
+                        if r.get("station_id") == station), {})
+            return data, row
+
+        data_c1, row_c1 = conn_row(station_id)
+        rules = data_c1.get("rules") or {}
+        check("connections: app offline until it identifies its station",
+              row_c1.get("agent", {}).get("online") is True
+              and row_c1.get("recorder", {}).get("online") is True
+              and row_c1.get("app", {}).get("online") is False
+              and row_c1.get("app", {}).get("never") is True
+              and rules.get("app_online_seconds") == 60
+              and rules.get("agent_basis") == "ws"
+              and rules.get("recorder_basis") == "ws",
+              "agent=%s recorder=%s app=%s" %
+              (row_c1.get("agent", {}).get("online"),
+               row_c1.get("recorder", {}).get("online"), row_c1.get("app")))
+
+        api("GET", "/api/test/bootstrap",
+            headers={"X-PerfBox-Station": str(station_id)})
+        _, row_c2 = conn_row(station_id)
+        check("connections: one app request marks it online",
+              row_c2.get("app", {}).get("online") is True
+              and row_c2.get("app", {}).get("ago_s") == 0
+              and row_c2.get("app", {}).get("never") is False,
+              "app=%s" % (row_c2.get("app"),))
+
+        # --- 执行 App 人员：存 id、显示时按人员表取名，换人即更新 -------------
+        st_pa, _, body_pa = api("POST", "/api/test/persons",
+                                {"name": "自测在用员-" + tag})
+        pa = json.loads(body_pa).get("id")
+        pb = json.loads(api("POST", "/api/test/persons",
+                            {"name": "自测换班员-" + tag})[2]).get("id")
+        check("connections: no person reported yet stays empty, not 'null'",
+              (row_c1.get("app") or {}).get("person_recorded") is False
+              and not (row_c1.get("app") or {}).get("person_name"),
+              "app=%s" % (row_c1.get("app"),))
+        api("GET", "/api/test/bootstrap",
+            headers={"X-PerfBox-Station": str(station_id),
+                     "X-PerfBox-Person": str(pa)})
+        _, row_p1 = conn_row(station_id)
+        app_p1 = row_p1.get("app") or {}
+        check("connections: app reports who is using it",
+              app_p1.get("online") is True and app_p1.get("person_id") == pa
+              and app_p1.get("person_name") == "自测在用员-" + tag
+              and app_p1.get("person_recorded") is True,
+              "pa=%s/%s pb=%s app=%s" % (st_pa, body_pa[:120], pb, app_p1))
+        api("GET", "/api/test/bootstrap",
+            headers={"X-PerfBox-Station": str(station_id),
+                     "X-PerfBox-Person": str(pb)})
+        _, row_p2 = conn_row(station_id)
+        check("connections: switching tester moves to the newest person",
+              (row_p2.get("app") or {}).get("person_id") == pb
+              and (row_p2.get("app") or {}).get("person_name") == "自测换班员-" + tag,
+              "app=%s" % (row_p2.get("app"),))
+        renamed = "自测换班改名-" + tag
+        api("PUT", "/api/test/persons/%s" % pb, {"name": renamed})
+        _, row_p3 = conn_row(station_id)
+        check("connections: person name follows the roster (id stored, name resolved)",
+              (row_p3.get("app") or {}).get("person_id") == pb
+              and (row_p3.get("app") or {}).get("person_name") == renamed,
+              "app=%s" % (row_p3.get("app"),))
+
+        recorder3.stop()
+        time.sleep(1.4)
+        _, row_c3 = conn_row(station_id)
+        rec_c3 = row_c3.get("recorder", {})
+        check("connections: recorder drop turns red but keeps last-seen",
+              rec_c3.get("online") is False
+              and (rec_c3.get("ago_s") or 0) >= 1
+              and rec_c3.get("last_seen"),
+              "recorder=%s" % (rec_c3,))
+
+        # --- 首页车间地图：状态与今日账都来自真实数据 -----------------------
+        _, _, home_body = api("GET", "/api/test/home")
+        home = json.loads(home_body)
+        hrow = next((s for s in home.get("stations", [])
+                     if s.get("station_id") == station_id), {})
+        check("home: ledger and rules expose the agreed thresholds",
+              (home.get("rules") or {}).get("app_online_seconds") == 60
+              and isinstance((home.get("today") or {}).get("done"), int)
+              and isinstance((home.get("today") or {}).get("running"), int),
+              "today=%s" % (home.get("today"),))
+        check("home: idle station keeps three links explicit, no fake run",
+              hrow.get("state") == "idle" and hrow.get("state_text") == "空闲"
+              and hrow.get("run") is None
+              and set(("online", "last_seen", "ago_s", "never")) <= set(hrow.get("agent") or {}),
+              "state=%s run=%s" % (hrow.get("state"), hrow.get("run")))
+        check("home: recorder drop shows up without inventing progress",
+              (hrow.get("recorder") or {}).get("online") is False
+              and ((hrow.get("recorder") or {}).get("ago_s") or 0) >= 1,
+              "recorder=%s" % (hrow.get("recorder"),))
+
+        recorder3 = open_recorder(rec_messages3)
+        recorder3.send_json({"type": "hello", "station_id": station_id,
+                             "device": dev0})
+        time.sleep(0.8)
+
+        # Cancel == the run is voided ("never executed"): the row flips to
+        # cancelled, the assignment goes back to todo, the perf session leaves
+        # the board and the results list no longer shows the run.
+        _, _, body_a4 = api("POST", "/api/test/assignments",
+                            {"case_ids": [cid], "person_id": pid, "version_id": avid})
+        aid4 = (json.loads(body_a4).get("ids") or [None])[0]
+        st_r4, _, body_r4 = api("POST", "/api/test/runs",
+                                {"case_id": cid, "person_id": pid,
+                                 "station_id": station_id, "assignment_id": aid4,
+                                 "version_id": avid})
+        run4 = json.loads(body_r4)
+        rid4 = run4.get("run_id")
+        start4 = None
+        end = time.time() + 4
+        while time.time() < end and start4 is None:
+            start4 = next((m for m in rec_messages3
+                           if m.get("type") == "rec_start"
+                           and m.get("run_id") == rid4), None)
+            time.sleep(0.1)
+        _, _, cancel_body = api("POST", "/api/test/runs/%s/cancel" % rid4, {})
+        cancel_json = json.loads(cancel_body)
+        cancel_msg = None
+        end = time.time() + 4
+        while time.time() < end and cancel_msg is None:
+            cancel_msg = next((m for m in rec_messages3
+                               if m.get("type") == "rec_cancel"
+                               and m.get("run_id") == rid4), None)
+            time.sleep(0.1)
+        check("test run relays rec_cancel",
+              st_r4 == 201 and start4 is not None and cancel_msg is not None
+              and cancel_msg.get("action") == "cancel"
+              and cancel_msg.get("station_id") == station_id
+              and cancel_json.get("status") == "cancelled"
+              and cancel_json.get("rec_state") == "cancel_pending",
+              "run=%s start=%s cancel=%s state=%s" %
+              (rid4, bool(start4), bool(cancel_msg),
+               cancel_json.get("rec_state")))
+        recorder3.send_json({"type": "rec_event", "run_id": rid4,
+                             "event": "stopped", "reason": "cancelled"})
+        time.sleep(0.5)
+        _, _, listed = api("GET", "/api/test/results?case_id=%s" % cid)
+        listed_ids = [r.get("run_id") for r in json.loads(listed).get("results", [])]
+        _, _, voided = api("GET", "/api/test/results?case_id=%s&status=cancelled" % cid)
+        voided_rows = json.loads(voided).get("results", [])
+        check("test cancelled recorder ack sets stopped",
+              bool(voided_rows) and voided_rows[0].get("rec_state") == "stopped",
+              "run=%s rec_state=%s" % (rid4, voided_rows[0].get("rec_state")
+                                       if voided_rows else None))
+        _, _, tasks4 = api("GET", "/api/test/tasks?person_id=%s" % pid)
+        tasks4_json = json.loads(tasks4)
+        todo4 = [a.get("id") for a in tasks4_json.get("todo", [])]
+        running4 = [r.get("run_id") for r in tasks4_json.get("running", [])]
+        with urllib.request.urlopen(BASE + "/api/sessions", timeout=3) as resp:
+            board_ids = [s.get("id") for s in json.load(resp)["sessions"]]
+        session4 = run4.get("session_id") or ""
+        check("test cancel voids run, releases assignment, leaves board",
+              rid4 not in listed_ids
+              and [r.get("run_id") for r in voided_rows] == [rid4]
+              and voided_rows[0].get("status") == "cancelled"
+              and aid4 in todo4 and rid4 not in running4
+              and bool(session4) and session4 not in board_ids,
+              "run=%s listed=%s todo=%s board_hit=%s" %
+              (rid4, rid4 in listed_ids, aid4 in todo4, session4 in board_ids))
+
+        # The voided run must not block the same assignment from starting again.
+        st_r5, _, body_r5 = api("POST", "/api/test/runs",
+                                {"case_id": cid, "person_id": pid,
+                                 "station_id": station_id, "assignment_id": aid4,
+                                 "version_id": avid})
+        run5 = json.loads(body_r5)
+        rid5 = run5.get("run_id")
+        _, _, tasks5 = api("GET", "/api/test/tasks?person_id=%s" % pid)
+        tasks5_json = json.loads(tasks5)
+        todo5 = [a.get("id") for a in tasks5_json.get("todo", [])]
+        running5 = [r.get("run_id") for r in tasks5_json.get("running", [])]
+        st_fin5, _, _ = api("POST", "/api/test/runs/%s/result" % rid5,
+                            {"status": "pass"})
+        check("test voided run can be rerun with the same assignment",
+              st_r5 == 201 and bool(rid5) and rid5 != rid4
+              and rid5 in running5 and aid4 not in todo5 and st_fin5 == 200,
+              "run=%s rerun=%s finish=%s" % (rid4, rid5, st_fin5))
+        _, _, hist_c_body = api("GET", "/api/test/results/history?case_id=%s" % cid)
+        hist_c_ids = [r.get("run_id") for r in json.loads(hist_c_body).get("results", [])]
+        conn = sqlite3.connect(str(db))
+        try:
+            eff_count = conn.execute(
+                "SELECT COUNT(*) FROM runs WHERE case_id=? AND status<>'cancelled'",
+                (cid,)).fetchone()[0]
+        finally:
+            conn.close()
+        check("test voided run does not count as an attempt",
+              rid4 not in hist_c_ids and rid5 in hist_c_ids
+              and len(hist_c_ids) == eff_count,
+              "ids=%s effective=%s" % (hist_c_ids, eff_count))
+        recorder3.stop()
+
+        # --- 录制机拆分：独立设备、列表/改名/指定/原因码 --------------------
+        rec4_msgs = []
+        rec4 = open_recorder(rec4_msgs)
+        rec4_id = "selftest-rec-" + tag
+        rec4.send_json({"type": "hello", "role": "recorder",
+                        "recorder_id": rec4_id, "model": "LIO-AN00",
+                        "name": "自测录制机", "station_id": 0,
+                        "station_name": "", "device": "rec-dev-" + tag,
+                        "recorder": "android", "version": "1.0.0",
+                        "version_code": 100})
+        ack4 = {}
+        end = time.time() + 3
+        while time.time() < end and not ack4:
+            ack4 = next((m for m in rec4_msgs
+                         if m.get("type") == "rec_hello_ack"), {})
+            time.sleep(0.1)
+        check("recorders: hello ack carries the id and legacy flag",
+              ack4.get("recorder_id") == rec4_id and ack4.get("legacy") is False
+              and ack4.get("name") == "自测录制机",
+              "ack=%s" % (ack4,))
+
+        def rec_list(query=""):
+            _, _, body = api("GET", "/api/test/recorders" + query)
+            return json.loads(body).get("recorders") or []
+
+        listed = next((r for r in rec_list() if r.get("id") == rec4_id), {})
+        check("recorders: list exposes name/model/station/online",
+              listed.get("name") == "自测录制机" and listed.get("model") == "LIO-AN00"
+              and listed.get("online") is True and listed.get("station_id") == 0
+              and listed.get("station_name") == "" and listed.get("legacy") is False
+              and listed.get("last_seen_ago_s", -1) >= 0,
+              "item=%s" % (listed,))
+
+        online_ids = [r.get("id") for r in rec_list("?online=1")]
+        sid_ids = [r.get("id") for r in rec_list("?station_id=%s" % station_id)]
+        check("recorders: online and station filters",
+              rec4_id in online_ids and rec4_id not in sid_ids,
+              "online=%s station=%s" % (online_ids, sid_ids))
+
+        st_rn, _, body_rn = api(
+            "PUT", "/api/test/recorders/%s" % urllib.parse.quote(rec4_id, safe=""),
+            {"name": "联调录制机"})
+        renamed = json.loads(body_rn)
+        st_rn_empty, _, _ = api(
+            "PUT", "/api/test/recorders/%s" % urllib.parse.quote(rec4_id, safe=""),
+            {"name": ""})
+        st_rn_miss, _, _ = api(
+            "PUT", "/api/test/recorders/%s" % urllib.parse.quote("nope-" + tag, safe=""),
+            {"name": "x"})
+        check("recorders: rename wins over the APK name; empty/unknown rejected",
+              st_rn == 200 and renamed.get("name") == "联调录制机"
+              and renamed.get("online") is True
+              and st_rn_empty == 400 and st_rn_miss == 404,
+              "status=%s/%s/%s name=%s" %
+              (st_rn, st_rn_empty, st_rn_miss, renamed.get("name")))
+
+        def rec_run(extra=None):
+            payload = {"case_id": cid, "person_id": pid,
+                       "station_id": station_id, "version_id": avid}
+            payload.update(extra or {})
+            st, _, body = api("POST", "/api/test/runs", payload)
+            return st, json.loads(body)
+
+        rec5_msgs = []
+        rec5 = open_recorder(rec5_msgs)
+        rec5_id = "selftest-rec-b-" + tag
+        rec5.send_json({"type": "hello", "role": "recorder",
+                        "recorder_id": rec5_id, "model": "PGT-AN00",
+                        "name": "自测备用录制机", "station_id": 0,
+                        "station_name": "", "device": "rec-dev-b-" + tag})
+        time.sleep(0.7)
+
+        st_x, run_x = rec_run({"recorder_id": rec4_id})
+        rid_x = run_x.get("run_id")
+        start_x = None
+        end = time.time() + 3
+        while time.time() < end and not start_x:
+            start_x = next((m for m in rec4_msgs if m.get("type") == "rec_start"
+                            and m.get("run_id") == rid_x), None)
+            time.sleep(0.1)
+        api("POST", "/api/test/runs/%s/result" % rid_x, {"status": "pass"})
+        check("recorders: run goes to the requested recorder only",
+              st_x == 201 and (run_x.get("recorder") or {}).get("name") == "联调录制机"
+              and (run_x.get("recorder") or {}).get("online") is True
+              and run_x.get("rec_reason") == "" and start_x is not None
+              and not any(m.get("type") == "rec_start" for m in rec5_msgs),
+              "run=%s start=%s other=%s" %
+              (run_x.get("recorder"), bool(start_x),
+               any(m.get("type") == "rec_start" for m in rec5_msgs)))
+
+        _, _, body_res = api("GET", "/api/test/results?case_id=%s&page_size=200" % cid)
+        res_row = next((r for r in json.loads(body_res).get("results") or []
+                        if r.get("run_id") == rid_x), {})
+        _, _, body_done = api("GET", "/api/test/runs/completed?person_id=%s" % pid)
+        done_row = next((r for r in json.loads(body_done).get("runs") or []
+                         if r.get("run_id") == rid_x), {})
+        check("recorders: result and completed rows expose recorder{name,online}",
+              (res_row.get("recorder") or {}).get("name") == "联调录制机"
+              and (res_row.get("recorder") or {}).get("online") is True
+              and (done_row.get("recorder") or {}).get("name") == "联调录制机",
+              "result=%s completed=%s" %
+              (res_row.get("recorder"), done_row.get("recorder")))
+
+        st_e, run_e = rec_run({"recorder_id": ""})
+        api("POST", "/api/test/runs/%s/result" % run_e.get("run_id"),
+            {"status": "pass"})
+        st_nf, run_nf = rec_run({"recorder_id": "missing-" + tag})
+        api("POST", "/api/test/runs/%s/result" % run_nf.get("run_id"),
+            {"status": "pass"})
+        st_iv, run_iv = rec_run({"recorder_id": 123})
+        api("POST", "/api/test/runs/%s/result" % run_iv.get("run_id"),
+            {"status": "pass"})
+        check("recorders: empty/no-such/invalid ids never block the run",
+              st_e == 201 and run_e.get("recorder") is None
+              and run_e.get("rec_reason") == ""
+              and st_nf == 201 and run_nf.get("recorder") is None
+              and run_nf.get("rec_reason") == "recorder_not_found"
+              and st_iv == 201 and run_iv.get("recorder") is None
+              and run_iv.get("rec_reason") == "recorder_id_invalid",
+              "empty=%s/%s nf=%s iv=%s" %
+              (st_e, run_e.get("rec_reason"), run_nf.get("rec_reason"),
+               run_iv.get("rec_reason")))
+
+        st_d, run_d = rec_run()
+        api("POST", "/api/test/runs/%s/result" % run_d.get("run_id"),
+            {"status": "pass"})
+        check("recorders: default reuses this person's last recorder",
+              st_d == 201 and (run_d.get("recorder") or {}).get("name") == "联调录制机"
+              and (run_d.get("recorder") or {}).get("online") is True,
+              "recorder=%s reason=%s" % (run_d.get("recorder"),
+                                         run_d.get("rec_reason")))
+
+        rec4.stop()
+        time.sleep(0.7)
+        st_off, run_off = rec_run({"recorder_id": rec4_id})
+        api("POST", "/api/test/runs/%s/result" % run_off.get("run_id"),
+            {"status": "pass"})
+        check("recorders: offline pick records the reason and keeps the run",
+              st_off == 201 and (run_off.get("recorder") or {}).get("online") is False
+              and run_off.get("rec_reason") == "recorder_offline",
+              "recorder=%s reason=%s" %
+              (run_off.get("recorder"), run_off.get("rec_reason")))
+        rec5.stop()
+
+        # --- 记录页：按天筛选 + 关键字 q（结束时间落天，标题/编号/备注） ------
+        st_qr, _, body_qr = api("POST", "/api/test/runs",
+                                {"case_id": cid, "person_id": pid,
+                                 "station_id": station_id, "version_id": avid})
+        rid_q = json.loads(body_qr).get("run_id")
+        note_q = "回归 验证：开始对局后帧率稳定"
+        st_qf, _, _ = api("POST", "/api/test/runs/%s/result" % rid_q,
+                          {"status": "pass", "note": note_q})
+        today_q = time.strftime("%Y-%m-%d")
+        kw_note = urllib.parse.quote("回归 验证")
+        _, _, q_day_body = api("GET", "/api/test/results?date=%s&q=%s"
+                               % (today_q, kw_note))
+        q_day = json.loads(q_day_body)
+        q_hit = (q_day.get("results") or [{}])[0]
+        check("records: date + q narrows to the finished run and shows the note hit",
+              st_qr == 201 and st_qf == 200 and q_day.get("q") == "回归 验证"
+              and [r.get("run_id") for r in q_day.get("results") or []] == [rid_q]
+              and (q_hit.get("match") or {}).get("field") == "note"
+              and "回归 验证" in ((q_hit.get("match") or {}).get("text") or ""),
+              "total=%s match=%s" % (q_day.get("total"), q_hit.get("match")))
+
+        kw_comp = urllib.parse.quote("帧率稳定")
+        _, _, q_comp_body = api("GET", "/api/test/runs/completed?person_id=%s&date=%s&q=%s"
+                                % (pid, today_q, kw_comp))
+        q_comp = json.loads(q_comp_body)
+        check("records: completed list takes the same q and echoes it",
+              q_comp.get("q") == "帧率稳定" and q_comp.get("date") == today_q
+              and [r.get("run_id") for r in q_comp.get("runs") or []] == [rid_q],
+              "date=%s runs=%s" % (q_comp.get("date"),
+                                   [r.get("run_id") for r in q_comp.get("runs") or []]))
+
+        case_no_q = "CQ" + tag
+        api("PUT", "/api/test/cases/%s" % cid, {"case_no": case_no_q})
+        _, _, q_hist_body = api("GET", "/api/test/results/history?case_id=%s&q=%s"
+                                % (cid, tag))
+        q_hist = json.loads(q_hist_body)
+        _, _, q_no_body = api("GET", "/api/test/results/history?case_id=%s&q=%s"
+                              % (cid, urllib.parse.quote(case_no_q)))
+        q_no = json.loads(q_no_body)
+        check("records: history matches case title and case_no",
+              q_hist.get("total", 0) >= 1 and q_hist.get("q") == tag
+              and (q_hist.get("results") or [{}])[0].get("match", {}).get("field") == "title"
+              and (q_hist.get("case") or {}).get("case_no") == case_no_q
+              and q_no.get("total", 0) >= 1
+              and (q_no.get("results") or [{}])[0].get("match", {}).get("field") == "case_no",
+              "title_hits=%s case_no=%s no_hits=%s" %
+              (q_hist.get("total"), case_no_q, q_no.get("total")))
+
+        st_miss, _, miss_body = api("GET", "/api/test/results?q=%s"
+                                    % urllib.parse.quote("不存在的关键字xyz"))
+        miss = json.loads(miss_body)
+        check("records: no match returns an empty list, not an error",
+              st_miss == 200 and miss.get("results") == [] and miss.get("total") == 0,
+              "status=%s total=%s" % (st_miss, miss.get("total")))
+
         before = len(sessions)
         viewer.send_json({"type": "command", "cmd": "start", "pkg": "com.example.game"})
         time.sleep(1.2)
@@ -231,7 +1481,7 @@ def main():
             before_rows = len(resp.read().decode("utf-8-sig").strip().splitlines())
         server.terminate()
         try:
-            server.communicate(timeout=4)
+            server.wait(timeout=4)
         except subprocess.TimeoutExpired:
             server.kill()
         time.sleep(3.0)
@@ -259,6 +1509,7 @@ def main():
             [sys.executable, str(ROOT / "agent" / "agent.py"),
              "--config", str(cfg2), "--mock"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        pump(agent2, agent2_log)
         end = time.time() + 8
         devs = []
         while time.time() < end:
@@ -300,6 +1551,112 @@ def main():
         check("device focus returns its own snapshot",
               any(m.get("type") == "focus" and m.get("device") == target for m in messages))
 
+        # ---- App auto-update channel ---------------------------------------
+        apk_dir = tmp / "apks"
+        apk_src = tmp / "selftest-executor.apk"
+        apk_blob = bytes(range(256)) * 64
+        apk_src.write_bytes(apk_blob)
+        pub = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "publish_apk.py"),
+             "--app", "executor", "--file", str(apk_src), "--version", "1.2.0",
+             "--notes", "自测包", "--apk-dir", str(apk_dir)],
+            capture_output=True, text=True)
+        index_path = apk_dir / "executor" / "index.json"
+        index = json.loads(index_path.read_text("utf-8")) if index_path.exists() else {}
+        apk_file = apk_dir / "executor" / (index.get("latest") or {}).get("file", "")
+        digest = hashlib.sha256(apk_file.read_bytes()).hexdigest() if apk_file.exists() else ""
+        check("publish_apk writes index with sha256",
+              pub.returncode == 0 and (index.get("latest") or {}).get("code") == 10200
+              and digest and (index.get("latest") or {}).get("sha256") == digest,
+              (pub.stderr or pub.stdout or "").strip()[-160:])
+
+        st_ver, _, body_ver = api("GET", "/api/test/app/version?app=executor&code=10099")
+        ver = json.loads(body_ver)
+        check("app version returns latest, update and sha256",
+              st_ver == 200 and ver.get("policy") == "ok" and ver.get("update") is True
+              and ver.get("mandatory") is False
+              and (ver.get("latest") or {}).get("code") == 10200
+              and ver.get("sha256") == digest and ver.get("size") == len(apk_blob)
+              and ver.get("url", "").endswith(".apk"),
+              "status=%s body=%s" % (st_ver, ver))
+
+        _, _, body_same = api("GET", "/api/test/app/version?app=executor&code=10200")
+        same = json.loads(body_same)
+        st_unknown, _, _ = api("GET", "/api/test/app/version?app=nosuch&code=1")
+        _, _, body_none = api("GET", "/api/test/app/version?app=recorder&code=1")
+        none = json.loads(body_none)
+        no_token = 0
+        try:
+            urllib.request.urlopen(BASE + "/api/test/app/version?app=executor&code=1",
+                                   timeout=5)
+        except urllib.error.HTTPError as exc:
+            no_token = exc.code
+        check("app version same code / unknown app / no release / no token",
+              same.get("update") is False and same.get("mandatory") is False
+              and st_unknown == 404
+              and none.get("policy") == "no_release" and none.get("update") is False
+              and none.get("mandatory") is False
+              and no_token == 401,
+              "same=%s unknown=%s none=%s no_token=%s" %
+              (same.get("update"), st_unknown, none.get("policy"), no_token))
+
+        st_down, hdr_down, body_down = api("GET", ver["url"])
+        st_rng, hdr_rng, body_rng = api("GET", ver["url"],
+                                        headers={"Range": "bytes=10-19"})
+        st_head, hdr_head, body_head = api("HEAD", ver["url"])
+        st_trav, _, _ = api("GET", "/api/test/app/download/executor/..%2F..%2Fperfbox.db")
+        check("app download full/range/HEAD + traversal blocked",
+              st_down == 200 and body_down == apk_blob
+              and hdr_down.get("Content-Type") == "application/vnd.android.package-archive"
+              and hdr_down.get("Accept-Ranges") == "bytes"
+              and st_rng == 206 and body_rng == apk_blob[10:20]
+              and hdr_rng.get("Content-Range") == "bytes 10-19/%d" % len(apk_blob)
+              and st_head == 200 and body_head == b""
+              and st_trav == 404,
+              "down=%s/%s rng=%s head=%s trav=%s" %
+              (st_down, len(body_down), st_rng, st_head, st_trav))
+
+        st_rep, _, _ = api("POST", "/api/test/app/report", {
+            "app": "executor", "code": 10200, "event": "install_failed",
+            "detail": "selftest"})
+        check("app report accepted and non-blocking", st_rep == 202)
+
+        # ---- P1 cleanup tool: cases/assignments/runs only -------------------
+        rdb = Store(str(tmp / "reset.db"))
+        try:
+            reset_case = rdb.create_case("待清套件", "待清用例", "", json.dumps(["步骤"]),
+                                         "结果", 2)
+            reset_person = rdb.create_person("待清人员", "")
+            rdb.create_assignments([reset_case], reset_person)
+            rdb.create_run("20260101-000000-aaaa", reset_case, reset_person, 0)
+            rdb.db.execute("INSERT INTO sessions(id,device,agent,started_at,updated_at,"
+                           "pkg,case_run_id) VALUES('s-reset','dev','a',0,0,'',"
+                           "'20260101-000000-aaaa')")
+            rdb.db.execute("INSERT INTO samples(session_id,device,agent,pkg,ts,seq,fps) "
+                           "VALUES('s-reset','dev','a','',0,1,60)")
+            rdb.db.commit()
+        finally:
+            rdb.db.close()
+        keep_file = tmp / "reset-artifacts" / "20260101-000000-aaaa.mp4"
+        keep_file.parent.mkdir(exist_ok=True)
+        keep_file.write_bytes(b"keep")
+        subprocess.run([sys.executable, str(ROOT / "tools" / "reset_cases.py"),
+                        "--db", str(tmp / "reset.db"), "--apply"],
+                       check=True, capture_output=True)
+        rconn = sqlite3.connect(str(tmp / "reset.db"))
+        try:
+            left = {table: rconn.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
+                    for table in ("cases", "assignments", "runs", "sessions", "samples")}
+            unlinked = rconn.execute("SELECT case_run_id FROM sessions").fetchone()[0]
+        finally:
+            rconn.close()
+        backups = list(tmp.glob("reset.before-reset-*.db"))
+        check("test cleanup clears cases/assignments/runs only",
+              left["cases"] == 0 and left["assignments"] == 0 and left["runs"] == 0
+              and left["sessions"] == 1 and left["samples"] == 1
+              and unlinked == "" and bool(backups) and keep_file.exists(),
+              "left=%s backups=%d" % (left, len(backups)))
+
         return 0 if all(ok for _, ok, _ in checks) else 1
     finally:
         all_procs = [(agent, "agent"), (agent2, "agent2"), (server, "server")]
@@ -307,14 +1664,16 @@ def main():
             if proc:
                 proc.terminate()
                 try:
-                    out = proc.communicate(timeout=4)[0]
-                    if out:
-                        print("---- %s output ----" % name)
-                        print("\n".join(out.splitlines()[-25:]))
+                    proc.wait(timeout=4)
                 except subprocess.TimeoutExpired:
                     proc.kill()
         if viewer:
             viewer.stop()
+        for name, sink in (("agent", agent_log), ("agent2", agent2_log),
+                           ("server", server_log)):
+            if sink:
+                print("---- %s output (tail) ----" % name)
+                print("\n".join(list(sink)[-25:]))
         print("\n%d/%d checks passed" % (sum(1 for _, ok, _ in checks if ok), len(checks)))
 
 

@@ -1,0 +1,711 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PerfBox · 测试用例</title>
+<link rel="stylesheet" href="/style.css?v=20261115-7">
+<style>
+  .split { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 14px; }
+  .split > .panel { margin: 0; }
+  .scope-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px;
+    padding: 10px 12px; margin-bottom: 12px; background: #f8fafc;
+    border: 1px solid #e2e8f0; border-radius: 10px; }
+  .scope-bar .field { margin: 0; }
+  .scope-now { font-size: 12px; color: #334155; padding-bottom: 8px; }
+  .scope-now strong { color: #1d4ed8; font-weight: 600; }
+  .modal.wide { width: min(1080px, 100%); }
+  .scope-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  .scope-col .panel-head h3 { margin: 0; font-size: 13px; font-weight: 600; }
+  .scope-col .hint { margin: 0 0 8px; }
+  .scope-check { display: flex; align-items: center; gap: 6px; font-size: 12px;
+    color: #334155; padding-bottom: 8px; white-space: nowrap; }
+  .status-tag.archived { background: #f8fafc; color: #94a3b8; border-color: #e2e8f0; }
+  .status-tag.baseline { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+  .picked-row td { background: #f0f7ff; }
+  .field textarea { padding: 7px 10px; border: 1px solid #d8e0ea; border-radius: 7px;
+    background: #fff; color: #1e293b; font-size: 13px; font-family: inherit; outline: none;
+    resize: vertical; min-height: 38px; }
+  .field textarea:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37,99,235,.1); }
+  .field.wide, .field.wide input, .field.wide textarea { min-width: 100%; width: 100%; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(15,23,42,.38);
+    display: flex; align-items: flex-start; justify-content: center; padding: 56px 18px;
+    z-index: 40; overflow: auto; }
+  .modal-backdrop[hidden] { display: none; }
+  .modal { width: min(720px, 100%); background: #fff; border-radius: 14px;
+    border: 1px solid #e2e8f0; box-shadow: 0 24px 60px rgba(15,23,42,.18); padding: 18px 20px 16px; }
+  .modal h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .form-grid .full { grid-column: 1 / -1; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .modal-actions .btn { min-width: 88px; }
+  .row-actions { display: flex; gap: 10px; white-space: nowrap; }
+  .op-link { border: 0; background: none; padding: 0; color: #2563eb; font: inherit;
+    cursor: pointer; }
+  .op-link:hover { text-decoration: underline; }
+  .op-link.danger { color: #dc2626; }
+  .check-list { max-height: 320px; overflow: auto; border: 1px solid #e2e8f0;
+    border-radius: 9px; padding: 6px 8px; background: #fff; }
+  .check-list label { display: flex; align-items: flex-start; gap: 8px; padding: 5px 4px;
+    border-radius: 6px; font-size: 12px; color: #334155; cursor: pointer; }
+  .check-list label:hover { background: #f8fafc; }
+  .check-list input { margin: 2px 0 0; flex: none; }
+  .check-list .cl-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .check-list .cl-suite { color: #94a3b8; font-size: 11px; margin-left: auto; flex: none; }
+  .status-tag { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px;
+    background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; white-space: nowrap; }
+  .status-tag.pass { background: #f0fdf4; color: #15803d; border-color: #bbf7d0; }
+  .status-tag.fail { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+  .status-tag.running { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+  .status-tag.skip, .status-tag.blocked { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+  .status-tag.error { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+  .status-tag.expired { background: #f8fafc; color: #94a3b8; border-color: #e2e8f0; }
+  .perf-cell { font-size: 11px; color: #475569; line-height: 1.5; font-variant-numeric: tabular-nums; }
+  .perf-cell .dim { color: #94a3b8; }
+  .empty-row td { text-align: center; color: #94a3b8; padding: 22px 0; }
+  .mono { font-variant-numeric: tabular-nums; font-size: 11px; color: #64748b; }
+  .toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px; padding: 10px 14px;
+    border-radius: 9px; font-size: 12px; background: #0f172a; color: #fff; opacity: 0;
+    transform: translateY(6px); transition: opacity .15s, transform .15s; pointer-events: none;
+    z-index: 60; }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.error { background: #b91c1c; }
+  .video-box video { width: 100%; max-height: 70vh; border-radius: 9px; background: #0f172a; }
+  .video-error { margin: 8px 0 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;
+    background: #fef2f2; color: #b91c1c; line-height: 1.5; }
+  /* P2: assignment tree, type chips, pager and version badges */
+  .assign-layout { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 14px; }
+  .assign-layout > .panel { margin: 0; }
+  #sheet-assign > .panel { margin-top: 14px; }
+  .type-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
+  .type-chip { border: 1px solid #e2e8f0; background: #fff; color: #475569; border-radius: 999px;
+    padding: 3px 10px; font-size: 12px; cursor: pointer; }
+  .type-chip.active { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; font-weight: 600; }
+  .type-chip .n { color: #94a3b8; margin-left: 4px; }
+  .tree { border: 1px solid #e2e8f0; border-radius: 9px; background: #fff;
+    max-height: 460px; overflow: auto; padding: 4px 6px; }
+  .tree ul { list-style: none; margin: 0; padding-left: 14px; }
+  .tree > ul { padding-left: 0; }
+  .tree li { margin: 1px 0; }
+  .tree label { display: flex; align-items: center; gap: 6px; padding: 3px 4px;
+    border-radius: 6px; font-size: 12px; color: #334155; cursor: pointer; }
+  .tree label:hover { background: #f8fafc; }
+  .tree label.on { background: #eff6ff; color: #1d4ed8; }
+  .tree .n { margin-left: auto; color: #94a3b8; font-size: 11px; }
+  .tree .node-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pager { display: flex; align-items: center; gap: 8px; justify-content: flex-end;
+    margin-top: 8px; font-size: 12px; color: #64748b; }
+  .pager select { padding: 4px 6px; border: 1px solid #d8e0ea; border-radius: 6px; }
+  .assign-target { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px;
+    margin-top: 12px; padding-top: 12px; border-top: 1px dashed #e2e8f0; }
+  .assign-target .field { min-width: 130px; }
+  .assign-target input[readonly] { background: #f8fafc; color: #64748b; }
+  .diff-tag { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10px;
+    border: 1px solid #e2e8f0; background: #f8fafc; color: #64748b; margin-left: 4px; }
+  .diff-tag.add { background: #f0fdf4; color: #15803d; border-color: #bbf7d0; }
+  .diff-tag.modify { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+  .diff-tag.drop { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+  .count-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+  .count-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 10px; background: #f8fafc; }
+  .count-card b { display: block; font-size: 18px; color: #0f172a; font-variant-numeric: tabular-nums; }
+  .count-card span { font-size: 11px; color: #64748b; }
+  .version-section { border-top: 1px solid #eef2f7; padding-top: 12px; margin-top: 12px; }
+  .version-section h3 { margin: 0 0 8px; font-size: 13px; color: #334155; }
+  .version-section .hint { display: block; margin: 4px 0 8px; }
+  .mini-list { max-height: 150px; overflow: auto; font-size: 12px; color: #475569; }
+  .mini-list div { padding: 3px 0; border-bottom: 1px dashed #f1f5f9; }
+  .readonly-banner { margin: 0 0 10px; padding: 8px 10px; border-radius: 8px; font-size: 12px;
+    background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }
+  /* 连接总览：一盏灯 + “多久前还在”，红灯可点开说人话 */
+  .conn-panel { margin: 0 0 14px; }
+  .conn-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .conn-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; }
+  .conn-dot.on { background: #16a34a; box-shadow: 0 0 0 3px rgba(22,163,74,.14); }
+  .conn-dot.off { background: #dc2626; box-shadow: 0 0 0 3px rgba(220,38,38,.12); }
+  .conn-when { font-size: 11px; color: #64748b; font-variant-numeric: tabular-nums; }
+  .conn-when.off { color: #b91c1c; }
+  .conn-hint { border: 0; background: none; padding: 0; font: inherit; cursor: pointer;
+    text-align: left; color: inherit; }
+  .conn-hint:hover .conn-when { text-decoration: underline; }
+  .conn-legend { margin-top: 10px; padding: 9px 11px; border-radius: 9px; background: #f8fafc;
+    border: 1px solid #e2e8f0; font-size: 11.5px; color: #475569; line-height: 1.7; }
+  .conn-legend b { color: #334155; }
+  .conn-legend .rule { display: block; }
+  .conn-detail td { background: #fef2f2; color: #7f1d1d; font-size: 11.5px; line-height: 1.65; }
+  .conn-detail b { color: #b91c1c; }
+  .match-hint { margin-top: 3px; font-size: 10.5px; color: #a16207; background: #fef9c3;
+    border-radius: 5px; padding: 1px 6px; display: inline-block; line-height: 1.5; }
+  /* 首页：车间地图 */
+  .tab-link { text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
+  .tab-link::after { content: '↗'; font-size: 11px; color: #94a3b8; }
+  .ledger { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px; margin-bottom: 12px; }
+  .ledger-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px;
+    padding: 9px 12px; cursor: pointer; text-align: left; font: inherit; }
+  .ledger-card:hover { border-color: #94a3b8; }
+  .ledger-card.on { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37,99,235,.14); }
+  .ledger-k { font-size: 11px; color: #64748b; }
+  .ledger-v { font-size: 21px; font-weight: 650; line-height: 1.25; color: #0f172a;
+    font-variant-numeric: tabular-nums; }
+  .ledger-v small { font-size: 11px; font-weight: 400; color: #94a3b8; margin-left: 3px; }
+  .ledger-sub { margin-top: 2px; font-size: 10.5px; color: #94a3b8; }
+  .ledger-card:hover .ledger-sub { color: #2563eb; }
+  .ledger-card.pass .ledger-v { color: #15803d; }
+  .ledger-card.error .ledger-v { color: #b91c1c; }
+  .ledger-card.running .ledger-v { color: #2563eb; }
+  .map-bar { display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 10px; }
+  .map-hint { font-size: 11.5px; color: #64748b; }
+  .map-actions { display: flex; gap: 8px; }
+  .map-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    gap: 16px; justify-content: start; }
+  .tile { position: relative; max-width: 460px; width: 100%;
+    min-height: 214px; border-radius: 14px; padding: 16px 18px 14px;
+    background: #fff; border: 1px solid #e2e8f0; border-top: 4px solid #94a3b8;
+    cursor: pointer; display: flex; flex-direction: column; gap: 10px; text-align: left;
+    font: inherit; transition: box-shadow .15s, transform .15s; }
+  .tile:hover { box-shadow: 0 8px 22px rgba(15,23,42,.12); transform: translateY(-1px); }
+  .tile.idle { border-top-color: #94a3b8; background: #fbfcfe; }
+  .tile.running { border-top-color: #2563eb; background: #f5f9ff; }
+  .tile.recording { border-top-color: #ea580c; background: #fff8f1; }
+  .tile.offline, .tile.error { border-top-color: #dc2626; background: #fff7f7; }
+  .tile-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .tile-name { font-size: 16.5px; font-weight: 700; color: #0f172a; }
+  .tile-state { font-size: 12px; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
+    background: #f1f5f9; color: #475569; }
+  .tile.running .tile-state { background: #dbeafe; color: #1d4ed8; }
+  .tile.recording .tile-state { background: #ffedd5; color: #c2410c; }
+  .tile.offline .tile-state, .tile.error .tile-state { background: #fee2e2; color: #b91c1c; }
+  .tile-device { font-size: 12px; color: #94a3b8; font-family: ui-monospace, Consolas, monospace; }
+  .tile-run-title { font-size: 15.5px; font-weight: 650; color: #0f172a; line-height: 1.4;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .tile-run { padding-left: 10px; border-left: 3px solid #bfdbfe; display: grid; gap: 6px; }
+  .tile.recording .tile-run { border-left-color: #fed7aa; }
+  .tile-run-meta { font-size: 13.5px; color: #475569; display: flex; gap: 10px; flex-wrap: wrap;
+    align-items: baseline; }
+  .tile.running .tile-run-title { font-size: 16.5px; }
+  .tile-timer { font-size: 16px; font-variant-numeric: tabular-nums; font-weight: 700; color: #1d4ed8; }
+  .tile-timer-line { display: inline-flex; align-items: baseline; gap: 4px; font-size: 12px;
+    color: #94a3b8; }
+  .tile-idle-text { font-size: 13.5px; color: #64748b; }
+  .tile-last { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap;
+    font-size: 11.5px; color: #64748b; }
+  .tile-last-k { color: #94a3b8; }
+  .tile-last-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 100%; }
+  .tile-last-when { margin-left: auto; color: #94a3b8; font-variant-numeric: tabular-nums; }
+  .tile-lamps { margin-top: auto; display: grid; gap: 6px;
+    padding-top: 10px; border-top: 1px dashed #e2e8f0; }
+  .lamp { display: grid; grid-template-columns: 9px auto 1fr; column-gap: 6px;
+    align-items: baseline; font-size: 13px; color: #64748b;
+    white-space: normal; word-break: break-word; line-height: 1.45; }
+  .lamp i { width: 9px; height: 9px; border-radius: 50%; background: #cbd5e1;
+    align-self: center; }
+  .lamp.on i { background: #16a34a; }
+  .lamp.off i { background: #dc2626; }
+  .lamp b { font-weight: 600; color: #475569; }
+  .lamp em { font-style: normal; color: #64748b; min-width: 0; }
+  .map-legend { margin-top: 0; padding: 0 11px 10px; border-radius: 0;
+    background: none; font-size: 11.5px; color: #475569; line-height: 1.7; }
+  .map-legend b { color: #334155; }
+  .map-legend .rule { display: block; }
+  .map-legend-box { margin-top: 12px; border: 1px solid #e2e8f0; border-radius: 9px;
+    background: #f8fafc; }
+  .map-legend-box > summary { display: flex; align-items: center; gap: 6px; cursor: pointer;
+    padding: 8px 11px; font-size: 11.5px; color: #475569; list-style: none; }
+  .map-legend-box > summary::-webkit-details-marker { display: none; }
+  .map-legend-box > summary::before { content: '▸'; font-size: 10px; color: #94a3b8; }
+  .map-legend-box[open] > summary::before { content: '▾'; }
+  .map-legend-box > summary:hover { color: #1d4ed8; }
+  .map-empty { grid-column: 1 / -1; padding: 26px; text-align: center; color: #94a3b8;
+    font-size: 12.5px; border: 1px dashed #cbd5e1; border-radius: 12px; }
+  .drawer-mask { position: fixed; inset: 0; z-index: 60; background: rgba(15,23,42,.30);
+    display: flex; justify-content: flex-end; }
+  .drawer-mask[hidden] { display: none; }
+  .drawer { width: 430px; max-width: 94vw; height: 100%; overflow: auto; background: #fff;
+    padding: 16px 18px 24px; box-shadow: -10px 0 30px rgba(15,23,42,.16); }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 6px; }
+  .drawer-head h2 { margin: 0; font-size: 15px; }
+  .drawer-sub { font-size: 11.5px; color: #64748b; margin-bottom: 12px; }
+  .drawer-sec { margin-top: 15px; }
+  .drawer-sec h3 { margin: 0 0 7px; font-size: 12px; color: #334155; }
+  .drawer-row { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0;
+    border-bottom: 1px dashed #e2e8f0; font-size: 12px; color: #334155; }
+  .drawer-row span:first-child { color: #64748b; }
+  .drawer-links { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  @media (max-width: 1100px) { .split, .assign-layout { grid-template-columns: 1fr; }
+    .ledger { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 760px) { .map-grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="app-shell">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="dot-mark"></span>
+      <div>
+        <h1>测试用例与执行</h1>
+        <p>车间此刻 · 测试任务管理 · 工位配置</p>
+      </div>
+    </div>
+    <nav class="side-nav" role="tablist" aria-label="主导航">
+      <button class="tab side-link active" data-tab="home" role="tab">
+        <span class="side-ico">⌂</span><span>首页</span>
+      </button>
+      <span class="nav-divider"></span>
+      <details class="nav-group" id="nav-task-group">
+        <summary class="nav-group-toggle">
+          <span class="side-ico">▣</span><span>测试任务管理</span>
+          <span class="nav-caret">▶</span>
+        </summary>
+        <div class="nav-sub">
+          <button class="tab side-link" data-tab="cases" role="tab">测试用例管理</button>
+          <button class="tab side-link" data-tab="assign" role="tab">测试任务分配</button>
+          <button class="tab side-link" data-tab="results" role="tab">测试结果</button>
+        </div>
+      </details>
+      <span class="nav-divider"></span>
+      <button class="tab side-link" data-tab="stations" role="tab">
+        <span class="side-ico">▦</span><span>工位配置</span>
+      </button>
+      <a class="tab side-link tab-link" id="nav-monitor" href="/">
+        <span class="side-ico">◎</span><span>PerfBox 监控台</span>
+      </a>
+    </nav>
+    <div class="side-status">
+      <span class="pill" id="pill-live"><i></i><span id="pill-text">连接中…</span></span>
+    </div>
+  </aside>
+
+  <main class="main">
+  <div class="wrap">
+
+  <!-- 首页：车间地图 -->
+  <section class="sheet active" id="sheet-home">
+    <div class="ledger" id="home-ledger"></div>
+    <div class="map-bar">
+      <span class="map-hint" id="home-hint">—</span>
+      <span class="map-actions">
+        <button class="btn" id="home-clear-filter" hidden>显示全部工位</button>
+        <button class="btn" id="home-refresh">立即刷新</button>
+      </span>
+    </div>
+    <div class="map-grid" id="home-grid"></div>
+    <details class="map-legend-box">
+      <summary>图例与判定口径</summary>
+      <div class="map-legend" id="home-legend"></div>
+    </details>
+  </section>
+
+  <div class="drawer-mask" id="home-drawer-mask" hidden>
+    <aside class="drawer" role="dialog" aria-modal="true">
+      <div class="drawer-head">
+        <h2 id="drawer-title">工位详情</h2>
+        <button class="btn" id="drawer-close">关闭</button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- 用例 -->
+  <section class="sheet" id="sheet-cases">
+    <div class="scope-bar">
+      <label class="field compact"><span>项目</span><select id="case-project"></select></label>
+      <label class="field compact"><span>版本</span><select id="case-version"></select></label>
+      <span class="scope-now" id="scope-now">你现在在：—</span>
+      <button class="btn" id="scope-manage">管理项目与版本</button>
+    </div>
+    <div class="controls">
+      <label class="field compact"><span>套件</span><input id="case-suite-filter" placeholder="全部套件"></label>
+      <label class="field"><span>关键字</span><input id="case-q" placeholder="标题 / 前置 / 预期"></label>
+      <label class="field narrow"><span>状态</span>
+        <select id="case-enabled">
+          <option value="">全部</option>
+          <option value="1" selected>启用</option>
+          <option value="0">已停用</option>
+        </select>
+      </label>
+      <button class="btn" id="case-search">查询</button>
+      <label class="field compact" id="case-dropped-wrap" hidden>
+        <span>剔除</span>
+        <select id="case-include-dropped">
+          <option value="">不显示</option>
+          <option value="1">显示本版剔除</option>
+        </select>
+      </label>
+      <span class="sep"></span>
+      <button class="btn" id="case-import">导入 Excel / CSV</button>
+      <button class="btn" id="case-version-manage">本版差异 / 追加</button>
+      <button class="btn primary" id="case-new">新增用例</button>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>用例库</h2>
+        <span class="hint" id="case-version-note"></span>
+        <span class="err-meta" id="case-meta">—</span>
+      </div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr>
+            <th>ID</th><th>编号</th><th>模块</th><th>测试项</th><th>标题</th><th>类型</th>
+            <th>优先级</th><th>步骤</th><th>差异</th><th>状态</th><th>操作</th>
+          </tr></thead>
+          <tbody id="case-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 分配 -->
+  <section class="sheet" id="sheet-assign">
+    <div class="controls">
+      <label class="field compact"><span>项目</span><select id="assign-project"></select></label>
+      <label class="field compact"><span>版本</span><select id="assign-version-select"></select></label>
+      <span class="hint" id="assign-scope-note">基线不能直接分配，请选择版本</span>
+      <span class="err-meta" id="assign-scope-meta">—</span>
+    </div>
+    <div class="assign-layout">
+      <aside class="panel">
+        <div class="panel-head"><h2>模块</h2><span class="err-meta" id="assign-tree-meta">—</span></div>
+        <div class="type-chips" id="assign-types"></div>
+        <div class="tree" id="assign-tree"></div>
+        <p class="hint" id="assign-tree-hint">点父节点等于选中它下面全部；与类型筛选为「并且」。</p>
+      </aside>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>可分配用例</h2>
+          <span class="hint" id="assign-hint"></span>
+          <span class="err-meta" id="assign-case-meta">—</span>
+        </div>
+        <div class="controls" style="padding:0;border:0;margin-bottom:10px">
+          <label class="field compact"><span>关键字</span><input id="assign-filter" placeholder="标题关键字"></label>
+          <button class="btn" id="assign-all-page">全选本页</button>
+          <button class="btn" id="assign-invert">反选本页</button>
+          <button class="btn" id="assign-all-filtered">全选筛选结果</button>
+          <button class="btn" id="assign-clear">清空勾选</button>
+          <span class="hint" id="assign-picked">已选 0 条</span>
+        </div>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr>
+              <th style="width:30px"><input type="checkbox" id="assign-check-page"></th>
+              <th>ID</th><th>编号</th><th>模块</th><th>标题</th><th>类型</th><th>优先级</th>
+            </tr></thead>
+            <tbody id="assign-case-rows"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button class="btn" id="assign-prev">上一页</button>
+          <span id="assign-page-info">第 1 / 1 页</span>
+          <button class="btn" id="assign-next">下一页</button>
+          <label>每页
+            <select id="assign-page-size">
+              <option value="20">20</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+            </select>
+          </label>
+        </div>
+        <div class="assign-target">
+          <label class="field"><span>执行人</span><select id="assign-person"></select></label>
+          <label class="field"><span>工位</span>
+            <select id="assign-station"><option value="0">不指定</option></select>
+          </label>
+          <label class="field"><span>版本</span><input id="assign-version" readonly></label>
+          <label class="field"><span>截止日期</span><input type="date" id="assign-due"></label>
+          <button class="btn primary" id="assign-submit">分配所选</button>
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>分配记录</h2>
+        <span class="err-meta" id="assign-meta">—</span>
+      </div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr>
+            <th>ID</th><th>用例</th><th>版本</th><th>执行人</th><th>工位</th>
+            <th>分配时间</th><th>截止</th><th>状态</th><th>操作</th>
+          </tr></thead>
+          <tbody id="assign-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 结果 -->
+  <section class="sheet" id="sheet-results">
+    <div class="controls">
+      <label class="field compact"><span>日期</span><input type="date" id="result-date"></label>
+      <label class="field narrow"><span>执行人</span><select id="result-person"></select></label>
+      <label class="field narrow"><span>结果</span>
+        <select id="result-status">
+          <option value="">全部</option>
+          <option value="pass">通过</option>
+          <option value="fail">失败</option>
+          <option value="skip">跳过</option>
+          <option value="blocked">阻塞</option>
+          <option value="running">执行中</option>
+          <option value="error">异常</option>
+        </select>
+      </label>
+      <label class="field"><span>关键字</span>
+        <input id="result-q" placeholder="用例标题 / 编号 / 备注" autocomplete="off">
+      </label>
+      <button class="btn" id="result-search">查询</button>
+      <button class="btn" id="result-today">今天</button>
+      <span class="hint" id="result-scope">范围：—</span>
+      <span class="err-meta" id="result-meta">—</span>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>执行结果</h2><span class="hint">视频按 15 分钟切片，点“播放”查看首段</span></div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr>
+            <th>开始时间</th><th>用例</th><th>执行人</th><th>工位</th>
+            <th>结果</th><th>耗时</th><th>执行次数</th><th>性能摘要</th><th>视频</th>
+          </tr></thead>
+          <tbody id="result-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 工位人员 -->
+  <section class="sheet" id="sheet-stations">
+    <div class="panel conn-panel">
+      <div class="panel-head"><h2>连接总览</h2><span class="err-meta" id="conn-meta">—</span></div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr><th>工位</th><th>设备</th><th>采集端</th><th>执行 App</th><th>录制端</th></tr></thead>
+          <tbody id="conn-rows"></tbody>
+        </table>
+      </div>
+      <div class="conn-legend" id="conn-legend"></div>
+    </div>
+    <div class="split">
+      <div class="panel">
+        <div class="panel-head"><h2>执行人员</h2><span class="err-meta" id="person-meta">—</span></div>
+        <div class="controls" style="padding:0;border:0;margin:0 0 10px">
+          <label class="field compact"><span>姓名</span><input id="person-name" placeholder="张三"></label>
+          <label class="field compact"><span>工号</span><input id="person-code" placeholder="可选"></label>
+          <button class="btn primary" id="person-add">添加</button>
+        </div>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr><th>ID</th><th>姓名</th><th>工号</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="person-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>工位</h2><span class="err-meta" id="station-meta">—</span></div>
+        <div class="controls" style="padding:0;border:0;margin:0 0 10px">
+          <label class="field compact"><span>工位名</span><input id="station-name" placeholder="体感 1 号位"></label>
+          <label class="field"><span>设备</span><select id="station-device"></select></label>
+          <button class="btn primary" id="station-add">添加</button>
+        </div>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr><th>ID</th><th>工位</th><th>设备</th><th>Agent 状态</th><th>录制端</th><th>操作</th></tr></thead>
+            <tbody id="station-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+</main>
+</div>
+
+<!-- 管理项目与版本 -->
+<div class="modal-backdrop" id="scope-modal" hidden>
+  <div class="modal wide">
+    <h2>管理项目与版本</h2>
+    <div class="scope-grid">
+      <div class="scope-col">
+        <div class="panel-head"><h3>项目</h3><span class="err-meta" id="proj-meta">—</span></div>
+        <div class="controls" style="padding:0;border:0;margin:0 0 8px">
+          <label class="field"><span>新项目名称</span><input id="project-new-name" placeholder="例如：体感游戏 B"></label>
+          <button class="btn primary" id="project-add">新建项目</button>
+        </div>
+        <p class="hint">新建项目会自动建好「基线」和 v1.0，建完就能用。项目只停用不删除，历史结果仍可查。</p>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr><th>项目</th><th>用例</th><th>版本</th><th>最近活动</th><th>操作</th></tr></thead>
+            <tbody id="proj-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="scope-col">
+        <div class="panel-head"><h3>版本 · <span id="ver-project-name">—</span></h3>
+          <span class="err-meta" id="ver-meta">—</span></div>
+        <div class="controls" style="padding:0;border:0;margin:0 0 8px">
+          <label class="field"><span>新版本号</span><input id="version-new-name" placeholder="例如：v1.1"></label>
+          <label class="scope-check"><input type="checkbox" id="version-copy-baseline" checked> 从基线带入全部用例</label>
+          <button class="btn primary" id="version-add">新建版本</button>
+        </div>
+        <p class="hint">版本只归档不删除；归档后不再出现在下拉里，历史结果仍可查。「从基线追加」会打开本版差异，可只勾选要补的用例。</p>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr><th>版本</th><th>用例</th><th>本版差异</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="ver-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="modal-actions"><button class="btn" id="scope-close">关闭</button></div>
+  </div>
+</div>
+
+<!-- 用例编辑 -->
+<div class="modal-backdrop" id="case-modal" hidden>
+  <div class="modal">
+    <h2 id="case-modal-title">新增用例</h2>
+    <div class="form-grid">
+      <label class="field"><span>编号</span><input id="f-case-no" placeholder="可选，项目内唯一"></label>
+      <label class="field"><span>类型</span>
+        <select id="f-case-type">
+          <option value="">其他</option>
+          <option value="func">功能</option>
+          <option value="perf">性能</option>
+          <option value="other">其他</option>
+        </select>
+      </label>
+      <label class="field"><span>一级模块</span><input id="f-module-l1" placeholder="如 冷启动"></label>
+      <label class="field"><span>二级模块</span><input id="f-module-l2" placeholder="可空，归未分类"></label>
+      <label class="field"><span>三级模块</span><input id="f-module-l3" placeholder="可空，归未分类"></label>
+      <label class="field"><span>标题</span><input id="f-title" placeholder="用例标题"></label>
+      <label class="field"><span>优先级</span>
+        <select id="f-priority">
+          <option value="1">P1 高</option>
+          <option value="2" selected>P2 中</option>
+          <option value="3">P3 低</option>
+        </select>
+      </label>
+      <label class="field"><span>前置条件</span><textarea id="f-precondition" rows="2"></textarea></label>
+      <label class="field full"><span>步骤（每行一步）</span><textarea id="f-steps" rows="5"></textarea></label>
+      <label class="field full"><span>预期结果</span><textarea id="f-expected" rows="3"></textarea></label>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="case-cancel">取消</button>
+      <button class="btn primary" id="case-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 版本管理（P2） -->
+<div class="modal-backdrop" id="version-modal" hidden>
+  <div class="modal" style="width:min(860px,100%)">
+    <h2 id="version-modal-title">版本管理</h2>
+    <div class="count-grid">
+      <div class="count-card"><b id="vc-case">0</b><span>本版用例数</span></div>
+      <div class="count-card"><b id="vc-diff">0</b><span>差异合计</span></div>
+      <div class="count-card"><b id="vc-unpulled">0</b><span>未纳入数</span></div>
+      <div class="count-card"><b id="vc-baseline">0</b><span>基线总数</span></div>
+    </div>
+    <div class="version-section">
+      <h3>从基线拉取 / 追加</h3>
+      <span class="hint" id="version-pull-hint">未纳入的基线用例默认全选，可只勾一部分。</span>
+      <div class="check-list" id="version-unpulled"></div>
+      <div class="modal-actions" style="margin-top:10px;justify-content:flex-start">
+        <button class="btn" id="version-unpull-all">全选未纳入</button>
+        <button class="btn primary" id="version-append">追加所选</button>
+      </div>
+    </div>
+    <div class="version-section">
+      <h3>本版差异</h3>
+      <div class="form-grid" style="gap:10px">
+        <div><div class="hint">本版新增</div><div class="mini-list" id="version-added"></div></div>
+        <div><div class="hint">本版已改</div><div class="mini-list" id="version-modified"></div></div>
+        <div><div class="hint">本版剔除</div><div class="mini-list" id="version-dropped"></div></div>
+      </div>
+    </div>
+    <div class="version-section">
+      <h3>新建版本（从基线拉取，默认全选）</h3>
+      <div class="controls" style="padding:0;border:0">
+        <label class="field compact"><span>版本名</span><input id="version-name" placeholder="如 v1.1"></label>
+        <button class="btn primary" id="version-create">从基线新建</button>
+        <span class="hint">新建后不会自动带上基线后续改动。</span>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="version-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 用例导入（P3） -->
+<div class="modal-backdrop" id="import-modal" hidden>
+  <div class="modal" style="width:min(960px,100%)">
+    <h2>导入用例（只进基线）</h2>
+    <p class="hint">支持 .xlsx 与 .csv；编号已存在的按下方策略处理。导入只写基线，
+      版本里的用例仍从「版本管理」拉取。</p>
+    <div class="controls" style="padding:0;border:0">
+      <label class="field"><span>文件</span>
+        <input type="file" id="import-file" accept=".xlsx,.csv">
+      </label>
+      <label class="field compact"><span>重复编号</span>
+        <select id="import-mode">
+          <option value="skip" selected>跳过已存在（默认）</option>
+          <option value="overwrite">覆盖并列出变更</option>
+          <option value="error">整批拒绝</option>
+        </select>
+      </label>
+      <button class="btn" id="import-preview">预览</button>
+      <button class="btn" id="import-template">下载模板</button>
+    </div>
+    <div class="count-grid" id="import-summary" hidden>
+      <div class="count-card"><b id="imp-create">0</b><span>新增</span></div>
+      <div class="count-card"><b id="imp-update">0</b><span>修改</span></div>
+      <div class="count-card"><b id="imp-skip">0</b><span>跳过</span></div>
+      <div class="count-card"><b id="imp-unchanged">0</b><span>无变化</span></div>
+    </div>
+    <p class="hint" id="import-msg"></p>
+    <div class="mini-list" id="import-errors"></div>
+    <div class="err-table-wrap" id="import-preview-wrap" hidden>
+      <table class="err-table">
+        <thead><tr><th>行</th><th>编号</th><th>动作</th><th>变更</th></tr></thead>
+        <tbody id="import-rows"></tbody>
+      </table>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="import-cancel">关闭</button>
+      <button class="btn primary" id="import-commit" disabled>确认导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 复测历史 -->
+<div class="modal-backdrop" id="history-modal" hidden>
+  <div class="modal" style="width:min(1080px,100%)">
+    <h2 id="history-title">执行历史</h2>
+    <p class="hint">同一用例的每次执行都保留；结果列表只显示最新一条，这里按时间翻看各次复测。</p>
+    <div class="err-table-wrap">
+      <table class="err-table">
+        <thead><tr><th>第几次</th><th>开始时间</th><th>执行人</th><th>工位</th>
+          <th>结果</th><th>耗时</th><th>视频</th></tr></thead>
+        <tbody id="history-rows"></tbody>
+      </table>
+    </div>
+    <div class="modal-actions"><button class="btn" id="history-close">关闭</button></div>
+  </div>
+</div>
+
+<!-- 视频播放 -->
+<div class="modal-backdrop" id="video-modal" hidden>
+  <div class="modal video-box">
+    <h2 id="video-title">执行视频</h2>
+    <video id="video-player" controls preload="metadata"></video>
+    <p class="video-error" id="video-error" hidden></p>
+    <div class="modal-actions"><button class="btn" id="video-close">关闭</button></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/test.js?v=20261115-7"></script>
+</body>
+</html>

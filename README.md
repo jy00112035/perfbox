@@ -7,7 +7,7 @@ Android 设备 --(adb / WiFi)--> Windows 执行机 Agent --(WebSocket / LAN)--> 
 ```
 
 纯 Python 标准库，**两端都不需要 `pip install`**；看板用原生 Canvas 自绘，不依赖 CDN，断外网也能用。
-消息协议见 [protocol.md](protocol.md)。已通过 29/29 端到端自测（含双设备并行、断网补传、定向指令、错误采集、自动升级端点、数据保留清理）。
+消息协议见 [protocol.md](protocol.md)。已通过 114/114 端到端自测（含双设备并行、断网补传、定向指令、错误采集、自动升级端点、数据保留清理、测试平台 CRUD、视频上传点播、run↔会话绑定与录制端通道、录制机拆分与指定/改名/原因码、项目/版本管理与版本内维护、分配页三级树筛选、App 更新清单与续传下载、Excel/CSV 导入、复测与历史、连接总览与车间地图、记录页按天筛选 + 关键字搜索）。
 
 ## 已实现
 
@@ -21,6 +21,17 @@ Android 设备 --(adb / WiFi)--> Windows 执行机 Agent --(WebSocket / LAN)--> 
 - 断网不丢数据：本地 JSONL spool + `seq` 去重 + ack 清除 + 重连补传（样本与错误共用同一通道，崩溃记录也不丢）
 - 应用名映射：从 APK 的 `application label` 读中文游戏名，看板与会话列表显示「脑力训练营」而不是 `com.youdoo.yd1072`
 - `--mock` 模式：没有真机也能先把整条链路跑起来（mock 下同样合成崩溃 / ANR / 错误日志，可离线验证错误链路）
+- **测试用例管理与执行**（`/test.html`）：项目 / 版本 / 基线三层口径（基线唯一，版本＝基线＋差异）；用例库 CRUD 与版本内新增/修改/「本版不要」；批量分配给人员与工位（**只从发布版本分配**，先预览「共 N 条，其中 M 条已分配」）；分配页左侧三级模块树 + 类型（功能/性能/其他）筛选，两者「并且」，带条数与分页，支持跨页勾选；按工位开工 / 结单（工位同时只允许 1 条 run，占用返回 409）、执行结果与**真实性能摘要**（FPS / P95 / 内存 / 错误数，来自该 run 的性能会话）、工位与人员维护；执行端录制的视频按段上传（单文件 500 MB 上限）并可 Range 点播
+- **run ↔ 会话 ↔ 录制端联动**：开工时 Server 用现有 `session` 帧新建性能会话并写入 `sessions.case_run_id`（Agent 端零改动），结单关闭会话；录制端 APK 连 `/ws?role=recorder` 后，开工/结单/取消分别下发 `rec_start`/`rec_stop`/`rec_cancel`，录制端回 `rec_event` 落库；离线不阻塞流程，重连后补发未确认指令，已确认的 stop 不重复
+- **单端口防重复绑定**：启动时先探活端口，已有实例监听就打印原因并以退出码 2 退出，避免两个 Server 在 Windows 上同时绑同一端口、请求被随机分走
+- **App 自动更新（执行端 / 录制端各自独立）**：服务端 `server/apks/<app>/index.json` 下发 `x.y.z` 版本码、大小、SHA-256、更新说明与强制策略；`GET /api/test/app/version` 返回明确结论（清单缺失/损坏时返回 `policy=no_release|degraded` + `update=false`，App 可直接放行），`/app/download` 支持 Range 续传，`POST /app/report` 收集下载/校验/安装失败；发布用 `python tools/publish_apk.py`
+- **Excel / CSV 用例导入（只进基线）**：用例页「导入 Excel / CSV」上传 16 列模板，自动识别表头与常见别名；先预览（新增 / 修改 / 跳过 / 无变化、逐行错误、缺「测试项」条数、悬空引用），确认后带 `digest` 提交，整批单事务、失败整体回滚；重复编号**默认跳过**，可手动切换覆盖 / 整批拒绝；`.xlsx` 用标准库解 ZIP+XML，不引入依赖。导入行立即进入三级模块树与类型计数，拉入版本后即可被分配页筛选到
+- **复测保留历史**：已跑完的分配可再开一次 run（`POST /api/test/assignments/<id>/rerun`），旧 run 原样保留、不删不改；结果列表默认只显示「同一版本 + 同一用例 + 同一执行人」的最新一条（不同人各一行），行内标注「第 N/M 次 / 最新」并可点「看历史」翻各次；执行端可问「某人今天跑完哪些」（按 `ended_at`）；作废 run 不算一次复测、不进历史
+- **项目与版本管理**：用例页顶部固定「项目 / 版本」导航，旁边直接写明「你现在在：项目 · 基线（标准用例）| 版本」，切换后用例、分配、结果三页同步跟随；「管理项目与版本」里可新建项目（只填名字，自动建好基线 + v1.0）、改名、停用/启用，版本可新建（可从基线带入全部用例）、查看本版差异并追加、归档/恢复。项目停用、版本归档都**不删除**，默认下拉里隐藏，历史 run 与结果照常可查
+- **首页 · 车间地图**：`/test.html` 默认页，网格工位方块（灰空闲 / 蓝正在跑 / 橙在录没采集 / 红掉线或最近异常），块内三盏灯分别对应采集端 / 执行 App / 录制端；正在跑显示用例名、执行人、实时计时。卡片按 360–460 px 自适应（1366 与 1920 均无横向滚动，1–2 台工位也不会拉满屏），字号随卡片放大。上方今日账（跑完 / 通过 / 进行中 / 异常）可点击筛选，点方块右侧抽屉给曲线入口、最近结果与视频回放；没连过写「从没连上」，缺身份写「未记录」，不造假数据
+- **连接总览**：执行 App 60 秒内有任意接口请求即在线，采集端与录制端只看 WS 连接（不互相推断），每格都写「多久前还在」并附口径图例；执行 App 那一路显示**当前是谁在用**（`X-PerfBox-Person` / `person_id` 上报人员 id，显示时按人员表取名字），未上报写「未选人员」、历史无数据写「未记录」
+- **录制机拆分**：录制手机不再从属于工位，可用稳定 `recorder_id` 单独登记、改名（`PUT /api/test/recorders/<uid>`）、`GET /api/test/recorders` 查看；未绑工位（`station_id=0`）可跨工位使用。开跑/复测可带 `recorder_id` 指定机器，缺省按「该人该工位上次用过 → 工位绑定在线 → 无」；选不到只写 `rec_reason`（`recorder_id_invalid / recorder_not_found / recorder_offline / no_recorder`），不阻断开跑；命令只发到指定那台，结果与连接总览显示「录制手机 · 名字」
+- **记录页按天筛选 + 关键字搜索**：结果列表、按用例翻历史、某人某天跑完三个查询统一用 `q`，不区分大小写地匹配用例标题 / 编号 / 备注，与日期（按结束时间落天）、项目、版本、人叠加；备注命中时行内展示命中片段，搜不到返回空列表
 
 ## 目录结构
 
@@ -29,10 +40,14 @@ perfbox/
 ├── common/ws.py             零依赖 RFC6455 帧编解码（Server / Agent 共用）
 ├── common/version.py        agent/common 代码内容哈希（自升级比对，两端共用）
 ├── server/
-│   ├── app.py               HTTP + WebSocket Hub + 会话管理 + 升级下发
-│   ├── storage.py           SQLite（sessions / samples / events / errors）
+│   ├── app.py               HTTP + WebSocket Hub + 会话管理 + 升级下发（仅做路由分发）
+│   ├── testapi.py           测试平台接口：用例 / 分配 / 结果 / 工位人员、run 生命周期、视频上传与点播
+│   ├── caseimport.py        Excel/CSV 解析、表头映射、逐行校验与导入预览（标准库，无第三方依赖）
+│   ├── storage.py           SQLite（sessions / samples / events / errors + 测试平台表 + 项目/版本四表）
 │   ├── labels.json          应用名映射（运行时生成，重启不丢）
-│   ├── static/              看板 index.html + style.css + app.js
+│   ├── artifacts/           录制视频分段（运行时生成，gitignore）
+│   ├── apks/<app>/          执行端 / 录制端安装包 + index.json（publish_apk.py 生成，gitignore）
+│   ├── static/              看板 index.html + style.css + app.js、测试管理 test.html + test.js
 │   └── start.bat            本机双击启动
 ├── agent/
 │   ├── agent.py             主循环、上报、补传、指令处理
@@ -48,8 +63,9 @@ perfbox/
 │   └── start.bat            执行机双击启动
 ├── dist/executor/           一键部署包（tools/make_bundle.py 生成，整文件夹拷到执行机）
 └── tools/
-    ├── selftest.py          端到端自测（mock 模式，无需设备，29 项）
+    ├── selftest.py          端到端自测（mock 模式，无需设备，91 项）
     ├── viewer_check.py      对运行中的 Server 做看板侧校验（快照 / 设备条 / 切换 / 回放）
+    ├── publish_apk.py       发布执行端/录制端安装包（算 SHA-256、写 index.json、留 5 版）
     └── make_bundle.py       生成 dist/executor 部署包
 ```
 
@@ -62,7 +78,7 @@ cd perfbox
 python tools/selftest.py
 ```
 
-会临时起一个 server + mock agent + viewer，验证实时推流、落库、CSV、打点、指令、断网补传、**双设备并行与定向指令、错误聚类上报与升级端点、保留期清理**。看到 `29/29 checks passed` 即环境没问题。
+会临时起一个 server + mock agent + viewer，验证实时推流、落库、CSV、打点、指令、断网补传、**双设备并行与定向指令、错误聚类上报与升级端点、保留期清理、测试平台用例/分配/run 生命周期、视频分段上传与 Range 点播、按组过期清理、run↔会话绑定与真实性能汇总、录制端 start/stop/重连补发、项目/版本种子与回填、项目新建自动基线+v1.0、项目停用/版本归档后历史仍可查、版本拉取/追加/剔除/差异四计数、三级模块树与类型「并且」筛选、分配预览与基线拒绝、App 更新清单/下载续传/上报、Excel/CSV 导入（模板/预览/重复策略/整批回滚/digest/树与类型可见）、清库工具**。看到 `91/91 checks passed` 即环境没问题。
 
 ### 1. 本机启动 Server
 
@@ -93,6 +109,39 @@ python server/app.py --port 8765 --token perfbox --keep-days 0    # 关闭清理
 - 只删 `samples` / `errors` / `events`；`sessions` 元数据（设备、包名、起止时间）保留，所以过期会话仍出现在历史列表里，只是打开后提示「该会话数据已超出 N 天保留期，仅保留会话记录」
 
 容量参考：单设备约 1200 条样本/小时 ≈ 0.3 MB/小时 ≈ 7 MB/天，两台设备按 30 天保留约 **400 MB** 量级；执行机侧文件都是硬上限（spool 2 万条、`errors_raw.log` 2 MB×2、`agent.log` 2 MB、`crashlogs/` 20 个 zip）。
+
+### 视频文件保留（录制分段）
+
+执行端录制的视频落在 `server/artifacts/`，按 run 分段命名（`<run_id>.mp4`、`<run_id>-NN.mp4`），默认 **14 天 / 300 GB 双上限**：
+
+```bash
+python server/app.py --port 8765 --token perfbox --artifact-days 14 --artifact-gb 300
+```
+
+- 年龄按「run 组内最新一段的 mtime」判定，容量超限按组最旧优先，**按 run 整组删除**，不会只删前几段留下后几段
+- 清理在启动时与每 6 小时周期任务里执行；删掉的 run 标记 `video_state='expired'`，结果页显示「已过期」
+- 上传中断留下的 `.part` 超过 24 小时自动清理
+
+### 测试管理页
+
+浏览器打开 `http://127.0.0.1:8765/test.html?token=perfbox`（看板页脚也有入口），四个 Tab：**用例**（项目/版本下拉 + 「版本管理」弹层：本版用例数 / 差异合计 / 未纳入数 / 基线总数四个计数、未纳入清单与「从基线追加」、差异三栏；基线可直接增改，改基线前提示影响多少个版本，版本内编辑会生成本版独立行，删除＝「本版不要」且可撤销；工具栏「导入 Excel / CSV」可先下载 16 列模板，上传后先预览新增/修改/跳过/无变化与逐行错误，确认才写库，且只写基线）、**分配**（选项目/版本后按三级模块树 + 类型筛选，带条数与分页，支持全选本页/反选/按筛选全选与跨页勾选；指定人员/工位后先预览再提交）、**结果**（按日期/人员/状态筛选，行内显示**该 run 会话的真实** FPS / P95 / 内存 / 错误数，带「看板回放」深链与视频播放）、**工位人员**（人员与工位维护，工位绑定设备并分别显示 Agent 与录制端在线状态）。基线视图不提供分配入口，请切到具体版本。接口全部要求 `?token=`，与看板同一个 token。
+
+结果行的「看板回放」会打开 `/?token=...#session=<id>`，看板启动后自动载入该会话的历史曲线与错误。
+
+**首页 · 车间地图**（打开测试页默认就是这一页）：一台工位一个方块，网格自动排列；灰 = 空闲、蓝 = 正在跑、橙 = 在录但没在采集、红 = 采集端掉线或最近一次异常。正在跑的方块直接写用例标题、执行人，并在方块上按秒走时。每个方块底部三盏灯分别是采集盒子、执行 App、录制手机，各自带设备号尾号或录制手机名，不点开也能看出缺哪一环；从没连上的写「从没连上」，旧数据缺身份的写「未记录」。上方是今天的账（跑完 / 通过 / 正在跑 / 异常），点「跑完」「通过」「异常」会带着日期跳到结果页，点「正在跑」就地只留蓝/橙方块。点方块右侧滑出详情：三路连接、正在跑的计时与曲线入口、最近一次结果与视频回放入口。导航统一为 首页 / 用例 / 分配 / 结果 / 工位 / 监控台，监控台仍是独立看板。数据源是 `GET /api/test/home`，口径见 `protocol.md`「车间地图口径」。
+
+**连接总览**（「工位人员」页顶部）：每台工位一行，三盏灯分别对应采集端、执行 App、录制端，旁边写「刚刚还在」或「N 秒/分钟/小时前还在」。口径固定写在表格下方的图例里：**执行 App 60 秒内有过任意接口请求算在线**，**采集端与录制端只看 WebSocket 连接在不在**，不用心跳时间推断；红灯那一格可以点开，会直说意味着什么、该去那台机器做什么。执行 App 需要带上工位身份（请求头 `X-PerfBox-Station`，旧版可用 `station_id` 查询参数或 `X-PerfBox-Device`），否则会被判为离线。接口见 `GET /api/test/connections`。
+
+### App 安装包发布（执行端 / 录制端）
+
+```bash
+# 版本号只增不减，x.y.z → code = x*10000+y*100+z
+python tools/publish_apk.py --app executor --file apps/executor/app-release.apk \
+    --version 1.2.0 --notes "修复结果页闪退" [--mandatory] [--min-supported 1.1.0]
+python tools/publish_apk.py --app recorder --file apps/recorder/app-release.apk --version 1.0.1
+```
+
+脚本会算 SHA-256、把包放到 `server/apks/<app>/`、原子更新 `index.json`，只留最近 5 个版本。App 通过 `GET /api/test/app/version?app=executor&code=<本机版本码>` 取结论（`update` / `mandatory`），再走 `/api/test/app/download/...` 下载（支持断点续传），下载后按 `size`+`sha256` 与 APK 签名自检。
 
 
 ### 2. 执行机部署（另一台 Windows PC）
@@ -337,7 +386,7 @@ Server（WLAN `192.168.20.192`）+ Agent 连同一 WiFi 的盒子，`tools/make_
 - `temp_c` 取 `thermalservice` 中按类型优选的一个传感器（手机偏电池温度，盒子是 SoC 温度），**不代表 CPU 逐核结温**；逐核温度留到 V2 做成可配 probe。
 - 时间同步是握手时的一次性 offset 校正；长时间运行若执行机时钟漂移，需要周期性重校正。
 - GPU 占用率 / 频率、电流功耗尚未实现：需要按芯片平台适配 sysfs 节点，做成可插拔 probe，拿不到就明确 `N/A`。
-- 多设备并行已支持（一台执行机可带多台设备：复制 executor 文件夹、各设 `PERFBOX_DEVICE`）；用例脚本化、基线回归告警放 V1/V3。
+- 多设备并行已支持（一台执行机可带多台设备：复制 executor 文件夹、各设 `PERFBOX_DEVICE`）；测试平台已打通 run↔性能会话↔录制端通道；**项目与版本 P1/P2 已完成**（基线+差异模型、版本拉取/追加/剔除、版本内维护、分配页三级树与类型筛选）。剩余：工位状态仍由 Agent 心跳/设备列表推导（未做独立心跳表）、pending 视频超 24 小时自动置 `failed`、用例 Excel 批量导入（方案待确认）
 - 只有 token 明文鉴权、没有 TLS，**仅用于可信局域网**。
 
 ## 排障
@@ -355,6 +404,8 @@ Server（WLAN `192.168.20.192`）+ Agent 连同一 WiFi 的盒子，`tools/make_
 | 升级不生效 | 执行端日志找 `[upd]` 前缀：`server unreachable` 是连不上；`applied N files` 后必须有 `restarting`；`PB_UPDATED=1` 存在时本次启动不再二次升级 |
 | Windows 终端中文乱码 | 先执行 `chcp 65001` |
 | 温度明显不合理（如 4 °C 或 100 °C 以上） | 检查 `adb shell dumpsys thermalservice \| grep Temperature`；TV 盒子的 `dumpsys battery` 是模拟值，不要用 |
+| 启动报 `port 8765 already has a listener` | 已有 Server 在该端口（或别的程序占用）。先 `netstat -ano \| findstr :8765` 定位 PID 再决定是否停；新版本会拒绝第二实例，避免两个 Server 静默分走请求 |
+| 录制端一直是「离线」 | 检查 APK 里的 WS 地址是否为 `ws://<ServerIP>:8765/ws?role=recorder&token=...`，以及 `hello` 是否带 `recorder_id`（旧 APK 可只带 `station_id`/`device`，服务端会标 `legacy`）；未绑工位时 `station_id=0`，不会亮在任何工位上 |
 | Windows 终端中文乱码 | 先执行 `chcp 65001` |
 | 想清空历史 | 删掉 `server/perfbox.db` 和 `agent/spool_*.jsonl(l.seq)`，重启两端；应用名映射想重置就删 `server/labels.json` |
 | `perfbox.db` 太大 | 默认 30 天保留，启动时删旧数据并 `VACUUM`；想更短用 `--keep-days 7` 重启。运行期清理由 6 小时周期任务完成，文件大小停在峰值附近属正常（空闲页会复用） |

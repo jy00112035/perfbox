@@ -24,7 +24,9 @@
     device: "", pkg: "", labels: {}, agentOnline: false, connected: false,
     windowSec: 300, replay: false, archived: false, keepDays: 30,
     devices: [], deviceStats: {},
-    tab: "perf", expandedErr: new Set(), errGroups: [], errSig: "", errFilter: ""
+    tab: "perf", expandedErr: new Set(), errGroups: [], errSig: "", errFilter: "",
+    replaySession: (/^#session=([^&]+)/.exec(location.hash || "") || [])[1] || "",
+    deviceHint: (/[#&]device=([^&]+)/.exec(location.hash || "") || [])[1] || ""
   };
 
   function getVal(sample, key) {
@@ -65,12 +67,6 @@
     if (el) {
       el.textContent = name ? "· " + name : "";
       el.title = name ? state.pkg + "（来自 APK 的 application label）" : "";
-    }
-    const pill = $("pill-app");
-    if (pill) {
-      pill.textContent = "应用 " + (name || state.pkg || "—");
-      pill.title = state.pkg || "";
-      pill.classList.toggle("ok", !!name);
     }
   }
 
@@ -926,6 +922,7 @@
 
   function setPill(id, text, cls) {
     const el = $(id);
+    if (!el) return;
     el.className = "pill" + (cls ? " " + cls : "") + (id === "pill-session" ? " neutral" : "");
     el.innerHTML = "<i></i>" + escapeHtml(text);
   }
@@ -933,12 +930,20 @@
   function refreshStatus() {
     setPill("pill-conn", state.connected ? "服务已连接" : "连接断开", state.connected ? "ok" : "bad");
     setPill("pill-agent", state.agentOnline ? "Agent 在线" : "Agent 离线", state.agentOnline ? "ok" : "bad");
-    const count = (state.devices || []).length;
-    setPill("pill-device", (state.device || "等待设备") +
-            (count > 1 ? " · 共 " + count + " 台" : ""), state.device ? "ok" : "");
     setPill("pill-session", (state.replay ? "回放 " : "") + (state.session || "—") +
             (state.running ? " · 采集中" : " · 已停止"), "neutral");
+    const devEl = $("ctl-device");
+    if (devEl) devEl.textContent = state.device || "—";
     renderAppLabel();
+    // 回放时要一直看得见"现在看的不是实时数据"，并且一键能回去
+    const bar = $("replay-bar");
+    if (bar) {
+      bar.hidden = !state.replay;
+      if (state.replay) {
+        $("replay-text").textContent = "正在回放 " + (state.session || "历史会话") +
+          (state.archived ? "（已归档）" : "") + " · 曲线与报错不会更新";
+      }
+    }
   }
 
   function pushSample(s) {
@@ -1026,6 +1031,7 @@
         state.errors = (msg.errors || []).slice();
         state.replay = false;
         state.archived = false;
+        $("sessions").value = "";
         resetErrorView();
         for (const s of state.samples) noteSample(s);
         renderDevices(); refreshStatus(); render();
@@ -1053,6 +1059,8 @@
         if (msg.keep_days) state.keepDays = msg.keep_days;
         if (msg.device) state.device = msg.device;
         if (msg.pkg) setPkg(msg.pkg);
+        // 下拉框要跟状态条说的是同一个会话，否则"回放中"却显示"实时数据"
+        if (msg.session_id) $("sessions").value = msg.session_id;
         resetErrorView();
         renderDevices(); refreshStatus(); render();
         break;
@@ -1083,7 +1091,9 @@
     $("sheet-errors").classList.toggle("active", state.tab === "errors");
     if (remember) {
       try {
-        history.replaceState(null, "", state.tab === "errors" ? "#errors" : "#perf");
+        history.replaceState(null, "", state.tab === "errors" ? "#errors"
+          : (state.replaySession ? "#session=" + encodeURIComponent(state.replaySession)
+                                 : "#perf"));
       } catch (err) { /* file:// or old browsers */ }
     }
     render();
@@ -1099,6 +1109,16 @@
       // Re-pin the device chosen before a reconnect; the server otherwise
       // resets this viewer to the default device.
       if (state.device) send({ type: "command", cmd: "select", device: state.device });
+      // 首页工位抽屉带过来的设备：/?token=..#device=<addr>
+      if (state.deviceHint) {
+        send({ type: "command", cmd: "select", device: decodeURIComponent(state.deviceHint) });
+        state.deviceHint = "";
+      }
+      // Deep link from the test results page: /?token=..#session=<id>
+      if (state.replaySession) {
+        send({ type: "command", cmd: "load", session: state.replaySession });
+        state.replaySession = "";
+      }
       refreshStatus();
     };
     ws.onmessage = (ev) => {
@@ -1133,7 +1153,7 @@
         opt.textContent = s.id + " (" + (s.n || 0) + " 点" + devPart + appPart + ")";
         sel.appendChild(opt);
       }
-      sel.value = current;
+      sel.value = current || (state.replay ? state.session : "") || "";
     }).catch(() => {});
   }
 
@@ -1151,6 +1171,13 @@
   $("btn-csv").onclick = () => {
     const sid = state.session || "";
     window.open("/api/csv?session=" + encodeURIComponent(sid), "_blank");
+  };
+  $("btn-live").onclick = () => {
+    state.replaySession = "";
+    $("sessions").value = "";
+    try { history.replaceState(null, "", location.pathname + location.search + "#perf"); }
+    catch (err) { /* file:// or old browsers */ }
+    if (!send({ type: "command", cmd: "select", device: state.device })) location.reload();
   };
 
   window.addEventListener("resize", () => { drawAll(); });
@@ -1200,6 +1227,12 @@
   }
 
   setTab(location.hash === "#errors" ? "errors" : "perf", false);
+  const sysBase = "/test.html?token=" + encodeURIComponent(TOKEN);
+  $("nav-home").href = sysBase;
+  $("nav-tests").href = sysBase + "#cases";
+  $("nav-assign").href = sysBase + "#assign";
+  $("nav-results").href = sysBase + "#results";
+  $("nav-stations").href = sysBase + "#stations";
   refreshStatus();
   renderDevices();
   loadSessions();

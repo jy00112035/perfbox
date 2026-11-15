@@ -4,66 +4,107 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfBox · 安卓性能实时看板</title>
-<link rel="stylesheet" href="/style.css?v=20261112-1755">
+<link rel="stylesheet" href="/style.css?v=20261115-7">
 </head>
 <body>
-<div class="wrap">
+<div class="app-shell">
 
-  <header class="topbar">
+  <aside class="sidebar">
     <div class="brand">
       <span class="dot-mark"></span>
       <div>
         <h1>PerfBox</h1>
-        <p>安卓体感游戏性能采集 · 局域网实时看板</p>
+        <p>安卓体感游戏性能采集 · 实时看板与回放</p>
       </div>
     </div>
-    <div class="status-row">
+    <nav class="side-nav" aria-label="主导航">
+      <a class="side-link" id="nav-home" href="/test.html">
+        <span class="side-ico">⌂</span><span>首页</span>
+      </a>
+      <span class="nav-divider"></span>
+      <details class="nav-group">
+        <summary class="nav-group-toggle">
+          <span class="side-ico">▣</span><span>测试任务管理</span>
+          <span class="nav-caret">▶</span>
+        </summary>
+        <div class="nav-sub">
+          <a class="side-link" id="nav-tests" href="/test.html">测试用例管理</a>
+          <a class="side-link" id="nav-assign" href="/test.html">测试任务分配</a>
+          <a class="side-link" id="nav-results" href="/test.html">测试结果</a>
+        </div>
+      </details>
+      <span class="nav-divider"></span>
+      <a class="side-link" id="nav-stations" href="/test.html">
+        <span class="side-ico">▦</span><span>工位配置</span>
+      </a>
+      <a class="side-link active" id="nav-monitor" href="/">
+        <span class="side-ico">◎</span><span>PerfBox 监控台</span>
+      </a>
+    </nav>
+    <div class="side-status">
       <span class="pill" id="pill-conn"><i></i>连接中</span>
       <span class="pill" id="pill-agent"><i></i>Agent 离线</span>
-      <span class="pill" id="pill-device"><i></i>等待设备</span>
       <span class="pill neutral" id="pill-session">会话 —</span>
-      <span class="pill neutral" id="pill-app">应用 —</span>
     </div>
-  </header>
+  </aside>
+
+  <main class="main">
+  <div class="wrap">
 
   <section class="device-strip" id="device-strip">
     <div class="strip-title"><strong>被测设备</strong><span id="device-count">0 台在线</span></div>
     <div class="strip-cards" id="device-cards"><span class="strip-empty">等待 Agent 连接…</span></div>
   </section>
 
-  <section class="controls">
-    <label class="field">
-      <span>应用包名 <span id="app-label" class="app-label"></span></span>
-      <input id="pkg" type="text" placeholder="com.example.game" spellcheck="false">
-    </label>
-    <button id="btn-start" class="btn primary">开始新会话</button>
-    <button id="btn-stop" class="btn">停止</button>
-    <span class="sep"></span>
-    <label class="field compact">
-      <span>打点标签</span>
-      <input id="tag-label" type="text" placeholder="进入战斗" spellcheck="false">
-    </label>
-    <button id="btn-tag" class="btn">打点</button>
-    <span class="sep"></span>
-    <label class="field compact narrow">
-      <span>时间窗口</span>
-      <select id="window">
-        <option value="120">最近 2 分钟</option>
-        <option value="300" selected>最近 5 分钟</option>
-        <option value="600">最近 10 分钟</option>
-      </select>
-    </label>
-    <label class="field compact narrow">
-      <span>历史会话</span>
-      <select id="sessions"><option value="">实时数据</option></select>
-    </label>
-    <button id="btn-csv" class="btn">导出 CSV</button>
+  <section class="controls control-bar">
+    <div class="ctl-row">
+      <span class="ctl-label">采集控制</span>
+      <div class="ctl-group">
+        <label class="field">
+          <span>应用包名 <span id="app-label" class="app-label"></span></span>
+          <input id="pkg" type="text" placeholder="com.example.game" spellcheck="false">
+        </label>
+        <button id="btn-start" class="btn primary">开始新会话</button>
+        <button id="btn-stop" class="btn">停止</button>
+        <span class="sep"></span>
+        <label class="field compact">
+          <span>打点标签</span>
+          <input id="tag-label" type="text" placeholder="进入战斗" spellcheck="false">
+        </label>
+        <button id="btn-tag" class="btn">打点</button>
+        <span class="ctl-current">当前设备 <b id="ctl-device">—</b></span>
+      </div>
+    </div>
+    <div class="ctl-row">
+      <span class="ctl-label">查看与回放</span>
+      <div class="ctl-group">
+        <label class="field compact narrow">
+          <span>时间窗口</span>
+          <select id="window">
+            <option value="120">最近 2 分钟</option>
+            <option value="300" selected>最近 5 分钟</option>
+            <option value="600">最近 10 分钟</option>
+          </select>
+        </label>
+        <label class="field compact">
+          <span>历史会话</span>
+          <select id="sessions"><option value="">实时数据</option></select>
+        </label>
+        <button id="btn-csv" class="btn">导出 CSV</button>
+      </div>
+    </div>
   </section>
 
   <nav class="tabs" role="tablist">
     <button type="button" class="tab active" data-tab="perf" role="tab" aria-selected="true">性能</button>
     <button type="button" class="tab" data-tab="errors" role="tab" aria-selected="false">报错<span class="tab-badge" id="tab-err-badge" hidden>0</span></button>
   </nav>
+
+  <div class="replay-bar" id="replay-bar" hidden>
+    <span class="rb-dot"></span>
+    <span id="replay-text">正在回放</span>
+    <button class="btn" id="btn-live">回到实时</button>
+  </div>
 
   <section class="sheet active" id="sheet-perf" role="tabpanel">
 
@@ -183,13 +224,15 @@
   <footer class="footer">
     <div class="meta">
       <p><strong>数据链路</strong>：Android 设备 → 执行机 Agent（adb）→ 本机 Server（WebSocket）→ 本页；每台设备独立会话，点击上方设备卡切换</p>
-      <p><strong>回放 / 导出</strong>：选择历史会话可回放，CSV 导出当前选中设备 / 会话的全部样本</p>
+      <p><strong>回放 / 导出</strong>：选择历史会话可回放，CSV 导出当前选中设备 / 会话的全部样本；回放时页面顶部会出现「回到实时」</p>
       <p id="latency">—</p>
-      <p class="ui-build">界面版本 2026-11-12 17:55（若此处没有「界面版本」，说明打开的是旧页面，请重新加载本机 8765 地址）</p>
+      <p class="ui-build">界面版本 2026-11-15（若此处没有「界面版本」，说明打开的是旧页面，请重新加载本机 8765 地址）</p>
     </div>
   </footer>
 
 </div>
-<script src="/app.js?v=20261112-1755"></script>
+</main>
+</div>
+<script src="/app.js?v=20261115-4"></script>
 </body>
 </html>

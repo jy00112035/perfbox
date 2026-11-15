@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT.parent))
 from common.version import code_hash  # noqa: E402
 from common.ws import WSConnection, accept_key  # noqa: E402
 from storage import FIELDS, Store  # noqa: E402
+import testapi  # noqa: E402  (test-platform domain; app.py only dispatches)
 
 STATIC = ROOT / "static"
 
@@ -142,9 +143,19 @@ class Hub:
         self.lock = threading.RLock()
         self.agents = set()
         self.viewers = set()
+        self.recorders = set()     # recorder conns (APK on the recording phone)
+        self.recorder_station = {} # recorder conn -> station_id
+        self.recorder_device = {}  # recorder conn -> device serial
+        self.recorder_uid = {}     # recorder conn -> stable recorder id
+        self.rec_uid_conn = {}     # stable recorder id -> current conn
         self.devices = {}          # device key -> DeviceState
         self.conn_device = {}      # agent conn -> device key
         self.viewer_focus = {}     # viewer conn -> device key
+        self.app_seen = {}         # station id -> last executor-app HTTP request
+        self.app_person = {}       # station id -> person id the app last reported
+        self._app_seen_write = {}  # station id -> last value persisted
+        self.rec_seen = {}         # "s:<station>" / "d:<device>" / "u:<uid>" -> last ws activity
+        self._rec_write = {}       # "u:<uid>" -> last persisted last_seen
         self.primary = ""          # default device for HTTP APIs / new viewers
         self.labels_path = ROOT / "labels.json"
         self.labels = {}
@@ -156,6 +167,16 @@ class Hub:
                                    if valid_pkg(k) and str(v).strip()}
             except (ValueError, OSError):
                 self.labels = {}
+        try:
+            loaded_seen = self.store.station_app_seen()
+        except Exception:
+            loaded_seen = {}
+        self.app_seen = {int(k): float(v) for k, v in loaded_seen.items()}
+        try:
+            loaded_people = self.store.station_app_people()
+        except Exception:
+            loaded_people = {}
+        self.app_person = {int(k): int(v) for k, v in loaded_people.items()}
         self.restore_sessions()
 
     # ---- labels -------------------------------------------------------------
@@ -262,6 +283,10 @@ class Hub:
             st = self.devices.get(device) if device else None
             return st.session_id if st else self.session_id
 
+    def device_state(self, device):
+        with self.lock:
+            return self.devices.get(device) if device else None
+
     # Compatibility views for the single-device HTTP API and old clients.
     @property
     def device(self):
@@ -305,19 +330,21 @@ class Hub:
             return st.events if st else deque()
 
     # ---- session management -------------------------------------------------
-    def new_session(self, st, pkg=None):
+    def new_session(self, st, pkg=None, case_run_id=""):
         with self.lock:
             sid = new_session_id()
             if pkg and valid_pkg(pkg):
                 st.pkg = pkg
-            self.store.create_session(sid, st.device, st.pkg, st.agent_id)
+            self.store.create_session(sid, st.device, st.pkg, st.agent_id,
+                                      case_run_id=case_run_id)
             st.session_id = sid
             st.running = True
             st.recent.clear()
             st.events.clear()
             conn = st.conn
             msg = {"type": "session", "session_id": sid, "running": True,
-                   "pkg": st.pkg, "device": st.device, "server_time": time.time()}
+                   "pkg": st.pkg, "device": st.device,
+                   "case_run_id": case_run_id, "server_time": time.time()}
         self.broadcast(msg)
         if conn:
             conn.send_json(msg)
@@ -406,6 +433,278 @@ class Hub:
         with self.lock:
             self.viewers.discard(conn)
             self.viewer_focus.pop(conn, None)
+
+    # ---- recorder role (APK running on the recording phone) ----------------
+    def add_recorder(self, conn):
+        with self.lock:
+            self.recorders.add(conn)
+
+    def remove_recorder(self, conn):
+        now = time.time()
+        with self.lock:
+            # Remember when the connection went away: the overview keeps
+            # showing "last seen Ns ago" instead of "never".
+            self._touch_recorder(conn, now)
+            uid = self.recorder_uid.pop(conn, "")
+            if uid and self.rec_uid_conn.get(uid) is conn:
+                self.rec_uid_conn.pop(uid, None)
+            self.recorders.discard(conn)
+            self.recorder_station.pop(conn, None)
+            self.recorder_device.pop(conn, None)
+        if uid:
+            try:
+                self.store.touch_recorder(uid, now)
+            except Exception:
+                pass
+
+    def _rec_keys(self, conn):
+        keys = []
+        uid = self.recorder_uid.get(conn)
+        if uid:
+            keys.append("u:%s" % uid)
+        sid = self.recorder_station.get(conn)
+        if sid:
+            keys.append("s:%d" % sid)
+        dev = self.recorder_device.get(conn)
+        if dev:
+            keys.append("d:%s" % dev)
+        return keys
+
+    def _touch_recorder(self, conn, now=None):
+        """Called under self.lock; recorder liveness is WS-only, no heartbeat."""
+        now = time.time() if now is None else now
+        for key in self._rec_keys(conn):
+            self.rec_seen[key] = now
+        # Persist at most once every 2 s per recorder so a chatty event stream
+        # does not hammer SQLite.
+        uid = self.recorder_uid.get(conn)
+        if uid and now - float(self._rec_write.get("u:" + uid) or 0) >= 2.0:
+            self._rec_write["u:" + uid] = now
+            try:
+                self.store.touch_recorder(uid, now)
+            except Exception:
+                pass
+
+    def recorder_last_seen(self, station_id=None, device=""):
+        """Epoch of the last WS activity, or 0 when this recorder never connected.
+        While the connection is up we report "now" so the UI can say 刚刚还在."""
+        with self.lock:
+            if self._recorder_conn(station_id, device) is not None:
+                return time.time()
+            best = 0.0
+            if station_id is not None:
+                best = max(best, float(self.rec_seen.get("s:%d" % station_id) or 0))
+            if device:
+                best = max(best, float(self.rec_seen.get("d:%s" % device) or 0))
+            return best
+
+    def recorder_last_seen_uid(self, uid):
+        with self.lock:
+            if uid and self.rec_uid_conn.get(uid) is not None:
+                return time.time()
+            seen = float(self.rec_seen.get("u:%s" % uid) or 0)
+        if not seen and uid:
+            row = self.store.get_recorder(uid)
+            seen = float(row.get("last_seen") or 0)
+        return seen
+
+    # ---- executor app (HTTP polling) ----------------------------------------
+    def note_app_seen(self, station_id, ts=None, person_id=None):
+        """A request that carries a station identity proves the app is alive.
+
+        person_id, when given, is which tester is using the app right now; it is
+        kept as an id (names are resolved at read time) and persisted at once so
+        swapping testers shows up immediately.
+        """
+        if not station_id:
+            return
+        ts = time.time() if ts is None else ts
+        persist = False
+        person_changed = False
+        with self.lock:
+            self.app_seen[int(station_id)] = ts
+            if person_id is not None:
+                person_id = int(person_id)
+                if person_id != self.app_person.get(int(station_id), 0):
+                    self.app_person[int(station_id)] = person_id
+                    person_changed = True
+            last = self._app_seen_write.get(int(station_id), 0)
+            if person_changed or ts - last >= 2.0:
+                self._app_seen_write[int(station_id)] = ts
+                persist = True
+            person_now = self.app_person.get(int(station_id), 0)
+        if persist:
+            try:
+                self.store.note_station_app_seen(
+                    int(station_id), ts,
+                    person_id=person_now if person_changed else None)
+            except Exception:
+                pass
+
+    def app_last_seen(self, station_id):
+        with self.lock:
+            return float(self.app_seen.get(int(station_id)) or 0)
+
+    def app_person_id(self, station_id):
+        with self.lock:
+            return int(self.app_person.get(int(station_id)) or 0)
+
+    def _recorder_conn(self, station_id=None, device=""):
+        with self.lock:
+            for conn in self.recorders:
+                if station_id is not None and \
+                        self.recorder_station.get(conn) == station_id:
+                    return conn
+                if device and self.recorder_device.get(conn) == device:
+                    return conn
+        return None
+
+    def recorder_online(self, station_id=None, device=""):
+        return self._recorder_conn(station_id, device) is not None
+
+    def recorder_online_uid(self, uid):
+        if not uid:
+            return False
+        with self.lock:
+            conn = self.rec_uid_conn.get(uid)
+            return conn is not None and conn in self.recorders
+
+    def send_recorder(self, station_id, device, payload):
+        conn = self._recorder_conn(station_id, device)
+        if not conn:
+            return False
+        return conn.send_json(payload)
+
+    def send_to_recorder(self, uid, payload):
+        """Send to exactly one recorder id; unbound recorders rely on this."""
+        if not uid:
+            return False
+        with self.lock:
+            conn = self.rec_uid_conn.get(uid)
+        if not conn or conn not in self.recorders:
+            return False
+        return conn.send_json(payload)
+
+    def recorder_info(self, station_id=None):
+        """Best recorder for a station: an online one first, then the most
+        recently seen bound one. Returns {} when the station has none."""
+        rows = self.store.list_recorders(station_id)
+        online = {}
+        with self.lock:
+            for row in rows:
+                conn = self.rec_uid_conn.get(row["uid"])
+                online[row["uid"]] = conn is not None and conn in self.recorders
+        for row in rows:
+            if online.get(row["uid"]):
+                row["online"] = True
+                return row
+        if rows:
+            rows[0]["online"] = False
+            return rows[0]
+        return {}
+
+    def on_recorder_message(self, conn, msg):
+        kind = msg.get("type")
+        if kind == "hello":
+            sid = msg.get("station_id")
+            try:
+                sid = int(sid)
+            except (TypeError, ValueError):
+                sid = None
+            if sid is not None and sid <= 0:
+                sid = 0  # 未绑工位 / 可跨工位
+            device = str(msg.get("device") or "").strip()[:120]
+            model = str(msg.get("model") or "").strip()[:80]
+            name = str(msg.get("name") or "").strip()[:80]
+            station_name = str(msg.get("station_name") or "").strip()[:80]
+            version = str(msg.get("version") or "").strip()[:32]
+            try:
+                version_code = int(msg.get("version_code") or 0)
+            except (TypeError, ValueError):
+                version_code = 0
+            # 旧 APK 不上报 recorder_id：用工位+设备号拼一个稳定 id，仍可收命令。
+            uid = str(msg.get("recorder_id") or "").strip()[:120]
+            legacy = not uid
+            if legacy:
+                uid = "legacy:%d:%s" % (sid or 0, device or ("conn%d" % id(conn)))
+            now = time.time()
+            try:
+                self.store.upsert_recorder(
+                    uid, name=name, model=model, station_id=sid or 0,
+                    station_name=station_name, device=device, version=version,
+                    version_code=version_code, legacy=legacy, seen_at=now)
+            except Exception:
+                pass
+            with self.lock:
+                old = self.recorder_uid.get(conn)
+                if old and old != uid and self.rec_uid_conn.get(old) is conn:
+                    self.rec_uid_conn.pop(old, None)
+                # 同一台录制机换连接时顶掉旧连接，命令只发最新那条。
+                prev = self.rec_uid_conn.get(uid)
+                if prev is not None and prev is not conn:
+                    self.recorders.discard(prev)
+                    self.recorder_station.pop(prev, None)
+                    self.recorder_device.pop(prev, None)
+                    self.recorder_uid.pop(prev, None)
+                self.recorders.add(conn)
+                self.recorder_uid[conn] = uid
+                self.rec_uid_conn[uid] = conn
+                self.recorder_station[conn] = sid if sid is not None else 0
+                if device:
+                    self.recorder_device[conn] = device
+                self._touch_recorder(conn, now)
+            row = self.store.get_recorder(uid) or {}
+            conn.send_json({
+                "type": "rec_hello_ack",
+                "name": row.get("name") or name,
+                "recorder_id": uid,
+                "legacy": legacy,
+                "station_id": sid,
+                "device": device,
+                "server_time": now,
+            })
+            if sid:
+                self.replay_rec(conn, sid)
+            return
+        with self.lock:
+            self._touch_recorder(conn)
+        if kind in ("rec_event", "rec"):
+            run_id = str(msg.get("run_id") or "").strip()
+            event = str(msg.get("event") or msg.get("action") or "").strip()
+            reason = str(msg.get("reason") or "")[:200]
+            state = {"started": "started", "stopped": "stopped",
+                     "failed": "failed"}.get(event)
+            if not run_id or not state:
+                return
+            run = self.store.get_run(run_id)
+            if not run:
+                return
+            self.store.set_run_rec(run_id, state, reason)
+            self.broadcast({"type": "rec_event", "run_id": run_id,
+                            "event": event, "reason": reason,
+                            "station_id": run.get("station_id")})
+            return
+
+    def replay_rec(self, conn, station_id):
+        """Re-send unacknowledged commands once the recorder reconnects.
+
+        A finished run whose start was never acknowledged turns into stop:
+        the phone may have started recording before the ack was lost. Only
+        pending states are replayed, so a stop already acknowledged is never
+        sent twice."""
+        if station_id is None:
+            return
+        for run in self.store.pending_rec_runs(station_id):
+            if run["rec_state"] == "cancel_pending":
+                action = "cancel"
+            elif run["status"] != "running":
+                action = "stop"
+                if run["rec_state"] != "stop_pending":
+                    self.store.set_run_rec(run["id"], "stop_pending")
+            else:
+                action = {"start_pending": "start", "stop_pending": "stop",
+                          "cancel_pending": "cancel"}[run["rec_state"]]
+            conn.send_json(testapi.rec_command_message(self.store, run, action))
 
     # ---- inbound messages --------------------------------------------------
     def on_agent_message(self, conn, msg):
@@ -657,7 +956,8 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _json(self, obj, status=200):
         self._send(json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8", status)
@@ -669,10 +969,19 @@ class Handler(BaseHTTPRequestHandler):
         device = (q.get("device") or [""])[0]
         return self.hub.session_for_device(device) or self.hub.session_id
 
+    def _maybe_test(self, method, path, query):
+        """All /api/test/* and the management page live in testapi.py."""
+        if path.startswith("/api/test/") or path in ("/test.html", "/test.js"):
+            testapi.handle(self, method, path, query)
+            return True
+        return False
+
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         p = u.path
+        if self._maybe_test("GET", p, q):
+            return
         if p == "/ws":
             return self._upgrade(q)
         if p in STATIC_FILES:
@@ -731,6 +1040,28 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json({"error": "not found"}, 404)
 
+    # ---- test platform (handled by server/testapi.py) -----------------------
+    def do_HEAD(self):
+        """HEAD stays available for media players/proxies probing /api/test/video."""
+        u = urlparse(self.path)
+        if not self._maybe_test("HEAD", u.path, parse_qs(u.query)):
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if not self._maybe_test("POST", u.path, parse_qs(u.query)):
+            self._json({"error": "not found"}, 404)
+
+    def do_PUT(self):
+        u = urlparse(self.path)
+        if not self._maybe_test("PUT", u.path, parse_qs(u.query)):
+            self._json({"error": "not found"}, 404)
+
+    def do_DELETE(self):
+        u = urlparse(self.path)
+        if not self._maybe_test("DELETE", u.path, parse_qs(u.query)):
+            self._json({"error": "not found"}, 404)
+
     # ---- websocket upgrade --------------------------------------------------
     def _upgrade(self, q):
         token = q.get("token", [""])[0]
@@ -755,11 +1086,36 @@ class Handler(BaseHTTPRequestHandler):
             self.hub.add_agent(conn)
             _pump(conn, lambda msg: self.hub.on_agent_message(conn, msg),
                   lambda: self.hub.remove_agent(conn))
+        elif role == "recorder":
+            self.hub.add_recorder(conn)
+            _pump(conn, lambda msg: self.hub.on_recorder_message(conn, msg),
+                  lambda: self.hub.remove_recorder(conn))
         else:
             self.hub.add_viewer(conn)
             _pump(conn, lambda msg: self.hub.on_viewer_message(conn, msg),
                   lambda: self.hub.remove_viewer(conn))
         conn.alive = False
+
+
+def _port_listening(host, port):
+    """True when something already accepts connections on this port.
+
+    Windows SO_REUSEADDR lets a second server bind the same port and then
+    receive a random share of requests, which looks like data loss. Probe
+    before touching the database so a second instance exits loudly instead
+    of silently coexisting.
+    """
+    if port <= 0:
+        return False
+    targets = ["127.0.0.1"]
+    if host and host not in ("0.0.0.0", "127.0.0.1", "localhost"):
+        targets.append(host)
+    for target in targets:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.3)
+            if sock.connect_ex((target, port)) == 0:
+                return True
+    return False
 
 
 class Server(ThreadingHTTPServer):
@@ -771,13 +1127,16 @@ class Server(ThreadingHTTPServer):
         self.hub = Hub(store, token)
 
 
-def _retention_loop(store, days, every=6 * 3600):
+def _retention_loop(store, days, artifact_days=0, artifact_gb=0, every=6 * 3600):
     """Strip rows past the retention window on a long-running server.
 
     VACUUM is left to startup only: freed pages go straight to SQLite's
     freelist and are reused by new samples, so the file plateaus instead of
     growing forever. Running a full VACUUM while agents are writing would
     stall their inserts.
+
+    Artifacts (test videos) get their own double cap: age first, then total
+    size oldest-first; the DB row keeps its history and marks video expired.
     """
     while True:
         time.sleep(every)
@@ -787,6 +1146,14 @@ def _retention_loop(store, days, every=6 * 3600):
                 print("[retention] purged %d rows older than %d days" % (n, days))
         except Exception as exc:  # noqa: BLE001 - retention must never kill the server
             print("[retention] failed: %s" % exc)
+        try:
+            gone = testapi.purge_artifacts(store, artifact_days, artifact_gb)
+            if gone["removed"] or gone["parts_removed"]:
+                print("[retention] artifacts: %d videos, %d .part leftovers, "
+                      "%.1f MB freed" % (len(gone["removed"]), gone["parts_removed"],
+                                         gone["freed_bytes"] / 1048576.0))
+        except Exception as exc:  # noqa: BLE001
+            print("[retention] artifact cleanup failed: %s" % exc)
 
 
 def main():
@@ -797,15 +1164,40 @@ def main():
     ap.add_argument("--db", default=str(ROOT / "perfbox.db"))
     ap.add_argument("--keep-days", type=int, default=30,
                     help="retention window for samples/errors/events; 0 disables")
+    ap.add_argument("--artifact-days", type=float, default=14,
+                    help="retention window for test videos; 0 disables the age cap")
+    ap.add_argument("--artifact-gb", type=float, default=300,
+                    help="hard cap on server/artifacts size in GB; 0 disables it")
+    ap.add_argument("--apk-dir", default="",
+                    help="where app install packages + index.json live "
+                         "(default server/apks, or PERFBOX_APKS; never touched "
+                         "by artifact retention)")
     args = ap.parse_args()
 
+    if _port_listening(args.host, args.port):
+        sys.stderr.write(
+            "PerfBox: cannot start, port %d already has a listener on this "
+            "machine.\nAnother PerfBox instance (or another program) is using "
+            "it; two servers on one port would silently split requests.\n"
+            % args.port)
+        sys.stderr.flush()
+        raise SystemExit(2)
+
     store = Store(args.db)
+    if args.apk_dir:
+        testapi.APK_DIR = Path(args.apk_dir)
     store.keep_days = args.keep_days
     purged = store.purge_older_than(args.keep_days)
     if purged:
         store.vacuum()  # startup only: nothing else is writing yet
-    if args.keep_days > 0:
-        threading.Thread(target=_retention_loop, args=(store, args.keep_days),
+    gone = testapi.purge_artifacts(store, args.artifact_days, args.artifact_gb)
+    if gone["removed"] or gone["parts_removed"]:
+        print("[retention] startup artifacts: %d videos, %d .part leftovers"
+              % (len(gone["removed"]), gone["parts_removed"]))
+    if args.keep_days > 0 or args.artifact_days > 0 or args.artifact_gb > 0:
+        threading.Thread(target=_retention_loop,
+                         args=(store, args.keep_days, args.artifact_days,
+                               args.artifact_gb),
                          daemon=True).start()
     srv = Server((args.host, args.port), Handler, store, args.token)
     ip = lan_ip()
@@ -818,6 +1210,10 @@ def main():
     print("  retention : %s" % (
         "keep %d days (startup purge removed %d rows)" % (args.keep_days, purged)
         if args.keep_days > 0 else "disabled"))
+    print("  artifacts : %s (days %.0f, cap %.0f GB, %d MB per upload)" % (
+        testapi.ARTIFACTS, args.artifact_days, args.artifact_gb,
+        testapi.MAX_UPLOAD // (1024 * 1024)))
+    print("  apks      : %s (app auto-update, no retention)" % testapi.APK_DIR)
     print("  firewall  : allow inbound TCP %d on this PC" % args.port)
     print("  devices   : %s" % (", ".join(d["device"] for d in srv.hub.devices_status())
                                   or "none yet (waiting for agents)"))
