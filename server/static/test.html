@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfBox · 测试用例</title>
-<link rel="stylesheet" href="/style.css?v=20261115-11">
+<link rel="stylesheet" href="/style.css?v=20261115-12">
 <style>
   .split { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 14px; }
   .split > .panel { margin: 0; }
@@ -79,6 +79,26 @@
   .assign-layout { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 14px; }
   .assign-layout > .panel { margin: 0; }
   #sheet-assign > .panel { margin-top: 14px; }
+  /* P2: 测试进度看板 */
+  .board { margin-top: 14px; background: #fff; border: 1px solid #e8edf5;
+    border-radius: 12px; padding: 14px 16px; }
+  .board-head { display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 10px; }
+  .board-head h2 { font-size: 13px; margin: 0; color: #334155; }
+  .board .kpi.warn strong, .board .kpi.warn small { color: #d97706; }
+  .board-people { margin-top: 12px; border-top: 1px solid #eef2f7; padding-top: 10px;
+    display: flex; flex-direction: column; gap: 6px; }
+  .bp-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 140px 44px;
+    align-items: center; gap: 10px; font-size: 12px; }
+  .bp-name { font-weight: 600; color: #334155; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  .bp-nums { color: #64748b; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  .bp-over { color: #dc2626; font-weight: 600; }
+  .bp-bar { height: 6px; border-radius: 3px; background: #eef2f7; overflow: hidden; }
+  .bp-bar i { display: block; height: 100%; border-radius: 3px;
+    background: #2563eb; transition: width .3s ease; }
+  .bp-pct { text-align: right; color: #475569; font-variant-numeric: tabular-nums; }
   .type-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
   .type-chip { border: 1px solid #e2e8f0; background: #fff; color: #475569; border-radius: 999px;
     padding: 3px 10px; font-size: 12px; cursor: pointer; }
@@ -383,6 +403,16 @@
       <span class="hint" id="assign-scope-note">基线不能直接分配，请选择版本</span>
       <span class="err-meta" id="assign-scope-meta">—</span>
     </div>
+
+    <div class="board" id="assign-board">
+      <div class="board-head">
+        <h2>测试进度看板</h2>
+        <span class="err-meta" id="board-meta">—</span>
+      </div>
+      <div class="kpis board-kpis" id="board-kpis"></div>
+      <div class="board-people" id="board-people"></div>
+    </div>
+
     <div class="assign-layout">
       <aside class="panel">
         <div class="panel-head"><h2>模块</h2><span class="err-meta" id="assign-tree-meta">—</span></div>
@@ -723,6 +753,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261115-11"></script>
+<script src="/test.js?v=20261115-12"></script>
 </body>
 </html>

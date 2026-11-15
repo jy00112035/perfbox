@@ -1805,6 +1805,43 @@ def main():
               "row=%s online=%s" % (home_row.get("device"), home.get("online_devices")))
         api("PUT", "/api/test/stations/%s" % selftest_station.get("id"), {"device": bound})
 
+        # 连接总览的「采集端」要能看出是哪台机器：机器名（agent_id）+ 来源 IP，
+        # 同一设备多条连接全部列出。
+        _, _, body_conn = api("GET", "/api/test/connections")
+        conn_rows = json.loads(body_conn).get("rows") or []
+        conn_row = next((r for r in conn_rows
+                         if r.get("station_id") == selftest_station.get("id")), {})
+        live_agent = next((d for d in devs if d["device"] == bound), {})
+        agent_part = conn_row.get("agent") or {}
+        check("connections name the machine each agent comes from",
+              agent_part.get("agent_id") == (live_agent.get("agent_id") or "x")
+              and agent_part.get("remote") == "127.0.0.1"
+              and len(agent_part.get("links") or []) == 1
+              and agent_part["links"][0].get("remote") == "127.0.0.1",
+              "agent=%s device=%s" % (agent_part, live_agent.get("agent_id")))
+
+        extra_msgs = []
+        extra = WSClient("ws://127.0.0.1:%d/ws?role=agent&token=%s" % (PORT, TOKEN),
+                         on_message=lambda c, m: extra_msgs.append(m))
+        threading.Thread(target=extra.run, daemon=True).start()
+        end = time.time() + 5
+        while time.time() < end and not extra.is_connected():
+            time.sleep(0.1)
+        extra.send_json({"type": "hello", "device": bound,
+                         "agent_id": "SELFTEST-SECOND", "pkg": "com.example.game"})
+        time.sleep(0.6)
+        _, _, body_conn2 = api("GET", "/api/test/connections")
+        row2 = next((r for r in json.loads(body_conn2).get("rows") or []
+                     if r.get("station_id") == selftest_station.get("id")), {})
+        links2 = (row2.get("agent") or {}).get("links") or []
+        check("two agent connections on one device are both listed",
+              len(links2) == 2
+              and "SELFTEST-SECOND" in [l.get("agent_id") for l in links2]
+              and all(l.get("remote") == "127.0.0.1" for l in links2),
+              "links=%s" % (links2,))
+        extra.stop()
+        time.sleep(1.5)
+
         # ---- P1 cleanup tool: cases/assignments/runs only -------------------
         rdb = Store(str(tmp / "reset.db"))
         try:

@@ -966,6 +966,7 @@
       state.assign.rows = []; state.assign.total = 0; state.assign.tree = [];
       state.assign.types = [];
       renderAssignTree(); renderAssignTypes(); renderAssignCases();
+      loadAssignBoard();
       return;
     }
     state.assign.loading = true;
@@ -998,6 +999,7 @@
       renderAssignTree();
       renderAssignTypes();
       renderAssignCases();
+      loadAssignBoard();
     } finally {
       state.assign.loading = false;
     }
@@ -1064,7 +1066,68 @@
     $('assign-picked').textContent = '已选 ' + state.assign.picked.size + ' 条';
   }
 
+  // ---- 测试进度看板 --------------------------------------------------------
+  async function loadAssignBoard() {
+    if (!$('assign-board')) return;
+    const vid = state.assign.versionId;
+    if (!vid) {
+      $('board-kpis').innerHTML = '';
+      $('board-people').innerHTML = '';
+      $('board-meta').textContent = '无可用版本';
+      return;
+    }
+    try {
+      const pair = await Promise.all([
+        api('/api/test/cases?version_id=' + vid + '&enabled=1&page_size=1'),
+        api('/api/test/assignments?version_id=' + vid),
+      ]);
+      const total = pair[0].total || 0;
+      const list = (pair[1].assignments || []).filter((a) => a.state !== 2);
+      const assignedIds = new Set(list.map((a) => a.case_id));
+      const done = list.filter((a) => a.state === 1).length;
+      const todo = list.length - done;
+      const now = Date.now() / 1000;
+      const overdue = list.filter((a) => a.state === 0 && a.due_at && a.due_at < now).length;
+      const rate = list.length ? Math.round(done / list.length * 100) : 0;
+      const kpi = (label, val, sub, cls) =>
+        '<div class="kpi' + (cls ? ' ' + cls : '') + '"><div class="k-label">' + label + '</div>' +
+        '<strong>' + val + '</strong><small>' + (sub || '') + '</small></div>';
+      $('board-kpis').innerHTML =
+        kpi('用例总数', total, '本版启用用例') +
+        kpi('已分配', assignedIds.size, list.length + ' 条分配记录') +
+        kpi('未分配', Math.max(total - assignedIds.size, 0), '尚未指派') +
+        kpi('已执行', done, '') +
+        kpi('待执行', todo, overdue ? overdue + ' 条已逾期' : '', todo && overdue ? 'warn' : '') +
+        kpi('执行率', rate + '%', '已执行 / 已分配');
+      const byPerson = new Map();
+      for (const a of list) {
+        const key = a.person_name || ('#' + a.person_id);
+        let row = byPerson.get(key);
+        if (!row) { row = { name: key, total: 0, done: 0, overdue: 0 }; byPerson.set(key, row); }
+        row.total++;
+        if (a.state === 1) row.done++;
+        else if (a.due_at && a.due_at < now) row.overdue++;
+      }
+      const rows = Array.from(byPerson.values()).sort((x, y) => y.total - x.total);
+      $('board-people').innerHTML = rows.length
+        ? rows.map((r) => {
+            const pct = r.total ? Math.round(r.done / r.total * 100) : 0;
+            return '<div class="bp-row">' +
+              '<span class="bp-name">' + esc(r.name) + '</span>' +
+              '<span class="bp-nums">分配 ' + r.total + ' · 已执行 ' + r.done +
+                ' · 待执行 ' + (r.total - r.done) +
+                (r.overdue ? ' · <b class="bp-over">逾期 ' + r.overdue + '</b>' : '') + '</span>' +
+              '<div class="bp-bar"><i style="width:' + pct + '%"></i></div>' +
+              '<span class="bp-pct">' + pct + '%</span></div>';
+          }).join('')
+        : '<p class="hint" style="padding:2px 4px">当前版本还没有分配记录</p>';
+      const ver = state.versions.find((v) => v.id === vid);
+      $('board-meta').textContent = ver ? ver.name : '';
+    } catch (err) { /* 看板失败不阻塞分配主流程 */ }
+  }
+
   async function loadAssignments() {
+    loadAssignBoard();
     const personId = $('assign-person').value;
     const q = new URLSearchParams();
     if (personId) q.set('person_id', personId);
@@ -1262,21 +1325,60 @@
     return part.never ? '未记录' : '未选人员';
   }
 
+  // 采集端那一格要能看出是哪台机器：机器名来自执行端上报的 agent_id，
+  // 括号里是服务端看到的来源 IP。都没上报就写「未上报」，不编。
+  function agentLinks(part) {
+    return (part.links || []).filter((l) => l && (l.agent_id || l.remote || l.online));
+  }
+
+  function agentWho(part) {
+    const list = agentLinks(part);
+    if (!list.length) return '未上报';
+    const out = [];
+    list.forEach((l) => {
+      const text = (!l.agent_id && !l.remote) ? '未上报'
+        : (l.agent_id || '未上报机器名') + (l.remote ? '（' + l.remote + '）' : '');
+      if (out.indexOf(text) < 0) out.push(text);
+    });
+    return out.join('、');
+  }
+
+  function agentTitle(part) {
+    const list = agentLinks(part);
+    if (!list.length) return '这台设备还没有采集端连上来，机器名和 IP 都不知道';
+    const lines = list.map((l) => (l.agent_id || '未上报机器名') + ' · ' +
+      (l.remote || 'IP 未上报') + (l.online ? '（已连接）' : '（上一次连入）'));
+    if (!part.online) lines.push('现在没有连接，IP 是上一次连入时的来源地址');
+    if (list.length > 1) lines.push('这台设备同时有 ' + list.length + ' 个采集端连接');
+    return lines.join('\n');
+  }
+
+  function agentLastText(part) {
+    if (part.online) return '';
+    if (!agentLinks(part).some((l) => l.agent_id || l.remote)) {
+      return ' 这台设备还没有任何采集端连过，机器名和 IP 都没有记录。';
+    }
+    return ' 这台设备上次是从 ' + agentWho(part) + ' 连进来的。';
+  }
+
   function connCell(kind, part, sid) {
     const when = kind === 'app' && part.online ? '在线' : connWhen(part);
     let lead = '';
-    if (kind === 'app') {
+    if (kind === 'agent') {
+      lead = '采集端 · ' + agentWho(part) + ' ';
+    } else if (kind === 'app') {
       lead = '执行 App · ' + appPersonText(part) + ' ';
     } else if (kind === 'recorder' && (part.name || part.model || part.station_name)) {
       const where = part.station_name ? '（' + part.station_name + '）'
         : (part.station_id ? '' : '（可跨工位）');
       lead = '录制手机 · ' + (part.name || part.model) + where + ' ';
     }
+    const tip = kind === 'agent' ? ' title="' + esc(agentTitle(part)) + '"' : '';
     const inner = '<span class="conn-cell"><span class="conn-dot ' +
       (part.online ? 'on' : 'off') + '"></span><span class="conn-when ' +
       (part.online ? 'on' : 'off') + '">' + esc(lead + when) + '</span></span>';
-    if (part.online) return '<td>' + inner + '</td>';
-    return '<td><button class="conn-hint" data-conn-detail="' + sid +
+    if (part.online) return '<td' + tip + '>' + inner + '</td>';
+    return '<td><button class="conn-hint"' + tip + ' data-conn-detail="' + sid +
       '" data-conn-kind="' + kind + '">' + inner + '</button></td>';
   }
 
@@ -1290,6 +1392,9 @@
       '采集端、录制端 —— WebSocket 连接在就算在线，不看心跳时间。</span>' +
       '<span class="rule"><b>“多久前还在”：</b>在线显示「刚刚还在」，离线显示最后一次连上的时间差；' +
       '红灯那一格可以点开，会说明这意味着什么、该去那台机器做什么。</span>' +
+      '<span class="rule"><b>采集端是哪台机器：</b>先写执行端上报的机器名（agent_id），' +
+      '括号里是服务端看到的来源 IP；同一台设备有多条采集端连接时全部列出，' +
+      '两者都没上报就写「未上报」，不猜。</span>' +
       '<span class="rule"><b>可能误判：</b>执行 App 被系统冻结，或这个版本的 App 没上报工位身份' +
       '（请求头 ' + esc(rules.app_station_header || 'X-PerfBox-Station') +
       '），也会显示离线。</span>' +
@@ -1317,7 +1422,8 @@
         const kind = state.connOpen.slice(openKey.length);
         rows.push('<tr class="conn-detail"><td colspan="5"><b>' + esc(r.name) + ' · ' +
           esc(CONN_KIND_TEXT[kind] || kind) + ' 为什么是红的：</b>' +
-          esc(CONN_ADVICE[kind] || '') + '</td></tr>');
+          esc(CONN_ADVICE[kind] || '') +
+          esc(kind === 'agent' ? agentLastText(r.agent) : '') + '</td></tr>');
       }
     });
     $('conn-rows').innerHTML = rows.length ? rows.join('')

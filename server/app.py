@@ -118,6 +118,10 @@ class DeviceState:
         self.conn = None
         self.online = False
         self.last_seen = time.time()
+        # Peer address of the last agent that said hello for this device. Kept
+        # after disconnect so the connection overview can say which machine it
+        # was instead of leaving a bare "刚刚还在".
+        self.last_remote = ""
 
     def status(self, labels, primary=False, server_hash=""):
         return {
@@ -150,6 +154,8 @@ class Hub:
         self.rec_uid_conn = {}     # stable recorder id -> current conn
         self.devices = {}          # device key -> DeviceState
         self.conn_device = {}      # agent conn -> device key
+        self.conn_agent_id = {}    # agent conn -> the agent_id that conn reported
+        self.agent_peer = {}       # agent conn -> peer IP the server accepted
         self.viewer_focus = {}     # viewer conn -> device key
         self.app_seen = {}         # station id -> last executor-app HTTP request
         self.app_person = {}       # station id -> person id the app last reported
@@ -400,20 +406,49 @@ class Hub:
     def push_status(self):
         self.broadcast(self.status_message())
 
-    def add_agent(self, conn):
+    def add_agent(self, conn, remote=""):
         with self.lock:
             self.agents.add(conn)
+            if remote:
+                self.agent_peer[conn] = str(remote)[:120]
         self.push_status()
 
     def remove_agent(self, conn):
         with self.lock:
             self.agents.discard(conn)
+            self.agent_peer.pop(conn, None)
+            self.conn_agent_id.pop(conn, None)
             key = self.conn_device.pop(conn, None)
             st = self.devices.get(key) if key else None
             if st and st.conn is conn:
                 st.conn = None
                 st.online = False
         self.push_status()
+
+    def agent_links(self, device):
+        """Every agent connection attached to `device` right now.
+
+        A station binds one device, but nothing stops two executors from both
+        reporting the same serial (a box reconnecting before the old socket
+        times out, or one machine pointed at the wrong phone). The overview
+        lists them all instead of pretending there is exactly one.
+        """
+        with self.lock:
+            links = []
+            for conn in self.agents:
+                if not device or self.conn_device.get(conn) != device:
+                    continue
+                links.append({"agent_id": self.conn_agent_id.get(conn, ""),
+                              "remote": self.agent_peer.get(conn, ""),
+                              "online": True})
+            if links:
+                return links
+            st = self.devices.get(device) if device else None
+            if st:
+                return [{"agent_id": st.agent_id or "",
+                         "remote": st.last_remote or "",
+                         "online": bool(st.online)}]
+            return []
 
     def add_viewer(self, conn):
         with self.lock:
@@ -792,6 +827,10 @@ class Hub:
                 st.last_seen = time.time()
                 if msg.get("agent_id"):
                     st.agent_id = str(msg["agent_id"])[:120]
+                self.conn_agent_id[conn] = st.agent_id
+                peer = self.agent_peer.get(conn, "")
+                if peer:
+                    st.last_remote = peer
                 code_hash = str(msg.get("code_hash") or "").strip().lower()
                 st.code_hash = code_hash if re.fullmatch(r"[0-9a-f]{6,32}", code_hash) else ""
                 pkg_in = str(msg.get("pkg") or "")[:120]
@@ -871,6 +910,7 @@ class Hub:
                     st.last_seen = time.time()
                     if msg.get("agent_id"):
                         st.agent_id = str(msg["agent_id"])[:120]
+                        self.conn_agent_id[conn] = st.agent_id
             self.push_status()
 
     def on_viewer_message(self, conn, msg):
@@ -1129,8 +1169,9 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.sendall(response)
         self.close_connection = True
         conn = WSConnection(self.connection, self.rfile, mask=False)
+        remote = str(self.client_address[0]) if self.client_address else ""
         if role == "agent":
-            self.hub.add_agent(conn)
+            self.hub.add_agent(conn, remote=remote)
             _pump(conn, lambda msg: self.hub.on_agent_message(conn, msg),
                   lambda: self.hub.remove_agent(conn))
         elif role == "recorder":

@@ -792,9 +792,17 @@ def _station_links(hub, now, station):
                 "name": info.get("name") or "",
                 "model": info.get("model") or "",
                 "station_name": info.get("station_name") or ""})
+    agent_part = _conn_part(now, bool(agent and agent.online),
+                            agent.last_seen if agent else 0)
+    # 机器名/IP：优先用每条连接自己上报的 agent_id，配上服务端看到的来源 IP；
+    # 同一个设备有多条连接时全部列出，不挑一条装作唯一。
+    links = hub.agent_links(device)
+    online_link = next((l for l in links if l.get("online")), links[0] if links else {})
+    agent_part.update({"agent_id": online_link.get("agent_id") or "",
+                       "remote": online_link.get("remote") or "",
+                       "links": links})
     return {
-        "agent": _conn_part(now, bool(agent and agent.online),
-                            agent.last_seen if agent else 0),
+        "agent": agent_part,
         "app": _app_part(hub, now, sid),
         "recorder": rec,
     }

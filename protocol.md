@@ -87,7 +87,7 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 | `GET` `POST` | `/api/test/stations` | 工位列表 / 新建。列表返回 `stations[]`（每行带 `agent_online` / `recorder_online`）、`devices[]`（可绑定设备：在线在前，最近 7 天出现过的离线设备在后并带 `last_seen`；更早的历史设备不列出）、`online_devices[]`（此刻在线的设备号）。新建要求 `device` 此刻在线，否则 400 `device_offline` / `unknown_device`；重复绑定 409 `station_device_exists`；失败时 `message` 是可直接展示的中文 |
 | `PUT` `DELETE` | `/api/test/stations/<id>` | 修改 / 改绑（body 带 `device` 即改绑，新设备必须此刻在线，规则与新建相同）/ 删除（被 runs 引用时 409 `station_in_use`） |
 | `POST` | `/api/test/stations/heartbeat` | 执行 App 工位心跳：身份同下（`X-PerfBox-Station` / `X-PerfBox-Person`），落 `station_heartbeats`；body 可省略，带了也会被读完丢弃（不参与判定），保证 HTTP/1.1 长连接不残留字节；缺身份 400 `station_required`，未知工位 404 `station_not_found`；返回 `{ok,station_id,last_beat,source,beat_count,online_seconds}` |
-| `GET` | `/api/test/connections` | 连接总览：每个工位的采集端 / 执行 App / 录制手机在线状态与「多久前还在」；录制手机带 `name/model/station_name`；见下「连接总览口径」 |
+| `GET` | `/api/test/connections` | 连接总览：每个工位的采集端 / 执行 App / 录制手机在线状态与「多久前还在」；采集端带机器名 `agent_id`、来源 IP `remote`、多连接明细 `links[]`；录制手机带 `name/model/station_name`；见下「连接总览口径」 |
 | `GET` | `/api/test/recorders` | 录制机列表。`?online=1` 只看在线，`?station_id=N` 只看绑定该工位的；每项 `{id,name,model,online,last_seen_ago_s,station_id,station_name,legacy}`，`station_name=""` 表示未绑工位（可跨工位），`last_seen_ago_s=-1` 表示从未记录 |
 | `PUT` | `/api/test/recorders/<uid>` | 录制机改名，body `{name}`；空名 400 `name_required`，未知 uid 404 `recorder_not_found`；改名优先于 APK 上报的名字 |
 | `GET` | `/api/test/home` | 首页车间地图：今日账 + 每台工位的方块状态、三路连接、正在跑与最近一次结果；见下「车间地图口径」 |
@@ -103,7 +103,7 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 
 | 路 | 判定依据 | 说明 |
 |---|---|---|
-| 采集端 | WebSocket 连接在 = 在线 | 执行机上的「PerfBox 执行端」；断开即离线 |
+| 采集端 | WebSocket 连接在 = 在线 | 执行机上的「PerfBox 执行端」；断开即离线。每行带 `agent_id`（执行端上报的机器名）与 `remote`（服务端握手时看到的来源 IP），同一个设备有多条连接时 `links[]` 全部列出 |
 | 录制手机 | WebSocket 连接在 = 在线 | APK 上报稳定 `recorder_id`；可绑工位或不绑（`station_id=0`，可跨工位），断开即离线，不用心跳时间推断 |
 | 执行 App | **60 秒内有过工位心跳 = 在线** | App 只走 HTTP，没有长连接；心跳独立落 `station_heartbeats`，在线只看这张表的 `last_beat`，不再按「多久前有过请求」推测 |
 
@@ -124,7 +124,10 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
           "app_device_header":"X-PerfBox-Device","app_person_header":"X-PerfBox-Person",
           "note":"..."},
  "rows":[{"station_id":1,"name":"体感 1 号位","device":"192.168.1.50:5555",
-   "agent":   {"online":true,"last_seen":1729999999.1,"ago_s":0,"never":false},
+   "agent":   {"online":true,"last_seen":1729999999.1,"ago_s":0,"never":false,
+               "agent_id":"DESKTOP-O947J03","remote":"192.168.1.67",
+               "links":[{"agent_id":"DESKTOP-O947J03","remote":"192.168.1.67",
+                         "online":true}]},
    "app":     {"online":true,"last_seen":1729999999.1,"ago_s":0,"never":false,
                "person_id":3,"person_name":"张三","person_recorded":true,
                "beat_source":"app","beat_count":42},
@@ -132,6 +135,8 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 ```
 
 - `ago_s`：在线恒为 `0`；离线为 `now - last_seen` 的整数秒；从未连上是 `null` 且 `never=true`。
+- **采集端是哪台机器**：`agent.agent_id` 是执行端 `hello` 上报的机器名，`agent.remote` 是服务端握手时看到的来源 IP（`agent.links[]` 里是同一设备每一条连接的对应值）。两者都没有时为空串，前端写「未上报」，不编造。
+- **一台设备挂了多条采集端连接**（同一个序列号被两台执行机同时上报、或旧 socket 还没超时新连接就上来了）时 `links[]` 返回全部记录，不只挑一条；`agent.agent_id` / `agent.remote` 取其中第一条在线的。离线时 `links[]` 给一条 `online=false` 的历史记录，`remote` 是它上一次连入的来源地址——这个 IP 只存内存，服务端重启后要等设备重新连上才补得回来。
 - **执行 App 的心跳**：新版本执行端进程存活期间每 20 秒 `POST /api/test/stations/heartbeat`（`source=app`，body 可为空 `{}`，服务端读完即丢）；旧版 App 升级前，任意带工位身份的请求仍会写一条 `source=request` 的兼容心跳，灯不会因为升级服务端而全变红。旧库启动时把 `stations.app_seen` 回填为 `source=legacy` 的初始心跳，保留「多久前还在」。`beat_source` / `beat_count` 只用于排查，不改变三盏灯的含义。
 - **录制端最近活动时间**：运行期存内存（`hello` 与任意上行消息都会刷新），同时节流写 `recorders.last_seen`；Server 重启后从库里读回，所以「多久前还在」不会归零。在线判定仍是 WebSocket 连接，不看心跳时间。
 

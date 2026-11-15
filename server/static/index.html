@@ -57,7 +57,7 @@
   </section>
 
   <section class="controls control-bar">
-    <div class="ctl-row">
+    <div class="ctl-row" id="ctl-capture">
       <span class="ctl-label">采集控制</span>
       <div class="ctl-group">
         <label class="field">
@@ -103,7 +103,7 @@
   <div class="replay-bar" id="replay-bar" hidden>
     <span class="rb-dot"></span>
     <span id="replay-text">正在回放</span>
-    <button class="btn" id="btn-live">回到实时</button>
+    <button class="btn" id="btn-back-results">返回测试结果</button>
   </div>
 
   <section class="sheet active" id="sheet-perf" role="tabpanel">
@@ -166,7 +166,7 @@
         </table>
       </div>
       <div class="hint" id="mem-repeat-hint"></div>
-      <div class="hint">阶差取两端各 10 秒均值（区间短时自动收窄）· 同一场景再次到达应回到上次水准，抬高标「未回落」· 仅为提示，泄漏定位仍需研发用 Perfetto / hprof</div>
+      <div class="hint">录制起止自动作为首尾标记（结束点为录制结束后 5 秒）· 阶差取两端各 10 秒均值（区间短时自动收窄）· 同一场景再次到达应回到上次水准，抬高标「未回落」· 仅为提示，泄漏定位仍需研发用 Perfetto / hprof</div>
     </article>
 
     <article class="panel events-panel">

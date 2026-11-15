@@ -810,11 +810,23 @@
 
   function updateMemAnalysis() {
     const pts = memPoints();
-    const evs = state.events.filter((e) => Number.isFinite(Number(e.ts)))
+    // 录制起止自动作为首尾标记：开始点取会话首个内存样本；
+    // 结束点放在最后样本之后 5 秒，让收尾样本仍落在末区间的均值窗内。
+    // 仅在会话已结束（回放或已停止）时补结束点，录制中不预判。
+    const manual = state.events.filter((e) => Number.isFinite(Number(e.ts)))
       .slice().sort((a, b) => a.ts - b.ts);
+    const evs = manual.slice();
+    if (pts.length) {
+      evs.push({ ts: pts[0].ts, label: "开始" });
+      if (state.replay || !state.running) {
+        evs.push({ ts: pts[pts.length - 1].ts + 5, label: "结束" });
+      }
+      evs.sort((a, b) => a.ts - b.ts);
+    }
     const lastTs = pts.length ? pts[pts.length - 1].ts : 0;
-    const sig = [state.session, evs.length, pts.length, lastTs,
-                 evs.length ? evs[evs.length - 1].ts : 0].join("|");
+    const sig = [state.session, manual.length, pts.length, lastTs,
+                 pts.length ? pts[0].ts : 0, state.running ? 1 : 0,
+                 manual.length ? manual[manual.length - 1].ts : 0].join("|");
     if (sig === memSig) return;
     memSig = sig;
 
@@ -838,7 +850,7 @@
     if (!body) return;
     if (evs.length < 2) {
       body.innerHTML = '<tr class="empty"><td colspan="5">' +
-        '至少打两个点后显示相邻标记之间的内存阶差（如「进入战斗」「退出战斗」）</td></tr>';
+        '录制起止会自动作为首尾标记；手动打点后即可看到相邻标记之间的内存阶差（如「进入战斗」「退出战斗」）</td></tr>';
       rep.textContent = "";
       return;
     }
@@ -1010,15 +1022,22 @@
     const devEl = $("ctl-device");
     if (devEl) devEl.textContent = state.device || "—";
     renderAppLabel();
-    // 回放时要一直看得见"现在看的不是实时数据"，并且一键能回去
+    // 回放时要一直看得见"现在看的不是实时数据"；设备只作为文字说明，
+    // 不放可点击的设备卡片，避免误点切走后回不到这次回放
     const bar = $("replay-bar");
     if (bar) {
       bar.hidden = !state.replay;
       if (state.replay) {
+        const dev = state.device ||
+          ((state.samples || []).find((s) => s.device) || {}).device || "—";
         $("replay-text").textContent = "正在回放 " + (state.session || "历史会话") +
+          " · 设备 " + dev +
           (state.archived ? "（已归档）" : "") + " · 曲线与报错不会更新";
       }
     }
+    // 回放是纯查看：藏掉只对实时采集有意义的"采集控制"行，
+    // 避免在回放里点了开始/停止/打点却作用到当前真机
+    document.body.classList.toggle("replay", state.replay);
   }
 
   function pushSample(s) {
@@ -1247,12 +1266,9 @@
     const sid = state.session || "";
     window.open("/api/csv?session=" + encodeURIComponent(sid), "_blank");
   };
-  $("btn-live").onclick = () => {
-    state.replaySession = "";
-    $("sessions").value = "";
-    try { history.replaceState(null, "", location.pathname + location.search + "#perf"); }
-    catch (err) { /* file:// or old browsers */ }
-    if (!send({ type: "command", cmd: "select", device: state.device })) location.reload();
+  // 回放页只做展示：唯一出口是回到测试结果页（回放通常是从那里新标签打开的）
+  $("btn-back-results").onclick = () => {
+    location.href = "/test.html?token=" + encodeURIComponent(TOKEN) + "#results";
   };
 
   window.addEventListener("resize", () => { drawAll(); });
