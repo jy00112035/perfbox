@@ -541,6 +541,29 @@ class RecorderService : Service() {
     }
 
     /**
+     * 相机能不能按这个档位出图：分辨率要在输出尺寸列表里，帧率要有 AE 区间覆盖。
+     * 直接拿 MediaRecorder 去试也行，但会在相机侧留下一次失败会话，不如先问清楚。
+     */
+    private fun cameraSupports(preset: RecordPreset): Boolean {
+        return try {
+            val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val characteristics = manager.getCameraCharacteristics(chooseCamera(manager))
+            val map = characteristics.get(
+                CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+            ) ?: return true
+            val sizes = map.getOutputSizes(MediaRecorder::class.java) ?: return true
+            if (sizes.none { it.width == preset.width && it.height == preset.height }) return false
+            val ranges = characteristics.get(
+                CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+            ) ?: return true
+            ranges.any { it.upper >= preset.fps }
+        } catch (_: Exception) {
+            // 查不到就交给 MediaRecorder.prepare 去判定，不在这里拦
+            true
+        }
+    }
+
+    /**
      * 建 MediaRecorder：720p/2.5 Mbps/30 fps/AAC 128 kbps；
      * 设备不接受时按设计降级到 640x480 再试一次。
      */
@@ -550,11 +573,19 @@ class RecorderService : Service() {
         orientationHint: Int
     ): Pair<MediaRecorder, ParcelFileDescriptor> {
         var lastError: Exception? = null
-        val profiles = listOf(
-            VIDEO_WIDTH to VIDEO_HEIGHT,
-            FALLBACK_WIDTH to FALLBACK_HEIGHT
-        )
-        for ((width, height) in profiles) {
+        // 优先用户选的档位；设备不支持（相机/编码器拒绝）就退回 720p30，
+        // 再不行退到 480p，保证任何情况下都录得上。
+        val wanted = config.recordPreset
+        val attempts = buildList {
+            add(wanted)
+            if (wanted != RecordPreset.P720_30) add(RecordPreset.P720_30)
+            add(RecordPreset.FALLBACK_480P)
+        }
+        for (preset in attempts) {
+            if (!cameraSupports(preset)) {
+                Log.w(TAG, "相机不支持 ${preset.label}，跳过")
+                continue
+            }
             val file = RecorderFiles.file(this, target, seg)
             file.delete()
             val descriptor = ParcelFileDescriptor.open(
@@ -565,7 +596,11 @@ class RecorderService : Service() {
             )
             val recorder = newRecorder()
             try {
-                configureRecorder(recorder, descriptor, width, height, orientationHint)
+                configureRecorder(recorder, descriptor, preset, orientationHint)
+                if (preset != wanted) {
+                    Log.w(TAG, "record preset ${wanted.key} 不受支持，已降级到 ${preset.label}")
+                }
+                RecorderState.videoProfile = preset.label
                 return recorder to descriptor
             } catch (e: Exception) {
                 lastError = e
@@ -590,16 +625,15 @@ class RecorderService : Service() {
     private fun configureRecorder(
         recorder: MediaRecorder,
         descriptor: ParcelFileDescriptor,
-        width: Int,
-        height: Int,
+        preset: RecordPreset,
         orientationHint: Int
     ) {
         recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
         recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
         recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-        recorder.setVideoEncodingBitRate(VIDEO_BITRATE)
-        recorder.setVideoFrameRate(VIDEO_FPS)
-        recorder.setVideoSize(width, height)
+        recorder.setVideoEncodingBitRate(preset.bitrate)
+        recorder.setVideoFrameRate(preset.fps)
+        recorder.setVideoSize(preset.width, preset.height)
         recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
         recorder.setAudioEncodingBitRate(AUDIO_BITRATE)
         recorder.setAudioSamplingRate(AUDIO_SAMPLE_RATE)
@@ -949,12 +983,8 @@ class RecorderService : Service() {
         private const val CHANNEL_ID = "recorder_status"
         private const val NOTIF_ID = 1001
 
-        private const val VIDEO_WIDTH = 1280
-        private const val VIDEO_HEIGHT = 720
-        private const val FALLBACK_WIDTH = 640
-        private const val FALLBACK_HEIGHT = 480
+        /** 切片阈值按默认档位（720p30）折算，切多大不随画质档位变化。 */
         private const val VIDEO_BITRATE = 2_500_000
-        private const val VIDEO_FPS = 30
         private const val AUDIO_BITRATE = 128_000
         private const val AUDIO_SAMPLE_RATE = 44_100
 

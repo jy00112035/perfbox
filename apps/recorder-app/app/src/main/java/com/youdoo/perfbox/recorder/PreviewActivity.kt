@@ -56,6 +56,7 @@ class PreviewActivity : Activity() {
     private lateinit var guideView: GuideOverlayView
     private lateinit var previewBox: FrameLayout
     private lateinit var statusChip: TextView
+    private lateinit var presetButton: Button
     private lateinit var timerText: TextView
     private lateinit var hintText: TextView
     private lateinit var recordingOverlay: LinearLayout
@@ -303,6 +304,19 @@ class PreviewActivity : Activity() {
             hintText,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
+        presetButton = Button(this).apply {
+            text = presetLabel()
+            setOnClickListener {
+                config.recordPreset = config.recordPreset.next()
+                text = presetLabel()
+                Toast.makeText(
+                    this@PreviewActivity,
+                    "下次录制生效：" + config.recordPreset.label,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        bottomBar.addView(presetButton)
         bottomBar.addView(Button(this).apply {
             text = "返回"
             setOnClickListener { finish() }
@@ -358,6 +372,7 @@ class PreviewActivity : Activity() {
             starting -> "正在开始录制，取景即将锁定"
             else -> "把电视画面和测试人员都放进虚线框内；画面上下颠倒就点右上角「翻转画面」"
         }
+        presetButton.text = presetLabel()
 
         // 进入「正在起录」时先抓一帧，防止关相机后画面变黑
         if (starting && !lastStarting) {
@@ -735,6 +750,8 @@ class PreviewActivity : Activity() {
         }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun presetLabel(): String = "画质 " + config.recordPreset.label
 
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()

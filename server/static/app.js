@@ -5,18 +5,18 @@
   const $ = (id) => document.getElementById(id);
 
   const CONFIG = {
-    fps: { series: [{ key: "fps", color: "#2563eb" }], min: 0, floorMax: 65,
+    fps: { series: [{ key: "fps", color: "#2563eb", name: "FPS" }], min: 0, floorMax: 65,
            refs: [{ v: 60, label: "60" }] },
-    jank: { series: [{ key: "jank", color: "#d97706" }], min: 0, floorMax: 4 },
-    frame: { series: [{ key: "frame_p95_ms", color: "#7c3aed" },
-                      { key: "frame_max_ms", color: "#c4b5fd" }],
+    jank: { series: [{ key: "jank", color: "#d97706", name: "Jank/s" }], min: 0, floorMax: 4 },
+    frame: { series: [{ key: "frame_p95_ms", color: "#7c3aed", name: "p95 (ms)" },
+                      { key: "frame_max_ms", color: "#c4b5fd", name: "max (ms)" }],
              min: 0, floorMax: 40, refs: [{ v: 33.3, label: "33.3ms" }] },
-    cpu: { series: [{ key: "cpu_app", color: "#0d9488" },
-                    { key: "cpu_total", color: "#94a3b8" }], min: 0, floorMax: 100 },
-    mem: { series: [{ key: "mem_pss_mb", color: "#16a34a" },
-                    { key: "mem_avail_mb", color: "#94a3b8" }],
+    cpu: { series: [{ key: "cpu_app", color: "#0d9488", name: "App (%)" },
+                    { key: "cpu_total", color: "#94a3b8", name: "整机 (%)" }], min: 0, floorMax: 100 },
+    mem: { series: [{ key: "mem_pss_mb", color: "#16a34a", name: "PSS (MB)" },
+                    { key: "mem_avail_mb", color: "#94a3b8", name: "可用 (MB)" }],
            min: 0, fitMin: true, fitSpan: 40, floorMax: 100 },
-    temp: { series: [{ key: "temp_c", color: "#dc2626" }], min: 0, floorMax: 60 }
+    temp: { series: [{ key: "temp_c", color: "#dc2626", name: "温度 (°C)" }], min: 0, floorMax: 60 }
   };
 
   const state = {
@@ -170,24 +170,42 @@
     return Object.assign({ type: "command", device: state.device }, obj);
   }
 
+  // 圆角矩形路径（悬停提示框用）
+  function pathRound(ctx, x, y, rw, rh, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + rw - r, y);
+    ctx.quadraticCurveTo(x + rw, y, x + rw, y + r);
+    ctx.lineTo(x + rw, y + rh - r);
+    ctx.quadraticCurveTo(x + rw, y + rh, x + rw - r, y + rh);
+    ctx.lineTo(x + r, y + rh);
+    ctx.quadraticCurveTo(x, y + rh, x, y + rh - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
   class Chart {
     constructor(name, cfg) {
       this.el = document.querySelector('[data-chart="' + name + '"] canvas');
       this.ctx = this.el.getContext("2d");
       this.cfg = cfg;
       this.w = 0; this.h = 0;
-      this.hoverX = null;
+      this.hoverX = null; this.hoverY = null;
       this._geo = null; this._last = null; this._hraf = 0;
     }
     enableHover() {
       this.el.addEventListener("mousemove", (e) => {
         const g = this._geo;
         if (!g) return;
-        const x = e.clientX - this.el.getBoundingClientRect().left;
+        const rect = this.el.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
         if (x < g.pad.l || x > this.w - g.pad.r) { this.clearHover(); return; }
         const nx = Math.round(x);
-        if (nx === this.hoverX) return;
+        if (nx === this.hoverX && this.hoverY !== null && Math.abs(y - this.hoverY) < 2) return;
         this.hoverX = nx;
+        this.hoverY = y;
         if (this._hraf) return;
         this._hraf = requestAnimationFrame(() => {
           this._hraf = 0;
@@ -198,7 +216,7 @@
     }
     clearHover() {
       if (this.hoverX === null) return;
-      this.hoverX = null;
+      this.hoverX = null; this.hoverY = null;
       if (this._last) this.draw(this._last.samples, this._last.events, this._last.t0, this._last.t1);
     }
     resize() {
@@ -347,33 +365,78 @@
       ctx.restore();
 
       if (this.hoverX !== null && vis.length) {
-        const hx = Math.max(pad.l, Math.min(w - pad.r, this.hoverX));
-        const ts = t0 + ((hx - pad.l) / pw) * span;
-        ctx.strokeStyle = "#94a3b8";
-        ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke();
+        const px = Math.max(pad.l, Math.min(w - pad.r, this.hoverX));
+        const ts = t0 + ((px - pad.l) / pw) * span;
+        // 竖线吸附到最近的样本点，悬停读数即该点的真实数值与时间
+        let best = null, bd = Infinity;
+        for (const s of vis) {
+          const d = Math.abs(s.ts - ts);
+          if (d < bd) { bd = d; best = s; }
+        }
+        if (best) {
+          const hx = xOf(best.ts);
+          ctx.strokeStyle = "#94a3b8";
+          ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke();
 
-        // 鼠标时间贴在横轴上，替代该位置的刻度文字
-        const label = axisLabel(ts);
-        ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
-        const tw = Math.ceil(ctx.measureText(label).width) + 10;
-        const bx = Math.max(0, Math.min(w - tw, hx - tw / 2));
-        const by = h - 16, bh = 15, r = 3;
-        ctx.fillStyle = "#334155";
-        ctx.beginPath();
-        ctx.moveTo(bx + r, by);
-        ctx.lineTo(bx + tw - r, by);
-        ctx.quadraticCurveTo(bx + tw, by, bx + tw, by + r);
-        ctx.lineTo(bx + tw, by + bh - r);
-        ctx.quadraticCurveTo(bx + tw, by + bh, bx + tw - r, by + bh);
-        ctx.lineTo(bx + r, by + bh);
-        ctx.quadraticCurveTo(bx, by + bh, bx, by + bh - r);
-        ctx.lineTo(bx, by + r);
-        ctx.quadraticCurveTo(bx, by, bx + r, by);
-        ctx.closePath(); ctx.fill();
-        ctx.fillStyle = "#ffffff";
-        ctx.textAlign = "center";
-        ctx.fillText(label, bx + tw / 2, by + 11);
+          const rows = [];
+          for (const se of cfg.series) {
+            const v = getVal(best, se.key);
+            if (v === null) continue;
+            rows.push({ color: se.color, name: se.name || se.tag || se.key, v: v, y: yOf(v) });
+          }
+          // 高亮该时间点各条曲线上的落点
+          ctx.lineWidth = 1.5;
+          for (const rw of rows) {
+            ctx.beginPath(); ctx.arc(hx, rw.y, 3.5, 0, Math.PI * 2);
+            ctx.fillStyle = rw.color; ctx.fill();
+            ctx.strokeStyle = "#ffffff"; ctx.stroke();
+          }
+
+          // 鼠标时间贴在横轴上，替代该位置的刻度文字
+          const label = axisLabel(best.ts);
+          ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+          const tw = Math.ceil(ctx.measureText(label).width) + 10;
+          const bx = Math.max(0, Math.min(w - tw, hx - tw / 2));
+          const by = h - 16, bh = 15, r = 3;
+          ctx.fillStyle = "#334155";
+          pathRound(ctx, bx, by, tw, bh, r);
+          ctx.fill();
+          ctx.fillStyle = "#ffffff";
+          ctx.textAlign = "center";
+          ctx.fillText(label, bx + tw / 2, by + 11);
+
+          // 数值提示框：该时间点每条曲线的取值 + 时间
+          if (rows.length) {
+            const fmt = (v) => cfg.intY ? String(Math.round(v))
+              : (v >= 100 ? v.toFixed(0) : v.toFixed(1));
+            const lines = rows.map((rw) => ({ color: rw.color, text: rw.name + "  " + fmt(rw.v) }));
+            let bw = ctx.measureText(label).width;
+            for (const l of lines) bw = Math.max(bw, ctx.measureText(l.text).width + 18);
+            bw = Math.ceil(bw) + 16;
+            const lineH = 16, bpad = 7;
+            const bhh = bpad * 2 + lineH * (lines.length + 1);
+            let tx = hx + 10;
+            if (tx + bw > w - 4) tx = hx - 10 - bw;
+            let ty = this.hoverY === null ? pad.t + 6 : this.hoverY;
+            ty = Math.max(pad.t + 2, Math.min(pad.t + ph - bhh - 2, ty - bhh / 2));
+            if (ty < pad.t + 2) ty = pad.t + 2;
+            ctx.fillStyle = "rgba(51,65,85,0.92)";
+            pathRound(ctx, tx, ty, bw, bhh, 4);
+            ctx.fill();
+            ctx.textAlign = "left";
+            ctx.fillStyle = "#e2e8f0";
+            ctx.fillText(label, tx + 8, ty + bpad + 11);
+            let ly = ty + bpad + lineH + 11;
+            for (const l of lines) {
+              ctx.fillStyle = l.color;
+              ctx.fillRect(tx + 8, ly - 8, 8, 8);
+              ctx.fillStyle = "#ffffff";
+              ctx.fillText(l.text, tx + 20, ly);
+              ly += lineH;
+            }
+          }
+        }
       }
 
       if (!vis.length) {
@@ -385,6 +448,7 @@
   }
 
   const charts = Object.keys(CONFIG).map((k) => new Chart(k, CONFIG[k]));
+  charts.forEach((c) => c.enableHover());
 
   // 报错趋势：每个 TAG 一条线，横轴覆盖整个会话（按跨度自动选聚合粒度）
   const TREND_COLORS = ["#2563eb", "#dc2626", "#0d9488", "#d97706", "#7c3aed", "#db2777"];
@@ -465,7 +529,7 @@
       }
     }
     const hint = $("errtrend-hint");
-    if (hint) hint.textContent = "按 TAG 统计每 " + fmtBucket(tr.bucket) + "条数 · 覆盖整个会话 · 悬停查看时间";
+    if (hint) hint.textContent = "按 TAG 统计每 " + fmtBucket(tr.bucket) + "条数 · 覆盖整个会话 · 悬停查看时间与数值";
   }
 
   // Frames/continuation lines are parts of the exception above them, not
@@ -888,7 +952,18 @@
     const now = state.replay && state.samples.length
       ? state.samples[state.samples.length - 1].ts
       : Date.now() / 1000;
-    const t1 = now + 1, t0 = t1 - state.windowSec;
+    let t1 = now + 1, t0 = t1 - state.windowSec;
+    if (state.replay && state.samples.length) {
+      // 回放时横轴贴合整段时长：短测试不再被固定的 5 分钟窗口挤成一团；
+      // 会话比时间窗口长时仍按窗口截取最近一段
+      const first = state.samples[0].ts;
+      const dur = now - first;
+      if (dur < state.windowSec) {
+        const span = Math.max(10, dur) * 1.04;  // 两侧各留 2%，避免端点贴边
+        t0 = first - (span - dur) / 2;
+        t1 = t0 + span;
+      }
+    }
     for (const c of charts) {
       c.draw(state.samples, state.events, t0, t1);
     }

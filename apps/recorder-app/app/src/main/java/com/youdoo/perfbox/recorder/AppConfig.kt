@@ -99,6 +99,13 @@ class AppConfig(context: Context) {
             prefs.edit().putInt(KEY_PREVIEW_ORIENTATION, value).apply()
         }
 
+    /** 录制分辨率/帧率档位；测延迟时选 60fps，采样粒度可从 33ms 提到 16.7ms。 */
+    var recordPreset: RecordPreset
+        get() = RecordPreset.of(prefs.getString(KEY_RECORD_PRESET, ""))
+        set(value) {
+            prefs.edit().putString(KEY_RECORD_PRESET, value.key).apply()
+        }
+
     /** 仅调试：切片字节阈值覆盖，0 = 走默认 15 分钟；非法值按默认处理。 */
     var debugSliceBytes: Int
         get() = prefs.getInt(KEY_DEBUG_SLICE_BYTES, 0)
@@ -123,6 +130,44 @@ class AppConfig(context: Context) {
         private const val KEY_DEVICE_FALLBACK = "device_fallback"
         private const val KEY_SERVER_NAME = "server_name"
         private const val KEY_PREVIEW_ORIENTATION = "preview_orientation_v3"
+        private const val KEY_RECORD_PRESET = "record_preset"
         private const val MIN_DEBUG_SLICE_BYTES = 1_000_000L
     }
 }
+
+/**
+ * 录制画质档位：分辨率 + 帧率 + 码率一起定。
+ *
+ * 帧率直接决定延迟测量的粒度：30fps 每帧 33ms，60fps 每帧 16.7ms。
+ * 码率按分辨率/帧率给够，避免 1080p60 因为码率太低糊成一片、反而没法数帧。
+ */
+enum class RecordPreset(
+    val key: String,
+    val label: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val bitrate: Int,
+    val selectable: Boolean = true
+) {
+    P720_30("720p30", "720p · 30fps", 1280, 720, 30, 2_500_000),
+    P720_60("720p60", "720p · 60fps", 1280, 720, 60, 5_000_000),
+    P1080_30("1080p30", "1080p · 30fps", 1920, 1080, 30, 5_000_000),
+    P1080_60("1080p60", "1080p · 60fps", 1920, 1080, 60, 8_000_000),
+
+    /** 兜底档位：连 720p30 都录不起来时才用，不出现在切换列表里。 */
+    FALLBACK_480P("480p30", "480p · 30fps", 640, 480, 30, 1_000_000, selectable = false);
+
+    fun next(): RecordPreset {
+        val list = values().filter { it.selectable }
+        val index = list.indexOf(this).coerceAtLeast(0)
+        return list[(index + 1) % list.size]
+    }
+
+    companion object {
+        /** 默认 720p30（最省空间、最稳），未知/空值都回落它。 */
+        fun of(key: String?): RecordPreset =
+            values().firstOrNull { it.key == key && it.selectable } ?: P720_30
+    }
+}
+

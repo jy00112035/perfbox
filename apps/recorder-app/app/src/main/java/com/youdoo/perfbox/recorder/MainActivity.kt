@@ -46,6 +46,8 @@ class MainActivity : Activity() {
     private lateinit var stopButton: Button
     private lateinit var fetchButton: Button
     private lateinit var permissionButton: Button
+    private lateinit var presetButton: Button
+    private lateinit var presetHint: TextView
 
     /** 上一秒是否处于「录制中」，用于状态切换时只提示一次。 */
     private var lastRecordingShown = false
@@ -191,6 +193,19 @@ class MainActivity : Activity() {
         }, weight())
         root.addView(settingsRow)
 
+        root.addView(sectionTitle("录制参数"))
+        presetButton = primaryButton(presetLabel()) {
+            config.recordPreset = config.recordPreset.next()
+            presetButton.text = presetLabel()
+            toast("下次录制生效：" + config.recordPreset.label)
+        }
+        root.addView(presetButton)
+        presetHint = textView("", 13f, false).apply {
+            setTextColor(Color.GRAY)
+            setPadding(0, dp(6), 0, 0)
+        }
+        root.addView(presetHint)
+
         root.addView(sectionTitle("录制控制"))
         root.addView(
             textView(
@@ -308,6 +323,16 @@ class MainActivity : Activity() {
         }
         builder.append('\n').append("版本 v").append(Update.currentName())
         statusText.text = builder.toString()
+
+        presetButton.text = presetLabel()
+        presetHint.text = buildString {
+            append("点一下切换档位，下次录制生效。延迟测量建议 720p60（每帧 16.7ms）；")
+            append("1080p60 更清楚，但文件更大。")
+            if (RecorderState.videoProfile.isNotEmpty()) {
+                append("\n上次实际：").append(RecorderState.videoProfile)
+                append("（设备不支持所选档位时会自动降级）")
+            }
+        }
 
         val name = RecorderState.recorderName.ifEmpty { config.displayName() }
         identityText.text = buildString {
@@ -543,6 +568,8 @@ class MainActivity : Activity() {
             text = content
             setOnClickListener { onClick() }
         }
+
+    private fun presetLabel(): String = "画质：" + config.recordPreset.label
 
     private fun matchWidth(): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)

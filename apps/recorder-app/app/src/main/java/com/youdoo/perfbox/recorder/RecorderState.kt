@@ -37,6 +37,10 @@ object RecorderState {
     @Volatile
     var lastError: String = ""
 
+    /** 实际生效的录制画质档位（设备不支持所选档位时会降级，界面据此显示真值）。 */
+    @Volatile
+    var videoProfile: String = ""
+
     @Volatile
     var pendingSegments: Int = 0
 
