@@ -43,10 +43,14 @@ RESULT_STATUSES = ("pass", "fail", "skip", "blocked")
 MAX_JSON_BODY = 1024 * 1024
 MAX_IMPORT = 5 * 1024 * 1024          # Excel/CSV import cap (design §7)
 
-# Connection overview. The executor app only polls over HTTP, so "online" means
-# it made a request in the last 60s; agent/recorder are judged by their WS
-# connection alone (no heartbeat age inference).
+# Connection overview. The executor app only talks HTTP, so its liveness comes
+# from a persisted heartbeat record (`station_heartbeats`), not from guessing
+# at request recency; agent/recorder are judged by their WS connection alone.
 APP_ONLINE_SECONDS = 60
+# How far back a device may have appeared and still be offered for binding.
+# Older entries (retired boxes, old Wi-Fi adb addresses) are history only.
+RECENT_DEVICE_SECONDS = 7 * 86400
+APP_HEARTBEAT_PATH = "/api/test/stations/heartbeat"
 APP_STATION_HEADER = "X-PerfBox-Station"
 APP_DEVICE_HEADER = "X-PerfBox-Device"
 APP_PERSON_HEADER = "X-PerfBox-Person"
@@ -176,23 +180,51 @@ def _case_out(row):
     return out
 
 
-def _known_device_set(hub):
-    devices = {d["device"] for d in hub.devices_status()}
-    devices.update(hub.store.known_devices())
-    return devices
+def _online_devices(hub):
+    """Device ids whose executor agent is connected right now."""
+    return [d["device"] for d in hub.devices_status() if d.get("agent_online")]
+
+
+def _require_bindable_device(hub, device):
+    """Only a device the agent is connected to *now* may be bound to a station.
+
+    The server remembers every device id it has ever seen, and that history is
+    full of retired Wi-Fi adb addresses (e.g. 192.168.20.91:5555). Binding one
+    of those produces a station whose lamp is red forever, so both create and
+    rebind refuse anything that is not currently online.
+    """
+    info = {d["device"]: d for d in hub.devices_status()}.get(device)
+    if info and info.get("agent_online"):
+        return
+    if info:
+        raise ApiError(400, "device_offline",
+                       "设备 %s 现在不在线（采集端刚断开），暂时不能绑定；"
+                       "等执行端重新连上、下拉里显示“在线”后再绑。" % device)
+    if device in set(hub.store.known_devices()):
+        raise ApiError(400, "device_offline",
+                       "设备 %s 是历史记录里的旧设备，现在不在线，不能绑定；"
+                       "请在下拉里选一台带“在线”的设备。" % device)
+    raise ApiError(400, "unknown_device",
+                   "服务端没见过设备 %s，请确认执行端的采集已经连上这台设备。" % device)
 
 
 def _device_rows(hub):
-    """Live agents first, then devices only known from history (offline)."""
+    """Bindable devices first, then devices merely seen lately (offline).
+
+    Only live agents and devices that appeared in the last RECENT_DEVICE_SECONDS
+    are listed; long-dead history stays in the database but never shows up here.
+    """
     live = {d["device"]: d for d in hub.devices_status()}
+    recent = hub.store.recent_device_seen(time.time() - RECENT_DEVICE_SECONDS)
     rows = []
-    for device in sorted(set(live) | set(hub.store.known_devices())):
+    for device in sorted(set(live) | set(recent)):
         info = live.get(device, {})
         rows.append({"device": device,
                      "agent_online": bool(info.get("agent_online")),
                      "pkg": info.get("pkg", ""),
                      "app_label": info.get("app_label", ""),
-                     "agent_id": info.get("agent_id", "")})
+                     "agent_id": info.get("agent_id", ""),
+                     "last_seen": recent.get(device) or 0})
     rows.sort(key=lambda r: (not r["agent_online"], r["device"]))
     return rows
 
@@ -701,7 +733,9 @@ def _person_id_from_request(handler, hub, query):
 def _note_app_identity(handler, hub, query):
     sid = _station_id_from_request(handler, hub, query)
     if sid:
-        hub.note_app_seen(sid, person_id=_person_id_from_request(handler, hub, query))
+        device = str(handler.headers.get(APP_DEVICE_HEADER) or "").strip()[:120]
+        hub.note_app_seen(sid, person_id=_person_id_from_request(handler, hub, query),
+                          device=device, source="request")
 
 
 def _conn_part(now, online, seen):
@@ -717,27 +751,33 @@ def _conn_part(now, online, seen):
 def _connection_rules():
     return {
         "app_online_seconds": APP_ONLINE_SECONDS,
-        "app_basis": "http",
+        "app_basis": "heartbeat",
+        "app_heartbeat_path": APP_HEARTBEAT_PATH,
         "agent_basis": "ws",
         "recorder_basis": "ws",
         "app_station_header": APP_STATION_HEADER,
         "app_device_header": APP_DEVICE_HEADER,
         "app_person_header": APP_PERSON_HEADER,
-        "note": ("执行 App：%d 秒内有过任意接口请求算在线；采集端、录制端："
-                 "WebSocket 连接在就算在线，不看心跳时间。执行 App 被系统冻结"
-                 "或没上报工位身份时，这里会显示离线。" % APP_ONLINE_SECONDS),
+        "note": ("执行 App：%d 秒内有过一次工位心跳算在线（心跳落 station_heartbeats 表，"
+                 "来源见每行的 beat_source）；旧版 App 的任意带工位身份请求会记成 "
+                 "source=request 的兼容心跳。采集端、录制端：WebSocket 连接在就算在线，"
+                 "不看心跳时间。执行 App 被系统冻结或没上报工位身份时，这里会显示离线。"
+                 % APP_ONLINE_SECONDS),
     }
 
 
 def _app_part(hub, now, sid):
-    """执行 App 那一路：在线判定 + 最近上报的人员（存 id，名字读时再取）。"""
-    seen = hub.app_last_seen(sid)
+    """执行 App 那一路：在线判定只看持久化心跳 + 最近上报的人员（存 id，名字读时再取）。"""
+    beat = hub.station_heartbeat(sid)
+    seen = float(beat.get("last_beat") or 0)
     part = _conn_part(now, now - seen < APP_ONLINE_SECONDS, seen)
     pid = hub.app_person_id(sid)
     person = hub.store.get_person(pid) if pid else None
     part.update({"person_id": pid,
                  "person_name": (person or {}).get("name") or "",
-                 "person_recorded": bool(pid)})
+                 "person_recorded": bool(pid),
+                 "beat_source": beat.get("source") or "",
+                 "beat_count": int(beat.get("beat_count") or 0)})
     return part
 
 
@@ -870,7 +910,8 @@ def _home(handler, hub):
             "last_activity": max(seen) or None,
         })
     handler._json({"now": now, "today": hub.store.today_counts(day_start, day_end),
-                   "rules": _connection_rules(), "stations": rows})
+                   "rules": _connection_rules(), "stations": rows,
+                   "online_devices": _online_devices(hub)})
 
 
 # ---- handlers: persons / stations ----------------------------------------
@@ -902,7 +943,8 @@ def _list_stations(handler, hub):
         row["app_label"] = info.get("app_label", "")
         row["session_id"] = info.get("session_id", "")
         stations.append(row)
-    handler._json({"stations": stations, "devices": _device_rows(hub)})
+    handler._json({"stations": stations, "devices": _device_rows(hub),
+                   "online_devices": _online_devices(hub)})
 
 
 def _create_station(handler, hub):
@@ -913,15 +955,40 @@ def _create_station(handler, hub):
         raise ApiError(400, "name_required")
     if not device:
         raise ApiError(400, "device_required")
-    if device not in _known_device_set(hub):
-        raise ApiError(400, "unknown_device",
-                       "device must match a device seen by an agent")
+    _require_bindable_device(hub, device)
     try:
         sid = hub.store.create_station(name, device, _text(body.get("agent_id"), 120))
     except sqlite3.IntegrityError:
+        other = hub.store.station_by_device(device)
         raise ApiError(409, "station_device_exists",
-                       "that device already belongs to another station")
+                       "这台设备已经绑在工位「%s」上了，请先在那个工位「改绑设备」或删除它"
+                       % ((other or {}).get("name") or ""))
     handler._json({"id": sid, "station": hub.store.get_station(sid)}, 201)
+
+
+def _station_heartbeat(handler, hub, query):
+    """执行 App 主动心跳：在线判定只看这条落库记录。
+
+    身份沿用请求头 X-PerfBox-Station / X-PerfBox-Person（旧版可用
+    station_id / person_id 参数），不另造一套。
+    """
+    sid = _station_id_from_request(handler, hub, query)
+    if not sid:
+        raise ApiError(400, "station_required",
+                       "send X-PerfBox-Station or station_id")
+    if not hub.store.get_station(sid):
+        raise ApiError(404, "station_not_found")
+    device = str(handler.headers.get(APP_DEVICE_HEADER) or "").strip()[:120]
+    # The beat carries no data; swallow the body so keep-alive stays in sync.
+    _drop_body(handler)
+    hub.note_app_seen(sid, person_id=_person_id_from_request(handler, hub, query),
+                      device=device, source="app")
+    beat = hub.station_heartbeat(sid)
+    handler._json({"ok": True, "station_id": sid,
+                   "last_beat": beat.get("last_beat"),
+                   "source": beat.get("source") or "",
+                   "beat_count": int(beat.get("beat_count") or 0),
+                   "online_seconds": APP_ONLINE_SECONDS})
 
 
 # ---- handlers: cases ------------------------------------------------------
@@ -1877,8 +1944,9 @@ def _bootstrap(handler, hub):
         "persons": hub.store.list_persons(True),
         "stations": stations,
         "devices": _device_rows(hub),
+        "online_devices": _online_devices(hub),
         "projects": hub.store.list_projects(),
-        "versions": hub.store.list_versions(state="active"),
+        "versions": hub.store.version_overview(state="active"),
         "server_time": time.time(),
         "upload": {"max_bytes": MAX_UPLOAD, "field": "file"},
     })
@@ -2083,7 +2151,36 @@ def _drain_body(handler):
         if not chunk:
             return False
         left -= len(chunk)
+    handler._testapi_body_read = True
     return True
+
+
+def _drop_body(handler):
+    """Consume and discard a request body the handler does not need.
+
+    HTTP/1.1 keeps the socket open, so any unread byte is parsed as the next
+    request line (`{}GET /api/test/bootstrap` -> 501). Handlers that ignore
+    the body must call this; handle() also calls it as a safety net.
+    """
+    try:
+        left = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        handler.close_connection = True
+        return
+    if left <= 0:
+        handler._testapi_body_read = True
+        return
+    if left > MAX_JSON_BODY:
+        # A body this large that the handler ignored is not worth slurping.
+        handler.close_connection = True
+        return
+    while left > 0:
+        chunk = handler.rfile.read(min(65536, left))
+        if not chunk:
+            handler.close_connection = True
+            return
+        left -= len(chunk)
+    handler._testapi_body_read = True
 
 
 def handle(handler, method, path, query):
@@ -2096,10 +2193,12 @@ def handle(handler, method, path, query):
             return _error(handler, 404, "not_found")
         if _q(query, "token") != hub.token:
             return _error(handler, 401, "bad_token")
-        # Every authenticated call may carry the executor's station identity;
-        # that request is the only liveness signal the app has.
-        _note_app_identity(handler, hub, query)
         route = path[len("/api/test/"):].strip("/")
+        # Every authenticated call may carry the executor's station identity.
+        # The dedicated heartbeat route records its own beat as source="app";
+        # skipping the generic hook here avoids counting one beat twice.
+        if not (method == "POST" and route == "stations/heartbeat"):
+            _note_app_identity(handler, hub, query)
         store = hub.store
 
         if method in ("GET", "HEAD"):
@@ -2196,6 +2295,8 @@ def handle(handler, method, path, query):
                 return _create_person(handler, hub)
             if route == "stations":
                 return _create_station(handler, hub)
+            if route == "stations/heartbeat":
+                return _station_heartbeat(handler, hub, query)
             if route == "upload":
                 return _upload(handler, hub, query)
             m = re.fullmatch(r"runs/([^/]+)/result", route)
@@ -2234,7 +2335,14 @@ def handle(handler, method, path, query):
                             return handler._json(dict(
                                 hub.store.drop_case(vid, rid), ok=True, dropped=True))
                         except ValueError as exc:
-                            raise ApiError(400, str(exc))
+                            # 本版新增的用例没有基线来源，只能整条删除
+                            if str(exc) != "drop_added_not_allowed" or \
+                                    int(row.get("version_id") or 0) != vid:
+                                raise ApiError(400, str(exc))
+                            affected = store.affected_versions(rid)
+                            store.delete_case(rid)
+                            return handler._json({"ok": True, "id": rid, "dropped": False,
+                                                  "affected_versions": affected})
                     affected = store.affected_versions(rid)
                     store.delete_case(rid)
                     return handler._json({"ok": True, "id": rid, "dropped": False,
@@ -2331,15 +2439,19 @@ def handle(handler, method, path, query):
                     device = _text(body["device"], 120)
                     if not device:
                         raise ApiError(400, "device_required")
-                    if device not in _known_device_set(hub):
-                        raise ApiError(400, "unknown_device")
+                    current = getter(rid) or {}
+                    if device != (current.get("device") or ""):
+                        _require_bindable_device(hub, device)
                     fields["device"] = device
                 if "agent_id" in body:
                     fields["agent_id"] = _text(body["agent_id"], 120)
                 try:
                     updater(rid, fields)
                 except sqlite3.IntegrityError:
-                    raise ApiError(409, "station_device_exists")
+                    other = hub.store.station_by_device(device) if "device" in fields else {}
+                    raise ApiError(409, "station_device_exists",
+                                   "这台设备已经绑在工位「%s」上了，请先在那个工位「改绑设备」或删除它"
+                                   % ((other or {}).get("name") or ""))
                 return handler._json({"ok": True, "station": getter(rid)})
             m = re.fullmatch(r"assignments/(\d+)", route)
             if m and method == "DELETE":
@@ -2364,3 +2476,10 @@ def handle(handler, method, path, query):
             _error(handler, 500, "internal_error", str(exc))
         except OSError:
             handler.close_connection = True
+    finally:
+        # Successful handlers that ignore the body (heartbeat, cancel, ...)
+        # must not leave bytes behind, or the next keep-alive request on this
+        # socket starts with `{}GET ...` and the server answers 501.
+        if (not handler._testapi_body_read and not handler.close_connection
+                and _has_unread_body(handler, method)):
+            _drop_body(handler)

@@ -23,7 +23,6 @@ import android.os.Looper
 import android.util.Size
 import android.view.Gravity
 import android.view.PixelCopy
-import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -80,9 +79,6 @@ class PreviewActivity : Activity() {
 
     /** 成片方向（顺时针角度），录制端用它写成片元数据。 */
     private var relativeRotation = 0
-
-    private var sensorOrientation = -1
-    private var facingBack = true
 
     @Volatile
     private var opening = false
@@ -472,10 +468,6 @@ class PreviewActivity : Activity() {
             val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val size = choosePreviewSize(map)
             previewSize = size
-            sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-            facingBack =
-                characteristics.get(CameraCharacteristics.LENS_FACING) !=
-                    CameraCharacteristics.LENS_FACING_FRONT
             if (bufferSize != size) {
                 bufferSize = size
                 surfaceView.holder.setFixedSize(size.width, size.height)
@@ -681,27 +673,14 @@ class PreviewActivity : Activity() {
     }
 
     /**
-     * 成片方向：取景界面固定横屏，屏幕横放时相机横着出图，成片天然正向；
-     * 反向横屏（手机倒装在支架上）则写成 180°。
+     * 成片方向：取景界面固定横屏、相机横着出图，成片天然正向（0°）；
+     * 反向横屏（手机倒装在支架上）才写成 180°。
+     *
+     * 这里不看屏幕旋转：手机平放在支架上时系统始终认为界面是竖屏，
+     * 按屏幕方向推算会把横拍的片子写成竖的（播放器里画面转 90°）。
      */
-    private fun recordingRotation(): Int {
-        if (sensorOrientation < 0) return 0
-        val degrees = displayRotationDegrees()
-        return if (facingBack) {
-            ((sensorOrientation - degrees) % 360 + 360) % 360
-        } else {
-            (sensorOrientation + degrees) % 360
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun displayRotationDegrees(): Int =
-        when (windowManager.defaultDisplay.rotation) {
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
-        }
+    private fun recordingRotation(): Int =
+        if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE) 180 else 0
 
     /** 优先 16:9（与录制的 1280x720 一致），其次取最接近 1280 宽的一档。 */
     private fun choosePreviewSize(map: StreamConfigurationMap?): Size {

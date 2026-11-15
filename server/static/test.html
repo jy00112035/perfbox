@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfBox · 测试用例</title>
-<link rel="stylesheet" href="/style.css?v=20261115-7">
+<link rel="stylesheet" href="/style.css?v=20261115-11">
 <style>
   .split { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 14px; }
   .split > .panel { margin: 0; }
@@ -40,6 +40,8 @@
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
   .modal-actions .btn { min-width: 88px; }
   .row-actions { display: flex; gap: 10px; white-space: nowrap; }
+  .rebind-select { max-width: 190px; padding: 4px 6px; border: 1px solid #d8e0ea;
+    border-radius: 6px; background: #fff; color: #1e293b; font-size: 12px; }
   .op-link { border: 0; background: none; padding: 0; color: #2563eb; font: inherit;
     cursor: pointer; }
   .op-link:hover { text-decoration: underline; }
@@ -311,9 +313,22 @@
 
   <!-- 用例 -->
   <section class="sheet" id="sheet-cases">
+    <div class="cases-layout">
+      <aside class="scope-tree-panel">
+        <div class="tree-head">
+          <span>项目与版本</span>
+          <button class="op-link" id="tree-refresh">刷新</button>
+        </div>
+        <div class="tree-body" id="scope-tree"></div>
+        <div class="tree-foot" id="tree-foot"></div>
+      </aside>
+
+      <div class="cases-main">
     <div class="scope-bar">
-      <label class="field compact"><span>项目</span><select id="case-project"></select></label>
-      <label class="field compact"><span>版本</span><select id="case-version"></select></label>
+      <div hidden>
+        <select id="case-project"></select>
+        <select id="case-version"></select>
+      </div>
       <span class="scope-now" id="scope-now">你现在在：—</span>
       <button class="btn" id="scope-manage">管理项目与版本</button>
     </div>
@@ -354,6 +369,8 @@
           </tr></thead>
           <tbody id="case-rows"></tbody>
         </table>
+      </div>
+    </div>
       </div>
     </div>
   </section>
@@ -706,6 +723,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261115-7"></script>
+<script src="/test.js?v=20261115-11"></script>
 </body>
 </html>

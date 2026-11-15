@@ -4,8 +4,10 @@
     python tools/make_bundle.py
 
 Output: dist/executor/  -- copy this whole folder to every Windows executor PC.
-The bundle uses the LAN IP of the machine running this script as the server
-address; override it with PERFBOX_SERVER on the executor PC if it changes.
+The bundle keeps the server address already present in
+dist/executor/agent/config.json, so rebuilding never points executors at this
+machine's LAN IP by accident; only a first build (no old bundle) guesses it.
+Override with PERFBOX_SERVER on the executor PC if it changes.
 """
 
 import json
@@ -29,6 +31,7 @@ FILES = [
     "agent/spool.py",
     "agent/apk_label.py",
     "agent/logprobe.py",
+    "agent/crashkit.py",
     "agent/update.py",
 ]
 
@@ -292,7 +295,8 @@ README = r"""PerfBox 执行机部署包
    - 顶部大圆点是状态：灰=未启动，绿=已连接正在采集，红=断开重连中。
    - 在「服务端配置」里填服务端 IP、端口、token 三项（也可以整段粘贴
      ws://192.168.20.192:8765/ws?role=agent&token=perfbox 后按回车自动拆分）。
-   - 「被测设备」留空 = 自动选 adb 第一台；WiFi 盒子填 192.168.20.91:5555。
+   - 「被测设备」USB 直连就留空（自动选 adb 第一台，也就是列表里 state=device 的那台）；
+     盒子走 WiFi 才填 192.168.20.91:5555。留空会把残留的旧盒子地址一并清掉。
    - 先点「测试连接」，三项全绿再点「启动采集」。配置会自动存进 agent/config.json。
    - 「打开看板」直接在本机浏览器打开该 Server 的看板页面。
 3. 窗口状态变成「已连接 · 正在采集」即成功；下方日志出现
@@ -304,8 +308,9 @@ README = r"""PerfBox 执行机部署包
 配置文件（一般用界面就行，不必手改）
 ------------------------------------
    server        ws://<服务端IP>:8765/ws?role=agent&token=perfbox
-   device        被测设备序列号或 <盒子IP>:5555，留空自动
-   adb_connect   非空时启动先执行 adb connect（WiFi 盒子）
+   device        被测设备：USB 直连留空（自动选第一台），或填 <盒子IP>:5555
+   adb_connect   界面会跟着 device 自动同步，不用手填；WiFi 地址连不上只会降级
+                 去用 USB 设备，不会让采集直接退出
    adb_path      默认 "adb"，会优先用包内 bin\adb.exe；填绝对路径则强制用指定的 adb
    package 留空 + auto_package=true = 自动跟随前台应用；锁死某游戏就填包名并设 false
    多台执行机请用不同的 PERFBOX_AGENT_ID（start.bat 默认取 %COMPUTERNAME%）
@@ -385,7 +390,8 @@ DEPLOY_PROMPT = r"""# 交给执行机 AI 助手的部署指令
    - adb FAIL → 执行 `bin\adb.exe connect <盒子IP>:5555`，再 `bin\adb.exe devices`，状态必须是 `device`
 4. **核对配置** `agent\config.json`：
    - `server` = `__SERVER_URL__`（**绝不要**写 127.0.0.1，那指的是本机自己）
-   - `adb_connect` 与 `device` 都填 `<盒子IP>:5555`
+   - `device` 填 `<盒子IP>:5555`（WiFi 盒子）或留空（USB 直连自动选设备）
+   - `adb_connect` 由界面自动同步，不用手改；里面残留的旧地址留空保存后会被清掉
    - `auto_package` 保持 `true`（自动跟随前台游戏，并随包名重新解析 FPS 渲染层）
 5. **启动**（二选一）：
    - 有人值守：双击 `start.bat` → 窗口里点「测试连接」→「启动采集」
@@ -432,7 +438,40 @@ def find_adb():
     return None
 
 
+def keep_server():
+    """Reuse the server address already in the bundle instead of guessing.
+
+    The bundle is built on the server PC, but the address written into it has
+    to stay whatever the executors were told to connect to -- the LAN IP found
+    here is at best a first-build guess.
+    """
+    try:
+        old = json.loads((OUT / "agent" / "config.json").read_text(encoding="utf-8"))
+        server = str(old.get("server") or "").strip()
+        if server:
+            return server
+    except (OSError, ValueError):
+        pass
+    return CONFIG["server"].format(ip=lan_ip())
+
+
+def missing_py():
+    """Every .py the server's auto-update ships must be listed in FILES, or a
+    hand-copied bundle silently keeps an old copy of that module."""
+    listed = set(FILES)
+    on_disk = {"%s/%s" % (folder, p.name)
+               for folder in ("agent", "common")
+               for p in (ROOT / folder).glob("*.py")}
+    return sorted(on_disk - listed)
+
+
 def main():
+    missing = missing_py()
+    if missing:
+        print("ERROR FILES does not cover these .py files: %s" % ", ".join(missing))
+        print("      the server ships them via auto-update; add them and re-run.")
+        return 1
+    server = keep_server()
     if OUT.exists():
         shutil.rmtree(OUT)
     (OUT / "agent").mkdir(parents=True, exist_ok=True)
@@ -440,7 +479,7 @@ def main():
     for rel in FILES:
         shutil.copy2(ROOT / rel, OUT / rel)
     cfg = dict(CONFIG)
-    cfg["server"] = cfg["server"].format(ip=lan_ip())
+    cfg["server"] = server
     (OUT / "agent" / "config.json").write_text(
         json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     # cmd.exe is happiest with CRLF .bat files; LF-only sometimes breaks

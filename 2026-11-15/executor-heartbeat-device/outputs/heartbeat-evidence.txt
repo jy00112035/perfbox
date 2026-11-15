@@ -1,0 +1,49 @@
+执行端工位心跳真机验证证据
+==============================
+
+设备：HUAWEI LYA-AL00（Android，USB 连接，序列号 3EP7N18B16035382）
+APK：apps/executor-app/app/build/outputs/apk/debug/app-debug.apk
+版本：versionName 0.3.1 / versionCode 301（debug 测试包）
+服务端：http://192.168.1.67:8765（正式服务），工位 id=1 联调工位 1 号，人员 id=1 联调张伟
+
+1) 在线时（GET /api/test/connections?token=perfbox，2026-11-15 21:19:09 左右）
+{
+  "station_id": 1,
+  "name": "联调工位 1 号",
+  "app": {
+    "online": true,
+    "ago_s": 0,
+    "person_id": 1,
+    "person_name": "联调张伟",
+    "beat_source": "app",     <- 心跳来源：App 主动上报
+    "beat_count": 81
+  }
+}
+
+2) 关闭 App 后（adb shell am force-stop，21:19:32 关闭；21:20:42 复查）
+{
+  "app": {
+    "online": false,
+    "ago_s": 88,              <- 超过 60 秒心跳超时
+    "person_name": "联调张伟",
+    "beat_source": "app",     <- 保留最后一次上报来源
+    "beat_count": 81          <- 心跳计数停在 81，未再增长
+  }
+}
+
+3) 服务端请求日志（tmp/perfbox-8765.err.log）统计
+- POST /api/test/stations/heartbeat 200：41 次
+- GET  /api/test/bootstrap 200：77 次
+- 501 Unsupported method ('{}GET')：40 次
+
+4) 顺带发现的异常（未修改服务端代码，仅记录）
+日志里有 40 次请求行变成了 "{}GET /api/test/bootstrap?...” 并返回 501：
+
+[http] code 501, message Unsupported method ('{}GET')
+[http] "{}GET /api/test/bootstrap?token=perfbox HTTP/1.1" 501 -
+
+现象对应 App 顶部状态行每隔一两轮就显示「服务器断开」。
+推测原因：服务端 server/app.py 使用 HTTP/1.1 长连接，而新增的
+server/testapi.py::_station_heartbeat 没有读取 POST 请求体；
+App 心跳 POST 的 2 字节请求体 "{}" 留在连接里，被下一次 GET 当成
+请求方法开头，导致 501。心跳本身每次都是 200，未受影响。

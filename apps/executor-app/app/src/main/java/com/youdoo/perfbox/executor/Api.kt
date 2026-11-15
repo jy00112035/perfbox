@@ -46,6 +46,19 @@ object Api {
     fun postJson(ctx: Context, path: String, body: JSONObject, retries: Int): JSONObject =
         request(ctx, "POST", path, emptyMap(), body, retries)
 
+    /**
+     * 工位心跳：服务端只按 `station_heartbeats` 里最后一次心跳判定「执行 App 在线」，
+     * 不再靠「多久前有过接口请求」推测。没选工位（0）不发；失败静默，下一轮自动重试。
+     */
+    fun heartbeat(ctx: Context) {
+        if (Config.stationId(ctx) <= 0) return
+        try {
+            postJson(ctx, "/api/test/stations/heartbeat", JSONObject(), retries = 0)
+        } catch (e: Exception) {
+            // 心跳失败不打扰测试员，灯会在下一次成功时自己变绿
+        }
+    }
+
     private fun request(
         ctx: Context,
         method: String,

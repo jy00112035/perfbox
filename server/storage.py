@@ -69,6 +69,19 @@ CREATE TABLE IF NOT EXISTS stations (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_stations_device ON stations(device);
 
+-- 工位心跳：在线状态的唯一依据。每台工位一行（最近一次心跳 + 计数），
+-- 由执行 App 主动上报；旧版 App 的带身份请求以 source='request' 兼容记录。
+CREATE TABLE IF NOT EXISTS station_heartbeats (
+    station_id INTEGER PRIMARY KEY,
+    last_beat REAL NOT NULL DEFAULT 0,
+    first_beat REAL NOT NULL DEFAULT 0,
+    beat_count INTEGER NOT NULL DEFAULT 0,
+    source TEXT DEFAULT '',
+    device TEXT DEFAULT '',
+    person_id INTEGER DEFAULT 0,
+    updated_at REAL DEFAULT 0
+);
+
 -- 录制机：独立于工位。station_id=0 表示未绑工位、可跨工位使用。
 CREATE TABLE IF NOT EXISTS recorders (
     uid TEXT PRIMARY KEY,
@@ -317,6 +330,7 @@ class Store:
             self._ensure_column("runs", "recorder_name", "TEXT DEFAULT ''")
             self._ensure_column("runs", "rerun_of", "TEXT DEFAULT ''")
             self.db.executescript(POST_MIGRATION_INDEXES)
+            self._seed_station_heartbeats()
             self.db.commit()
         self.ensure_seed_project()
         # A run left "running" across a server restart would lock its station
@@ -328,6 +342,21 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}
         if column not in cols:
             self.db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
+
+    def _seed_station_heartbeats(self):
+        """Backfill old `stations.app_seen` into the heartbeat table once.
+
+        Older DBs had no heartbeat record, only the last request time. Turning
+        it into a `source='legacy'` beat keeps the 'how long ago' display
+        working after the upgrade; existing rows are never overwritten.
+        Caller must hold self.lock.
+        """
+        self.db.execute(
+            "INSERT OR IGNORE INTO station_heartbeats"
+            "(station_id,last_beat,first_beat,beat_count,source,device,"
+            "person_id,updated_at) "
+            "SELECT id,app_seen,app_seen,0,'legacy',device,"
+            "COALESCE(app_person_id,0),app_seen FROM stations WHERE app_seen>0")
 
     # ---- test platform: projects / versions (P1) ---------------------------
     def ensure_seed_project(self):
@@ -833,9 +862,12 @@ class Store:
         with self.lock:
             rows = self.db.execute(
                 "SELECT * FROM cases WHERE COALESCE(version_id,0) IN (0,?) "
-                "AND id NOT IN (SELECT baseline_case_id FROM version_pull_items "
-                " WHERE version_id=?) ORDER BY id",
-                (int(base_id), int(version_id))).fetchall()
+                "AND (id NOT IN (SELECT baseline_case_id FROM version_pull_items "
+                " WHERE version_id=?) "
+                " OR id IN (SELECT baseline_case_id FROM version_case_changes "
+                " WHERE version_id=? AND op='drop' AND baseline_case_id<>0)) "
+                "ORDER BY id",
+                (int(base_id), int(version_id), int(version_id))).fetchall()
         items = []
         for row in rows:
             item = dict(row)
@@ -878,7 +910,7 @@ class Store:
             added, modified, dropped = [], [], []
             for ch in changes:
                 if ch["op"] == "add":
-                    row = self.db.execute("SELECT * FROM cases WHERE id=?",
+                    row = self.db.execute("SELECT * FROM cases WHERE id=? AND enabled=1",
                                           (ch["case_id"],)).fetchone()
                     if row:
                         added.append(self._case_out_fields(dict(row)))
@@ -1238,6 +1270,47 @@ class Store:
                 "SELECT id, app_person_id FROM stations").fetchall()
         return {r["id"]: int(r["app_person_id"] or 0) for r in rows}
 
+    # ---- test platform: station heartbeats ---------------------------------
+    def station_heartbeats(self):
+        """station id -> heartbeat row. This table alone decides app liveness."""
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM station_heartbeats").fetchall()
+        return {int(r["station_id"]): dict(r) for r in rows}
+
+    def station_heartbeat(self, station_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM station_heartbeats WHERE station_id=?",
+                (int(station_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def note_station_heartbeat(self, station_id, ts, source="app", device="",
+                               person_id=0):
+        """Upsert one beat. The row is the persisted evidence online is read from."""
+        sid = int(station_id)
+        ts = float(ts)
+        source = str(source or "")[:20]
+        device = str(device or "")[:120]
+        pid = int(person_id or 0)
+        with self.lock:
+            row = self.db.execute(
+                "SELECT last_beat FROM station_heartbeats WHERE station_id=?",
+                (sid,)).fetchone()
+            if row:
+                self.db.execute(
+                    "UPDATE station_heartbeats SET last_beat=?, "
+                    "beat_count=beat_count+1, source=?, device=?, person_id=?, "
+                    "updated_at=? WHERE station_id=?",
+                    (max(float(row["last_beat"] or 0), ts), source, device, pid,
+                     ts, sid))
+            else:
+                self.db.execute(
+                    "INSERT INTO station_heartbeats(station_id,last_beat,"
+                    "first_beat,beat_count,source,device,person_id,updated_at) "
+                    "VALUES(?,?,?,1,?,?,?,?)",
+                    (sid, ts, ts, source, device, pid, ts))
+            self.db.commit()
+
     # ---- test platform: recorders ------------------------------------------
     def upsert_recorder(self, uid, name="", model="", station_id=0,
                         station_name="", device="", version="",
@@ -1347,6 +1420,8 @@ class Store:
             if used:
                 return False
             cur = self.db.execute("DELETE FROM stations WHERE id=?", (sid,))
+            self.db.execute("DELETE FROM station_heartbeats WHERE station_id=?",
+                            (sid,))
             self.db.commit()
             return cur.rowcount > 0
 
@@ -1356,6 +1431,26 @@ class Store:
             rows = self.db.execute("SELECT DISTINCT device FROM sessions "
                                    "WHERE device<>'' ORDER BY device").fetchall()
         return [r["device"] for r in rows]
+
+    def recent_device_seen(self, since):
+        """device -> last time it showed up in a session or a run (>= since).
+
+        Used to keep the station device picker honest: a device that only
+        exists in long-past history (an old Wi-Fi adb address, a machine that
+        was retired) must not be offered for binding. History itself is never
+        deleted, only filtered out of the picker.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT device, MAX(ts) AS last_ts FROM ("
+                " SELECT device, COALESCE(updated_at, started_at, 0) AS ts"
+                "   FROM sessions WHERE device<>''"
+                " UNION ALL"
+                " SELECT device, COALESCE(ended_at, started_at, created_at, 0) AS ts"
+                "   FROM runs WHERE device<>''"
+                ") WHERE ts>=? GROUP BY device ORDER BY device",
+                (float(since),)).fetchall()
+        return {r["device"]: float(r["last_ts"] or 0) for r in rows}
 
     # ---- test platform: cases ----------------------------------------------
     def list_cases(self, suite="", q="", enabled=None, limit=200, offset=0,

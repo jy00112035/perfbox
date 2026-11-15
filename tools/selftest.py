@@ -10,6 +10,7 @@ control commands and spool acknowledgement. No adb or real device required.
 
 import collections
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -1099,6 +1100,110 @@ def main():
               and row_c2.get("app", {}).get("never") is False,
               "app=%s" % (row_c2.get("app"),))
 
+        # --- 工位心跳：独立落库，在线只看这条记录 ---------------------------
+        check("connections: old app request becomes a compatible heartbeat",
+              (row_c2.get("app") or {}).get("beat_source") == "request"
+              and ((row_c2.get("app") or {}).get("beat_count") or 0) >= 1,
+              "app=%s" % (row_c2.get("app"),))
+        st_hb, _, body_hb = api(
+            "POST", "/api/test/stations/heartbeat",
+            headers={"X-PerfBox-Station": str(station_id)})
+        hb = json.loads(body_hb)
+        check("heartbeat: dedicated app beat is accepted and counted",
+              st_hb == 200 and hb.get("ok") is True
+              and hb.get("station_id") == station_id
+              and hb.get("source") == "app"
+              and (hb.get("beat_count") or 0) >= 2
+              and hb.get("online_seconds") == 60,
+              "status=%s body=%s" % (st_hb, body_hb[:200]))
+        _, row_hb = conn_row(station_id)
+        app_hb = row_hb.get("app") or {}
+        check("connections: app light follows the stored heartbeat",
+              app_hb.get("online") is True
+              and app_hb.get("beat_source") == "app"
+              and (app_hb.get("beat_count") or 0) >= 2,
+              "app=%s" % (app_hb,))
+        hb_conn = sqlite3.connect(str(db))
+        try:
+            hbrow = hb_conn.execute(
+                "SELECT last_beat,source,beat_count FROM station_heartbeats "
+                "WHERE station_id=?", (station_id,)).fetchone()
+            app_seen_row = hb_conn.execute(
+                "SELECT app_seen FROM stations WHERE id=?",
+                (station_id,)).fetchone()
+        finally:
+            hb_conn.close()
+        check("heartbeat: persisted in its own table, not inferred",
+              bool(hbrow) and (hbrow[0] or 0) > 0 and hbrow[1] == "app"
+              and (hbrow[2] or 0) >= 2,
+              "row=%s" % (hbrow,))
+        check("heartbeat: legacy stations.app_seen column keeps working",
+              bool(app_seen_row) and (app_seen_row[0] or 0) > 0,
+              "app_seen=%s" % (app_seen_row,))
+        check("heartbeat: rules advertise the heartbeat basis",
+              (data_c1.get("rules") or {}).get("app_basis") == "heartbeat"
+              and (data_c1.get("rules") or {}).get("app_heartbeat_path")
+              == "/api/test/stations/heartbeat",
+              "rules=%s" % (data_c1.get("rules"),))
+        st_nb, _, body_nb = api("POST", "/api/test/stations/heartbeat")
+        check("heartbeat: no station identity is rejected",
+              st_nb == 400
+              and json.loads(body_nb).get("error") == "station_required",
+              "status=%s body=%s" % (st_nb, body_nb[:120]))
+        st_ub, _, body_ub = api(
+            "POST", "/api/test/stations/heartbeat?station_id=999999")
+        check("heartbeat: unknown station is rejected",
+              st_ub == 404
+              and json.loads(body_ub).get("error") == "station_not_found",
+              "status=%s body=%s" % (st_ub, body_ub[:120]))
+        # 长连接复现：心跳的 `{}` 体若没被读掉，下一行会变成 `{}GET ...` 而 501。
+        parts = urllib.parse.urlsplit(BASE)
+        ka = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+        ka_statuses = []
+        ka_error = ""
+        try:
+            token_q = "?token=" + urllib.parse.quote(TOKEN)
+            for _ in range(3):
+                ka.request("POST", "/api/test/stations/heartbeat" + token_q,
+                           body=b"{}",
+                           headers={"Content-Type": "application/json",
+                                    "X-PerfBox-Station": str(station_id)})
+                resp = ka.getresponse()
+                resp.read()
+                ka_statuses.append(resp.status)
+                ka.request("GET", "/api/test/bootstrap" + token_q)
+                resp = ka.getresponse()
+                resp.read()
+                ka_statuses.append(resp.status)
+        except Exception as exc:  # noqa: BLE001 - the break itself is the signal
+            ka_error = "%s: %s" % (type(exc).__name__, exc)
+        finally:
+            ka.close()
+        check("heartbeat: keep-alive stays in sync after repeated beats",
+              not ka_error and ka_statuses == [200] * 6,
+              "statuses=%s error=%s" % (ka_statuses, ka_error))
+        # 同一条长连接上，任何“handler 不关心 body”的 POST 都不能留下字节。
+        ka2 = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+        ka2_statuses = []
+        ka2_error = ""
+        try:
+            ka2.request("POST", "/api/test/no-such-route" + token_q, body=b"{}",
+                        headers={"Content-Type": "application/json"})
+            resp = ka2.getresponse()
+            resp.read()
+            ka2_statuses.append(resp.status)
+            ka2.request("GET", "/api/test/bootstrap" + token_q)
+            resp = ka2.getresponse()
+            resp.read()
+            ka2_statuses.append(resp.status)
+        except Exception as exc:  # noqa: BLE001 - the break itself is the signal
+            ka2_error = "%s: %s" % (type(exc).__name__, exc)
+        finally:
+            ka2.close()
+        check("http: ignored POST body does not desync the next request",
+              not ka2_error and ka2_statuses == [404, 200],
+              "statuses=%s error=%s" % (ka2_statuses, ka2_error))
+
         # --- 执行 App 人员：存 id、显示时按人员表取名，换人即更新 -------------
         st_pa, _, body_pa = api("POST", "/api/test/persons",
                                 {"name": "自测在用员-" + tag})
@@ -1487,6 +1592,12 @@ def main():
         time.sleep(3.0)
         server = start_server()
         check("server restart", wait_health())
+        _, row_rs = conn_row(station_id)
+        app_rs = row_rs.get("app") or {}
+        check("heartbeat: survives a server restart (persisted, not memory-only)",
+              app_rs.get("never") is False and bool(app_rs.get("last_seen"))
+              and app_rs.get("beat_source") != "",
+              "app=%s" % (app_rs,))
         time.sleep(4.0)
         with urllib.request.urlopen(BASE + "/api/csv?session=" + sid, timeout=3) as resp:
             after_rows = len(resp.read().decode("utf-8-sig").strip().splitlines())
@@ -1620,6 +1731,79 @@ def main():
             "app": "executor", "code": 10200, "event": "install_failed",
             "detail": "selftest"})
         check("app report accepted and non-blocking", st_rep == 202)
+
+        # ---- station rebinding + honest lamp text --------------------------
+        # 三项一起回归：工位改绑、设备下拉只列“有用”的设备、灯文案能说清
+        # “绑的是哪台、现在在线的是哪台”。
+        st_pick, _, body_pick = api("GET", "/api/test/stations")
+        pick = json.loads(body_pick)
+        pick_ids = [d["device"] for d in pick.get("devices") or []]
+        online_ids = pick.get("online_devices") or []
+        stations_now = pick.get("stations") or []
+        selftest_station = next((s for s in stations_now
+                                 if s.get("name") == "自测工位-" + tag), {})
+        bound = selftest_station.get("device", "")
+        used = {s.get("device") for s in stations_now}
+        spare = next((d for d in online_ids if d not in used and d != bound), "")
+        check("station picker lists live devices and reports online_devices",
+              set(online_ids) <= set(pick_ids) and bound in pick_ids and bool(spare),
+              "online=%s picker=%s bound=%s spare=%s" %
+              (online_ids, pick_ids, bound, spare))
+
+        stale = "192.168.20.91:5555"
+        conn = sqlite3.connect(str(db), timeout=10)
+        conn.execute(
+            "INSERT OR REPLACE INTO sessions(id,device,pkg,agent,started_at,updated_at,"
+            "ended_at) VALUES('selftest-stale',?,'com.example.game','old-agent',?,?,?)",
+            (stale, time.time() - 120 * 86400, time.time() - 120 * 86400,
+             time.time() - 120 * 86400))
+        conn.commit()
+        conn.close()
+        _, _, body_after = api("GET", "/api/test/stations")
+        pick_after = [d["device"] for d in json.loads(body_after).get("devices") or []]
+        st_stale, _, stale_body = api("PUT", "/api/test/stations/%s"
+                                      % selftest_station.get("id"), {"device": stale})
+        check("long-dead devices stay in history but leave the picker and cannot be bound",
+              stale not in pick_after and st_stale == 400
+              and json.loads(stale_body).get("error") == "device_offline"
+              and "旧设备" in (json.loads(stale_body).get("message") or ""),
+              "picker=%s status=%s body=%s" % (pick_after, st_stale, stale_body))
+
+        st_unknown, _, unknown_body = api("PUT", "/api/test/stations/%s"
+                                          % selftest_station.get("id"),
+                                          {"device": "MOCK-NOT-THERE"})
+        check("unknown device gets a readable refusal",
+              st_unknown == 400
+              and json.loads(unknown_body).get("error") == "unknown_device"
+              and "没见过" in (json.loads(unknown_body).get("message") or ""),
+              "status=%s body=%s" % (st_unknown, unknown_body))
+
+        st_rb, _, rb_body = api("PUT", "/api/test/stations/%s"
+                                % selftest_station.get("id"), {"device": spare})
+        rb_station = json.loads(rb_body).get("station") or {}
+        _, _, body_rows = api("GET", "/api/test/stations")
+        rb_row = next((s for s in json.loads(body_rows)["stations"]
+                       if s.get("id") == selftest_station.get("id")), {})
+        st_dup, _, dup_body = api("POST", "/api/test/stations",
+                                  {"name": "重复设备-" + tag, "device": spare})
+        check("rebind takes effect at once and duplicate binding explains itself",
+              st_rb == 200 and rb_station.get("device") == spare
+              and rb_row.get("device") == spare and rb_row.get("agent_online") is True
+              and st_dup == 409
+              and json.loads(dup_body).get("error") == "station_device_exists"
+              and "自测工位-" + tag in (json.loads(dup_body).get("message") or ""),
+              "rebind=%s row=%s dup=%s body=%s" % (st_rb, rb_row, st_dup, dup_body))
+
+        _, _, home_body = api("GET", "/api/test/home")
+        home = json.loads(home_body)
+        home_row = next((s for s in home.get("stations") or []
+                         if s.get("station_id") == selftest_station.get("id")), {})
+        check("home exposes bound device and online_devices for the lamp wording",
+              home_row.get("device") == spare
+              and (home_row.get("agent") or {}).get("online") is True
+              and spare in (home.get("online_devices") or []),
+              "row=%s online=%s" % (home_row.get("device"), home.get("online_devices")))
+        api("PUT", "/api/test/stations/%s" % selftest_station.get("id"), {"device": bound})
 
         # ---- P1 cleanup tool: cases/assignments/runs only -------------------
         rdb = Store(str(tmp / "reset.db"))

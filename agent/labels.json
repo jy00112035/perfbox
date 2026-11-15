@@ -7,7 +7,8 @@
     "com.youdoo.lobby": "大厅",
     "com.youdoo.yd1071": "太空沙狐球-Demo",
     "com.android.tv.settings": "設定",
-    "com.youdoo.yms": "LobbyYms"
+    "com.youdoo.yms": "LobbyYms",
+    "com.youdoo.perfbox.executor": "PerfBox 执行"
   },
   "overrides": {}
 }

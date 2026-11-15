@@ -58,27 +58,70 @@ def resolve_adb(raw):
     return text
 
 
+ADB_CONNECT_TIMEOUT = 6
+
+
+def _is_network_addr(addr):
+    """192.168.20.91:5555 -> True; a USB serial like 3EP7N18B16035382 -> False."""
+    head = addr.split(":")[0]
+    return ":" in addr and head.replace(".", "").isdigit()
+
+
+def _adb_connect(adb, addr):
+    """Best-effort adb connect. Returns True only when adb reports success.
+
+    A hung connect must never look like "the program does nothing": it is
+    capped at ADB_CONNECT_TIMEOUT seconds and the raw adb answer is printed.
+    """
+    print("[adb] connect %s" % addr)
+    try:
+        result = subprocess.run([adb, "connect", addr], capture_output=True,
+                                text=True, timeout=ADB_CONNECT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print("[adb] connect %s timed out after %ds" % (addr, ADB_CONNECT_TIMEOUT))
+        return False
+    text = ((result.stdout or "") + (result.stderr or "")).strip()
+    print("[adb] connect %s -> %s" % (addr, text or "(no output)"))
+    return "connected to" in text.lower()
+
+
+def _first_adb_device(adb):
+    result = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=15)
+    for line in (result.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            return parts[0]
+    return ""
+
+
 def resolve_device(adb, cfg):
+    """Pick the device to collect from.
+
+    'device' (the 被测设备 box) is authoritative; a USB serial there is used
+    as-is and never sent to 'adb connect'. A WiFi address that cannot be
+    reached only degrades: a USB-attached device is used instead of dying at
+    startup, and the reason stays in the log.
+    """
     target = str(cfg.get("device", "")).strip()
     connect = str(cfg.get("adb_connect", "")).strip()
-    if connect:
-        print("[adb] connect %s" % connect)
-        subprocess.run([adb, "connect", connect], capture_output=True, timeout=15)
-        if not target:
-            target = connect
-    if not target:
-        result = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=15)
-        for line in (result.stdout or "").splitlines()[1:]:
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == "device":
-                target = parts[0]
-                break
-    if not target:
-        raise RuntimeError("no adb device; set 'device' or 'adb_connect' in config.json")
-    head = target.split(":")[0]
-    if ":" in target and head.replace(".", "").isdigit():
-        subprocess.run([adb, "connect", target], capture_output=True, timeout=15)
-    return target
+    if connect and not _is_network_addr(connect):
+        connect = ""  # a USB serial is not an adb connect target
+    wanted = target or connect
+    if wanted and _is_network_addr(wanted):
+        if _adb_connect(adb, wanted):
+            return wanted
+        print("[adb] %s unreachable, falling back to a locally attached device" % wanted)
+    elif wanted:
+        return wanted
+    fallback = _first_adb_device(adb)
+    if not fallback:
+        raise RuntimeError(
+            ("no usable adb device: %s unreachable and no USB device attached" % wanted)
+            if wanted else
+            "no adb device; plug in USB or set 'device' in config.json")
+    if wanted:
+        print("[adb] using attached device %s instead of %s" % (fallback, wanted))
+    return fallback
 
 
 class Agent:

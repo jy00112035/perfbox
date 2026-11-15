@@ -9,6 +9,7 @@ import android.util.Log
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraCaptureSession
@@ -27,8 +28,6 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
-import android.view.Surface
-import android.view.WindowManager
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -427,11 +426,8 @@ class RecorderService : Service() {
         try {
             val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
             val cameraId = chooseCamera(manager)
-            val characteristics = manager.getCameraCharacteristics(cameraId)
-            val sensorOrientation =
-                characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-            val hint = recordingOrientation(sensorOrientation)
-            Log.i(TAG, "record orientation: sensor=$sensorOrientation display=${displayRotationDegrees()} hint=$hint")
+            val hint = recordingOrientation()
+            Log.i(TAG, "record orientation: hint=$hint")
             val pair = buildRecorder(target, 0, hint)
             if (stopping || runId != target) {
                 // 起录过程中已经收到停止/取消，直接丢弃刚建好的编码器
@@ -527,31 +523,27 @@ class RecorderService : Service() {
     }
 
     /**
-     * 建 MediaRecorder：720p/2.5 Mbps/30 fps/AAC 128 kbps；
-     * 设备不接受时按设计降级到 640x480 再试一次。
+     * 成片方向：手机在支架上横放，相机本身就横着出图，成片不需要旋转（0°）；
+     * 只有把取景界面翻成反向横屏（手机倒装）时才是 180°。
+     *
+     * 不能按屏幕旋转去推算：支架上的手机是平放的，系统一直以为界面是竖屏，
+     * 照屏幕方向算会把横拍的片子写成竖的，播放器里就成了转向 90° 的画面。
      */
-    /**
-     * 成片方向：优先沿用取景界面实际的画面旋转角度，保证「取景框看到什么，成片就是什么」；
-     * 取景界面没开过时，按当前屏幕旋转和传感器方向推算。
-     */
-    private fun recordingOrientation(sensorOrientation: Int): Int {
+    private fun recordingOrientation(): Int {
         val fromPreview = PreviewBridge.rotation
         if (fromPreview >= 0) return fromPreview
-        // 取景界面没开过时按同样的规则推算：成片角度 = 传感器角度 − 屏幕角度（后摄）。
-        return ((sensorOrientation - displayRotationDegrees()) % 360 + 360) % 360
-    }
-
-    @Suppress("DEPRECATION")
-    private fun displayRotationDegrees(): Int {
-        val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        return when (windowManager.defaultDisplay.rotation) {
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
+        // 取景界面没开过时按挂载方式推算：正常横放就是正向，翻成反向横屏才转 180°。
+        return if (config.previewOrientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE) {
+            180
+        } else {
+            0
         }
     }
 
+    /**
+     * 建 MediaRecorder：720p/2.5 Mbps/30 fps/AAC 128 kbps；
+     * 设备不接受时按设计降级到 640x480 再试一次。
+     */
     private fun buildRecorder(
         target: String,
         seg: Int,

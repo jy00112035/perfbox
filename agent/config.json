@@ -1,9 +1,9 @@
 {
-  "server": "ws://192.168.20.192:8765/ws?role=agent&token=perfbox",
+  "server": "ws://192.168.1.67:8765/ws?role=agent&token=perfbox",
   "agent_id": "",
   "adb_path": "adb",
-  "adb_connect": "192.168.20.91:5555",
-  "device": "192.168.20.91:5555",
+  "adb_connect": "",
+  "device": "",
   "package": "",
   "auto_package": true,
   "layer": "",

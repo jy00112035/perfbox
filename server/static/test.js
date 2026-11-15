@@ -14,6 +14,7 @@
     versionDiff: null, importDigest: "",
     conn: null, connOpen: "",
     home: null, homeFilter: "", homeStation: null,
+    onlineDevices: [], rebind: null,
     assign: {
       projectId: 0, versionId: 0, nodes: new Set(), type: '',
       page: 1, pageSize: 50, total: 0, rows: [], ids: [],
@@ -78,6 +79,7 @@
     state.persons = data.persons || [];
     state.stations = data.stations || [];
     state.devices = data.devices || [];
+    state.onlineDevices = data.online_devices || [];
     state.projects = data.projects || [];
     state.versions = data.versions || [];
     fillScopeSelects();
@@ -130,6 +132,386 @@
       ? (version.kind === 'baseline' ? '基线（标准用例）' : version.name) : '无版本';
     $('scope-now').innerHTML = '你现在在：<strong>' + esc(project ? project.name : '无项目') +
       ' · ' + esc(versionText) + '</strong>';
+    if (state.projectId) tree.openProjects.add(state.projectId);
+    renderScopeTree();
+  }
+
+  // ---- 项目 / 版本树 -------------------------------------------------------
+  const UNGROUPED = '\u0000ungrouped';
+  const tree = {
+    openProjects: new Set(),
+    openVersions: new Set(),
+    openModules: new Set(), // "vid\u0001模块路径"
+    cases: new Map(),   // 版本ID -> 用例数组（不存在表示加载中）
+    sel: new Map(),     // 版本ID -> 已勾选的用例ID
+    pull: null,         // { vid, items, sel }
+  };
+
+  function selSet(vid) {
+    if (!tree.sel.has(vid)) tree.sel.set(vid, new Set());
+    return tree.sel.get(vid);
+  }
+
+  function renderScopeTree() {
+    const host = $('scope-tree');
+    if (!host) return;
+    if (!state.projects.length) {
+      host.innerHTML = '<div class="tree-hint">还没有项目，点「管理项目与版本」新建</div>';
+      $('tree-foot').textContent = '';
+      return;
+    }
+    host.innerHTML = state.projects.map((p) => {
+      const open = tree.openProjects.has(p.id);
+      const versions = state.versions.filter((v) => v.project_id === p.id);
+      const head = '<div class="tree-row-wrap">' +
+        '<button class="tree-row tree-project-row" data-tree-project="' + p.id + '">' +
+          '<span class="tree-caret' + (open ? ' open' : '') + '">▶</span>' +
+          '<span class="tree-name">' + esc(p.name) + '</span>' +
+          '<span class="tree-count">' + versions.length + '</span>' +
+        '</button></div>';
+      const body = open ? versions.map(renderVersionNode).join('') : '';
+      return '<div class="tree-project">' + head + body + '</div>';
+    }).join('');
+    const version = currentVersion();
+    $('tree-foot').textContent = version
+      ? (version.kind === 'baseline'
+        ? '当前：基线，改动会影响所有继承它的版本'
+        : '当前：' + version.name + '，删除只影响本版')
+      : '先在树上选一个版本';
+    host.querySelectorAll('input[data-indeterminate]').forEach((el) => {
+      el.indeterminate = true;
+    });
+  }
+
+  function renderVersionNode(v) {
+    const open = tree.openVersions.has(v.id);
+    const isBase = v.kind === 'baseline';
+    const active = v.id === state.versionId;
+    const count = v.case_count != null ? v.case_count : (v.pulled_count || 0);
+    const row = '<div class="tree-row-wrap">' +
+      '<button class="tree-row tree-version-row" data-tree-version="' + v.id + '">' +
+        '<span class="tree-caret' + (open ? ' open' : '') + '">▶</span>' +
+        '<span class="tree-name">' + esc(v.name) + '</span>' +
+        (isBase ? '<span class="tree-badge">基线</span>' : '') +
+        '<span class="tree-count">' + count + '</span>' +
+      '</button>' +
+      (isBase ? '' : '<button class="tree-mini" data-tree-pull="' + v.id +
+        '" title="从基线引入用例">＋</button>') +
+      '</div>';
+    let body = '';
+    if (open) {
+      if (tree.pull && tree.pull.vid === v.id) body += renderPullPanel();
+      const list = tree.cases.get(v.id);
+      if (!list) {
+        body += '<div class="tree-hint">加载中…</div>';
+      } else if (!list.length) {
+        body += '<div class="tree-hint">本版暂无用例</div>';
+      } else {
+        const sel = selSet(v.id);
+        body += renderModuleNodes(buildModuleTree(list), v.id, sel, 0);
+        body += '<div class="tree-actions">' +
+            '<button class="op-link" data-tree-all="' + v.id + '">全选</button>' +
+            '<button class="op-link danger" data-tree-bulk="' + v.id + '">删除选中</button>' +
+            '<span>' + sel.size + ' 条已选</span>' +
+          '</div>';
+      }
+    }
+    return '<div class="tree-version' + (active ? ' current' : '') + '">' + row + body + '</div>';
+  }
+
+  // 用例的模块路径：一级/二级/三级，遇到空级即止
+  function moduleParts(c) {
+    const parts = [];
+    for (const s of [c.module_l1, c.module_l2, c.module_l3]) {
+      if (!s) break;
+      parts.push(String(s));
+    }
+    return parts;
+  }
+
+  function buildModuleTree(list) {
+    const root = { name: '', key: '', children: new Map(), cases: [] };
+    for (const c of list) {
+      const parts = moduleParts(c);
+      if (!parts.length) { root.cases.push(c); continue; }
+      let node = root;
+      for (const part of parts) {
+        const key = (node.key ? node.key + '\u0001' : '') + part;
+        let kid = node.children.get(key);
+        if (!kid) { kid = { name: part, key, children: new Map(), cases: [] };
+          node.children.set(key, kid); }
+        node = kid;
+      }
+      node.cases.push(c);
+    }
+    if (root.cases.length) {
+      root.children.set(UNGROUPED,
+        { name: '未分组', key: UNGROUPED, children: new Map(), cases: root.cases });
+      root.cases = [];
+    }
+    return root;
+  }
+
+  function moduleCaseIds(vid, key) {
+    const list = tree.cases.get(vid) || [];
+    const ids = [];
+    for (const c of list) {
+      if (key === UNGROUPED) {
+        if (!moduleParts(c).length) ids.push(c.id);
+        continue;
+      }
+      const full = moduleParts(c).join('\u0001');
+      if (full === key || full.startsWith(key + '\u0001')) ids.push(c.id);
+    }
+    return ids;
+  }
+
+  function moduleDescendantCases(node) {
+    const out = [...node.cases];
+    for (const kid of node.children.values()) out.push(...moduleDescendantCases(kid));
+    return out;
+  }
+
+  function renderModuleNodes(node, vid, sel, depth) {
+    const kids = Array.from(node.children.values())
+      .sort((a, b) => (a.key === UNGROUPED ? 1 : b.key === UNGROUPED ? -1
+        : a.name.localeCompare(b.name, 'zh')));
+    return kids.map((kid) => {
+      const mKey = vid + '\u0001' + kid.key;
+      const open = tree.openModules.has(mKey);
+      const all = moduleDescendantCases(kid);
+      const selN = all.filter((c) => sel.has(c.id)).length;
+      const checked = selN === all.length;
+      const half = selN > 0 && !checked;
+      let html = '<div class="tree-module">' +
+        '<div class="tree-row-wrap">' +
+          '<input type="checkbox" class="tree-modcheck" data-tree-module="' + vid +
+            '" value="' + esc(kid.key) + '"' + (checked ? ' checked' : '') +
+            (half ? ' data-indeterminate="1"' : '') +
+            ' title="选中本模块全部用例">' +
+          '<button class="tree-row tree-module-row" data-tree-mod-toggle="' +
+            esc(vid + '|' + kid.key) + '" style="padding-left:' + (20 + depth * 13) + 'px">' +
+            '<span class="tree-caret' + (open ? ' open' : '') + '">▶</span>' +
+            '<span class="tree-name">' + esc(kid.name) + '</span>' +
+            '<span class="tree-count">' + all.length + '</span>' +
+          '</button></div>';
+      if (open) {
+        html += renderModuleNodes(kid, vid, sel, depth + 1);
+        html += kid.cases.map((c) => renderCaseRow(c, vid, sel, depth + 1)).join('');
+      }
+      return html + '</div>';
+    }).join('');
+  }
+
+  function renderCaseRow(c, vid, sel, depth) {
+    return '<div class="tree-case' + (c.change_kind === 'drop' ? ' is-dropped' : '') +
+      '" style="padding-left:' + (38 + depth * 13) + 'px">' +
+        '<input type="checkbox" data-tree-case="' + vid + '" value="' + c.id + '"' +
+          (sel.has(c.id) ? ' checked' : '') + '>' +
+        '<span class="tree-case-title" title="' + esc(c.title) + '">' +
+          esc(c.title) + '</span>' +
+        '<button class="tree-del" data-tree-del="' + c.id + '" data-vid="' + vid +
+          '" title="删除">×</button>' +
+      '</div>';
+  }
+
+  function renderPullPanel() {
+    const p = tree.pull;
+    if (!p.items.length) {
+      return '<div class="tree-pull"><div class="tree-hint" style="padding:0">' +
+        '基线的用例都已纳入本版</div></div>';
+    }
+    return '<div class="tree-pull">' +
+      p.items.map((c) =>
+        '<label><input type="checkbox" data-pull-item="' + c.id + '"' +
+          (p.sel.has(c.id) ? ' checked' : '') + '>' +
+          '<span class="tree-pull-title" title="' + esc(c.title) + '">' +
+            esc(c.title) + '</span></label>').join('') +
+      '<div class="tree-pull-bar">' +
+        '<button class="op-link" data-pull-all="1">全选</button>' +
+        '<button class="btn primary" data-pull-apply="' + p.vid + '">引入 ' + p.sel.size + ' 条</button>' +
+        '<button class="op-link" data-pull-cancel="1">取消</button>' +
+      '</div></div>';
+  }
+
+  async function treeLoadCases(vid) {
+    tree.cases.delete(vid);
+    renderScopeTree();
+    const data = await api('/api/test/cases?version_id=' + vid + '&enabled=1');
+    tree.cases.set(vid, data.cases || []);
+    renderScopeTree();
+  }
+
+  function applyTreeScope(vid) {
+    const version = state.versions.find((v) => v.id === vid);
+    if (!version) return;
+    state.versionId = version.id;
+    state.projectId = version.project_id;
+    tree.openProjects.add(version.project_id);
+    $('case-include-dropped').value = '';
+    fillScopeSelects();
+    fillAssignScope();
+    loadCases().catch((e) => toast(e.message, true));
+    reloadActiveScope();
+  }
+
+  async function treeOpenVersion(vid) {
+    if (tree.openVersions.has(vid)) {
+      tree.openVersions.delete(vid);
+      renderScopeTree();
+      return;
+    }
+    tree.openVersions.add(vid);
+    applyTreeScope(vid);
+    if (!tree.cases.has(vid)) await treeLoadCases(vid);
+    else renderScopeTree();
+  }
+
+  async function treeOpenPull(vid) {
+    tree.openVersions.add(vid);
+    renderScopeTree();
+    try {
+      const data = await api('/api/test/versions/' + vid + '/unpulled');
+      const items = data.items || [];
+      tree.pull = { vid: vid, items: items, sel: new Set(items.map((c) => c.id)) };
+      if (!tree.cases.has(vid)) await treeLoadCases(vid);
+      else renderScopeTree();
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function treeApplyPull(vid) {
+    const p = tree.pull;
+    if (!p) return;
+    if (!p.sel.size) return toast('先勾选要引入的用例', true);
+    try {
+      const data = await api('/api/test/versions/' + vid + '/append', {
+        method: 'POST', body: JSON.stringify({ case_ids: Array.from(p.sel) }),
+      });
+      tree.pull = null;
+      toast('已引入 ' + data.pulled + ' 条');
+      await refreshAfterTreeChange(vid);
+    } catch (err) { toast(err.message, true); }
+  }
+
+  function treeIsBaseline(vid) {
+    const version = state.versions.find((v) => v.id === vid);
+    return !version || version.kind === 'baseline';
+  }
+
+  async function refreshAfterTreeChange(vid) {
+    tree.cases.delete(vid);
+    await loadBootstrap();
+    await treeLoadCases(vid);
+    if (state.versionId === vid) await loadCases();
+  }
+
+  async function treeDeleteCase(vid, cid) {
+    const isBase = treeIsBaseline(vid);
+    const ask = isBase
+      ? '这是基线用例，删除后所有继承它的版本都不再显示（可在表格切到「全部」后恢复）。确定删除？'
+      : '从本版剔除这条用例？基线和其他版本不受影响。';
+    if (!confirm(ask)) return;
+    try {
+      await api('/api/test/cases/' + cid + '?version_id=' + vid, { method: 'DELETE' });
+      selSet(vid).delete(cid);
+      toast(isBase ? '用例已删除' : '已从本版剔除');
+      await refreshAfterTreeChange(vid);
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function treeBulkDelete(vid) {
+    const ids = Array.from(selSet(vid));
+    if (!ids.length) return toast('先勾选要删除的用例', true);
+    const isBase = treeIsBaseline(vid);
+    const ask = '删除选中的 ' + ids.length + ' 条' + (isBase
+      ? '基线用例？所有继承它的版本都会同步消失（可切到「全部」后恢复）。'
+      : '用例？只影响本版，基线不受影响。');
+    if (!confirm(ask)) return;
+    try {
+      for (const cid of ids) {
+        await api('/api/test/cases/' + cid + '?version_id=' + vid, { method: 'DELETE' });
+      }
+      selSet(vid).clear();
+      toast('已删除 ' + ids.length + ' 条');
+      await refreshAfterTreeChange(vid);
+    } catch (err) { toast(err.message, true); }
+  }
+
+  function bindScopeTree() {
+    const host = $('scope-tree');
+    if (!host) return;
+    host.addEventListener('click', (e) => {
+      const node = e.target.closest('button');
+      if (!node) return;
+      const d = node.dataset;
+      const fail = (err) => toast(err.message, true);
+      if (d.treeProject) {
+        const pid = Number(d.treeProject);
+        if (tree.openProjects.has(pid)) tree.openProjects.delete(pid);
+        else tree.openProjects.add(pid);
+        renderScopeTree();
+        return;
+      }
+      if (d.treeVersion) { treeOpenVersion(Number(d.treeVersion)).catch(fail); return; }
+      if (d.treePull) { treeOpenPull(Number(d.treePull)).catch(fail); return; }
+      if (d.treeDel) { treeDeleteCase(Number(d.vid), Number(d.treeDel)).catch(fail); return; }
+      if (d.treeBulk) { treeBulkDelete(Number(d.treeBulk)).catch(fail); return; }
+      if (d.treeModToggle) {
+        const sep = d.treeModToggle.indexOf('|');
+        const vid = Number(d.treeModToggle.slice(0, sep));
+        const mKey = vid + '\u0001' + d.treeModToggle.slice(sep + 1);
+        if (tree.openModules.has(mKey)) tree.openModules.delete(mKey);
+        else tree.openModules.add(mKey);
+        renderScopeTree();
+        return;
+      }
+      if (d.treeAll) {
+        const vid = Number(d.treeAll);
+        const list = tree.cases.get(vid) || [];
+        const sel = selSet(vid);
+        if (sel.size === list.length) list.forEach((c) => sel.delete(c.id));
+        else list.forEach((c) => sel.add(c.id));
+        renderScopeTree();
+        return;
+      }
+      if (d.pullAll) {
+        const p = tree.pull;
+        if (!p) return;
+        if (p.sel.size === p.items.length) p.sel.clear();
+        else p.items.forEach((c) => p.sel.add(c.id));
+        renderScopeTree();
+        return;
+      }
+      if (d.pullApply) { treeApplyPull(Number(d.pullApply)).catch(fail); return; }
+      if (d.pullCancel) { tree.pull = null; renderScopeTree(); }
+    });
+    host.addEventListener('change', (e) => {
+      const box = e.target;
+      if (box.dataset.treeCase) {
+        const vid = Number(box.dataset.treeCase);
+        const sel = selSet(vid);
+        const cid = Number(box.value);
+        if (box.checked) sel.add(cid); else sel.delete(cid);
+        renderScopeTree();
+        return;
+      }
+      if (box.dataset.treeModule) {
+        const vid = Number(box.dataset.treeModule);
+        const sel = selSet(vid);
+        moduleCaseIds(vid, box.value).forEach((cid) => {
+          if (box.checked) sel.add(cid); else sel.delete(cid);
+        });
+        renderScopeTree();
+        return;
+      }
+      if (box.dataset.pullItem) {
+        const p = tree.pull;
+        if (!p) return;
+        const cid = Number(box.dataset.pullItem);
+        if (box.checked) p.sel.add(cid); else p.sel.delete(cid);
+        renderScopeTree();
+      }
+    });
   }
 
   function fillPersonSelects() {
@@ -148,12 +530,28 @@
     $('assign-station').value = stationKeep || '0';
   }
 
+  // 只有此刻在线的采集端才能绑：离线选项保留在下拉里但不可选，让人看得见
+  // “这台设备服务端认识，只是现在没连”，而不是干脆消失。
+  function deviceOptions(keepDevice) {
+    const list = state.devices.slice();
+    // 工位现在绑的可能是历史设备（已不在下拉里），也要占一个位置，
+    // 否则改绑时下拉会显示空白、保存时报“先选一台设备”。
+    if (keepDevice && !list.some((d) => d.device === keepDevice)) {
+      list.unshift({ device: keepDevice, agent_online: false });
+    }
+    return list.map((d) => {
+      const online = !!d.agent_online;
+      const locked = !online && d.device !== keepDevice;
+      return '<option value="' + esc(d.device) + '"' + (locked ? ' disabled' : '') + '>' +
+        esc(d.device) + (online ? '（在线）' : (locked ? '（离线 · 不能绑）' : '（当前离线）')) +
+        '</option>';
+    }).join('');
+  }
+
   function fillDeviceSelect() {
     const select = $('station-device');
     const keep = select.value;
-    select.innerHTML = ['<option value="">选择设备</option>'].concat(state.devices.map((d) =>
-      '<option value="' + esc(d.device) + '">' + esc(d.device) +
-      (d.agent_online ? '（在线）' : '（离线）') + '</option>')).join('');
+    select.innerHTML = ['<option value="">选择设备</option>'].concat(deviceOptions('')).join('');
     select.value = keep;
   }
 
@@ -843,7 +1241,7 @@
     agent: '意味着这台工位不会再上报性能数据和日志。去执行机打开或重启「PerfBox 执行端」，' +
       '核对里面的服务器地址和令牌跟这里一致；连上后 10 秒内自己变绿。',
     app: '意味着这台工位现在接不了单、也回传不了结果。确认手机在执行工位、App 在前台且已解锁；' +
-      'App 被系统冻结，或这个版本的 App 没有上报工位身份，也会长这样——去那台机器重新打开 App 再刷新一次。',
+      'App 被系统冻结，或这个版本的 App 没有上报工位身份/心跳，也会长这样——去那台机器重新打开 App 再刷新一次。',
     recorder: '意味着这台工位录不了像。去录制工位那台手机打开「PerfBox 录制端」并保持前台；' +
       '录制端只看 WebSocket 连接在不在，断线就是离线，不靠心跳时间推断。',
   };
@@ -887,7 +1285,8 @@
     const sec = rules.app_online_seconds;
     $('conn-legend').innerHTML =
       '<span class="rule"><b>判定口径：</b>执行 App —— ' + esc(sec) +
-      ' 秒内有过任意接口请求算在线，超过 ' + esc(sec) + ' 秒算离线；' +
+      ' 秒内有过一次工位心跳算在线，超过 ' + esc(sec) + ' 秒算离线（心跳单独落库，' +
+      '旧版 App 的接口请求记为兼容心跳）；' +
       '采集端、录制端 —— WebSocket 连接在就算在线，不看心跳时间。</span>' +
       '<span class="rule"><b>“多久前还在”：</b>在线显示「刚刚还在」，离线显示最后一次连上的时间差；' +
       '红灯那一格可以点开，会说明这意味着什么、该去那台机器做什么。</span>' +
@@ -963,6 +1362,15 @@
     return connWhen(part).replace('还在', '');
   }
 
+  // 采集盒子的灯只比对“工位绑定的那台设备”。它没连时，把绑定的序列号和
+  // 当前真正在线的序列号一起摆出来，让人一眼看出是绑错了还是设备没开工。
+  function agentMissText(row) {
+    const bound = row.device || '未记录设备';
+    const online = (row.online_devices || []).filter((d) => d && d !== row.device);
+    return '工位绑的设备 ' + bound + ' 没连；' +
+      (online.length ? '现在在线的是 ' + online.join('、') : '现在没有采集端在线');
+  }
+
   function homeLamp(kind, part, value, titleText) {
     const cls = part.online ? 'on' : 'off';
     const text = value || lampText(kind, part);
@@ -1004,8 +1412,8 @@
         (run.started_at || 0) + '">' + fmtDur(elapsed) + '</span></span></div></div>' +
         lastResultHtml(row);
     } else if (st === 'offline') {
-      body = '<div class="tile-idle-text">采集端掉线 · ' +
-        esc(row.agent.never ? '从没连上' : connWhen(row.agent)) + '</div>' + lastResultHtml(row);
+      body = '<div class="tile-idle-text">采集端掉线 · ' + esc(agentMissText(row)) +
+        '</div>' + lastResultHtml(row);
     } else if (st === 'error') {
       body = '<div class="tile-idle-text">空闲 · 上次执行出过异常</div>' + lastResultHtml(row);
     } else {
@@ -1044,8 +1452,9 @@
       '<span class="tile-state">' + esc(row.state_text || '') + '</span></div>' +
       '<div class="tile-device">' + esc(row.device || '未记录设备') + '</div>' + body +
       '<div class="tile-lamps">' +
-      homeLamp('agent', row.agent, boxText, (row.device || '未记录设备') + ' · ' +
-        (row.agent.never ? '从来没有连上过' : (row.agent.online ? '在线' : connWhen(row.agent)))) +
+      homeLamp('agent', row.agent, boxText, row.agent.online
+        ? (row.device || '未记录设备') + ' · 在线'
+        : agentMissText(row)) +
       homeLamp('app', row.app, appText,
         (row.app.person_name || (row.app.never ? '未记录人员' : '未选人员')) + ' · ' +
         (row.app.online ? '在线' : (row.app.never ? '从来没有连上过' : connWhen(row.app)))) +
@@ -1083,7 +1492,8 @@
     const rows = state.homeFilter === 'running'
       ? all.filter((s) => s.state === 'running' || s.state === 'recording') : all;
     $('home-grid').innerHTML = rows.length
-      ? rows.map((s) => tileHtml(Object.assign({ now: data.now }, s))).join('')
+      ? rows.map((s) => tileHtml(Object.assign(
+        { now: data.now, online_devices: data.online_devices || [] }, s))).join('')
       : '<div class="map-empty">没有符合条件的工位</div>';
     $('home-clear-filter').hidden = !state.homeFilter;
 
@@ -1099,10 +1509,12 @@
       '<span class="rule"><b>方块颜色：</b>灰 = 空闲（采集端在线、没在跑）；蓝 = 正在跑；' +
       '橙 = 在录但没在采集（录制端在、采集端不在）；红 = 采集端掉线，或最近一次跑成异常。</span>' +
       '<span class="rule"><b>三盏灯：</b>采集盒子按 WebSocket 连接判断，执行 App 按 ' +
-      esc(r.app_online_seconds || 60) + ' 秒内有没有接口请求判断，录制手机按 WebSocket 连接判断。' +
+      esc(r.app_online_seconds || 60) + ' 秒内有没有工位心跳判断，录制手机按 WebSocket 连接判断。' +
       '盒子显示设备名（长设备号取尾号），执行 App 显示当前测试员（未选时写「未选人员」），' +
       '录制手机显示机器名与工位；长名字会换行，不省略。</span>' +
-      '<span class="rule"><b>不装数据：</b>从没连上过的写「从没连上」，旧数据缺的身份信息写「未记录」，' +
+      '<span class="rule"><b>不装数据：</b>采集盒子的灯只认工位绑定的那台设备，没连时直写' +
+      '「工位绑的设备 X 没连」并列出当前在线的设备号，绑错了一眼能看出来；' +
+      '执行 App 没有绑定设备的概念，未上报过写「从没连上」，缺身份信息写「未记录」，' +
       '没有正在跑的工位不会显示假进度。</span>';
   }
 
@@ -1136,7 +1548,10 @@
       '</div><div class="drawer-sec"><h3>三路连接</h3>' +
       '<div class="drawer-row"><span>设备地址</span><span>' + esc(row.device || '未记录') +
       '</span></div>' +
-      linkRow('采集盒子', row.agent) +
+      '<div class="drawer-row"><span>采集盒子</span><span>' +
+      esc(row.agent.online ? '在线' : agentMissText(row)) + '</span></div>' +
+      '<div class="drawer-row"><span>当前在线采集端</span><span>' +
+      esc((data.online_devices || []).join('、') || '没有') + '</span></div>' +
       linkRow('执行 App', row.app, row.app.never ? '这个版本的 App 没上报过工位身份' : '') +
       linkRow('录制手机', row.recorder,
         (row.recorder_model || row.recorder_name)
@@ -1241,17 +1656,34 @@
   }
 
   function renderStations() {
-    const rows = state.stations.map((s) =>
-      '<tr><td class="num">' + s.id + '</td><td>' + esc(s.name) + '</td>' +
-      '<td class="mono">' + esc(s.device) + '</td>' +
-      '<td><span class="status-tag ' + (s.agent_online ? 'pass' : 'expired') + '">' +
-      (s.agent_online ? '在线' : '离线') + '</span></td>' +
-      '<td><span class="status-tag ' + (s.recorder_online ? 'pass' : 'expired') + '">' +
-      (s.recorder_online ? '在线' : '离线') + '</span></td>' +
-      '<td><button class="op-link danger" data-del-station="' + s.id + '">删除</button></td></tr>');
+    const rows = state.stations.map((s) => {
+      const rebinding = state.rebind === s.id;
+      const deviceCell = rebinding
+        ? '<select class="rebind-select" data-rebind-select="' + s.id + '">' +
+          deviceOptions(s.device) + '</select>'
+        : '<span class="mono">' + esc(s.device) + '</span>';
+      const actions = rebinding
+        ? '<div class="row-actions"><button class="op-link" data-rebind-save="' + s.id +
+          '">保存</button><button class="op-link" data-rebind-cancel="1">取消</button></div>'
+        : '<div class="row-actions"><button class="op-link" data-rebind-station="' + s.id +
+          '">改绑设备</button><button class="op-link danger" data-del-station="' + s.id +
+          '">删除</button></div>';
+      return '<tr><td class="num">' + s.id + '</td><td>' + esc(s.name) + '</td>' +
+        '<td>' + deviceCell + '</td>' +
+        '<td><span class="status-tag ' + (s.agent_online ? 'pass' : 'expired') + '">' +
+        (s.agent_online ? '在线' : '离线') + '</span></td>' +
+        '<td><span class="status-tag ' + (s.recorder_online ? 'pass' : 'expired') + '">' +
+        (s.recorder_online ? '在线' : '离线') + '</span></td>' +
+        '<td>' + actions + '</td></tr>';
+    });
     $('station-rows').innerHTML = rows.length ? rows.join('')
       : '<tr class="empty-row"><td colspan="6">暂无工位</td></tr>';
     $('station-meta').textContent = state.stations.length + ' 个工位';
+    if (state.rebind) {
+      const select = $('station-rows').querySelector('[data-rebind-select]');
+      const station = state.stations.find((s) => s.id === state.rebind);
+      if (select && station) select.value = station.device;
+    }
   }
 
   // ---- project / version management ---------------------------------------
@@ -1482,6 +1914,11 @@
     $('case-save').addEventListener('click', saveCase);
     $('case-import').addEventListener('click', openImportModal);
     $('case-version-manage').addEventListener('click', () => openVersionModal());
+    $('tree-refresh').addEventListener('click', () => {
+      tree.cases.clear();
+      tree.pull = null;
+      loadBootstrap().catch((e) => toast(e.message, true));
+    });
     $('scope-manage').addEventListener('click', () =>
       openScopeModal().catch((e) => toast(e.message, true)));
     $('scope-close').addEventListener('click', () => { $('scope-modal').hidden = true; });
@@ -1829,11 +2266,49 @@
       } catch (err) { toast(err.message, true); }
     });
     $('station-rows').addEventListener('click', async (event) => {
+      const open = event.target.closest('[data-rebind-station]');
+      if (open) {
+        state.rebind = Number(open.dataset.rebindStation);
+        renderStations();
+        return;
+      }
+      const cancel = event.target.closest('[data-rebind-cancel]');
+      if (cancel) {
+        state.rebind = null;
+        renderStations();
+        return;
+      }
+      const save = event.target.closest('[data-rebind-save]');
+      if (save) {
+        const sid = Number(save.dataset.rebindSave);
+        const station = state.stations.find((s) => s.id === sid) || {};
+        const select = $('station-rows').querySelector('[data-rebind-select]');
+        const device = select ? select.value : '';
+        if (!device) return toast('先选一台设备', true);
+        if (device === station.device) return toast('和现在绑的是同一台，换一台再保存', true);
+        save.disabled = true;
+        try {
+          await api('/api/test/stations/' + sid, {
+            method: 'PUT', body: JSON.stringify({ device: device }),
+          });
+          state.rebind = null;
+          toast('已改绑到 ' + device);
+          await loadBootstrap();
+          // 灯的状态要立刻跟着变，不等首页那 5 秒轮询
+          if (state.home) await loadHome();
+          if ($('sheet-stations').classList.contains('active')) loadConnections().catch(() => {});
+        } catch (err) {
+          save.disabled = false;
+          toast(err.message, true);
+        }
+        return;
+      }
       const del = event.target.closest('[data-del-station]');
       if (!del) return;
       if (!confirm('删除该工位？已有执行记录的工位不能删除。')) return;
       try {
         await api('/api/test/stations/' + del.dataset.delStation, { method: 'DELETE' });
+        if (state.rebind === Number(del.dataset.delStation)) state.rebind = null;
         toast('工位已删除');
         await loadBootstrap();
       } catch (err) { toast(err.message, true); }
@@ -1852,6 +2327,7 @@
     bindTabs();
     bindHome();
     bindCaseEvents();
+    bindScopeTree();
     bindVersionEvents();
     bindAssignEvents();
     bindResultEvents();

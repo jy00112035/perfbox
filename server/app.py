@@ -154,6 +154,8 @@ class Hub:
         self.app_seen = {}         # station id -> last executor-app HTTP request
         self.app_person = {}       # station id -> person id the app last reported
         self._app_seen_write = {}  # station id -> last value persisted
+        self.station_beats = {}    # station id -> heartbeat row (online source of truth)
+        self._beat_write = {}      # station id -> last heartbeat value persisted
         self.rec_seen = {}         # "s:<station>" / "d:<device>" / "u:<uid>" -> last ws activity
         self._rec_write = {}       # "u:<uid>" -> last persisted last_seen
         self.primary = ""          # default device for HTTP APIs / new viewers
@@ -177,6 +179,11 @@ class Hub:
         except Exception:
             loaded_people = {}
         self.app_person = {int(k): int(v) for k, v in loaded_people.items()}
+        try:
+            loaded_beats = self.store.station_heartbeats()
+        except Exception:
+            loaded_beats = {}
+        self.station_beats = {int(k): dict(v) for k, v in loaded_beats.items()}
         self.restore_sessions()
 
     # ---- labels -------------------------------------------------------------
@@ -509,12 +516,16 @@ class Hub:
         return seen
 
     # ---- executor app (HTTP polling) ----------------------------------------
-    def note_app_seen(self, station_id, ts=None, person_id=None):
+    def note_app_seen(self, station_id, ts=None, person_id=None, device="",
+                      source="request"):
         """A request that carries a station identity proves the app is alive.
 
-        person_id, when given, is which tester is using the app right now; it is
-        kept as an id (names are resolved at read time) and persisted at once so
-        swapping testers shows up immediately.
+        This always writes a station heartbeat; `source` says whether it was
+        the dedicated heartbeat call ("app") or just a normal API request from
+        an older build ("request"). person_id, when given, is which tester is
+        using the app right now; it is kept as an id (names are resolved at
+        read time) and persisted at once so swapping testers shows up
+        immediately.
         """
         if not station_id:
             return
@@ -540,14 +551,50 @@ class Hub:
                     person_id=person_now if person_changed else None)
             except Exception:
                 pass
-
-    def app_last_seen(self, station_id):
-        with self.lock:
-            return float(self.app_seen.get(int(station_id)) or 0)
+        self.note_station_heartbeat(int(station_id), ts, source=source,
+                                    device=device, person_id=person_now)
 
     def app_person_id(self, station_id):
         with self.lock:
             return int(self.app_person.get(int(station_id)) or 0)
+
+    def note_station_heartbeat(self, station_id, ts=None, source="app",
+                               device="", person_id=0):
+        """Record one heartbeat. Memory updates on every beat; SQLite follows
+        at most every 2 s for request-sourced beats (an old build polls often)
+        and immediately for dedicated ones (at most one every 20 s)."""
+        sid = int(station_id)
+        ts = time.time() if ts is None else ts
+        persist = False
+        with self.lock:
+            row = dict(self.station_beats.get(sid) or {})
+            row.update({
+                "station_id": sid,
+                "last_beat": max(float(row.get("last_beat") or 0), ts),
+                "first_beat": float(row.get("first_beat") or ts),
+                "beat_count": int(row.get("beat_count") or 0) + 1,
+                "source": str(source or "")[:20],
+                "device": str(device or "")[:120],
+                "person_id": int(person_id or 0),
+                "updated_at": ts,
+            })
+            self.station_beats[sid] = row
+            last = self._beat_write.get(sid, 0)
+            if source != "request" or ts - last >= 2.0:
+                self._beat_write[sid] = ts
+                persist = True
+        if persist:
+            try:
+                self.store.note_station_heartbeat(
+                    sid, ts, source=source, device=device, person_id=person_id)
+            except Exception:
+                pass
+        return row
+
+    def station_heartbeat(self, station_id):
+        """Latest heartbeat row for a station ({} = it never reported one)."""
+        with self.lock:
+            return dict(self.station_beats.get(int(station_id)) or {})
 
     def _recorder_conn(self, station_id=None, device=""):
         with self.lock:

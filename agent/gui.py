@@ -254,6 +254,18 @@ class ExecutorApp:
         self._build()
         self._rotate_log()
         self._load_into_form()
+        # 布局自然需要的高度通常在 1000 像素以上。窗口如果固定 780，差额会全部
+        # 从「采集日志」那一行扣掉，日志框被压成 1 像素高，报错等于看不见。
+        # 这里按内容增高，同时用屏幕可用高度封顶并摆回屏幕内，避免窗口下沿跑到
+        # 屏幕外面（那样日志又看不见了）。
+        root.update_idletasks()
+        need = root.winfo_reqheight()
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        width = min(860, max(780, sw - 40))
+        height = min(need, max(640, sh - 120))
+        root.geometry("%dx%d+%d+%d" % (
+            width, height, max(0, (sw - width) // 2), max(0, (sh - height) // 4)))
+        root.minsize(width, min(height, 680))
         self._set_state("stopped", "未启动",
                         "填好服务端地址后点「启动采集」；本机 IP %s" % lan_ip())
         root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -385,7 +397,7 @@ class ExecutorApp:
         wrap.grid(row=1, column=0, sticky="nsew")
         wrap.columnconfigure(0, weight=1)
         wrap.rowconfigure(0, weight=1)
-        self.log = tk.Text(wrap, height=12, wrap="none", relief="flat",
+        self.log = tk.Text(wrap, height=10, wrap="none", relief="flat",
                            bg="#17191F", fg="#D7DBE3", insertbackground="#D7DBE3",
                            font=("Consolas", 9), padx=8, pady=6)
         self.log.grid(row=0, column=0, sticky="nsew")
@@ -414,8 +426,9 @@ class ExecutorApp:
         self.var_host.set(host)
         self.var_port.set(str(port))
         self.var_token.set(token)
-        self.var_device.set(self.cfg.get("device", "")
-                            or self.cfg.get("adb_connect", ""))
+        # 只回填「被测设备」本身；不再拿 adb_connect 假装用户填过，
+        # 否则一台早就离网的 Wi-Fi 盒子会一直顶在输入框里。
+        self.var_device.set(self.cfg.get("device", ""))
         self.var_mock.set(bool(self.cfg.get("mock", False)))
 
     def _parse_pasted(self, _event=None):
@@ -445,10 +458,9 @@ class ExecutorApp:
         cfg["server"] = build_url(host, port, token)
         device = self.var_device.get().strip()
         cfg["device"] = device
-        if ":" in device:
-            cfg["adb_connect"] = device
-        elif device:
-            cfg["adb_connect"] = ""
+        # 留空 = 自动选 adb 第一台。旧的 WiFi 地址必须一起清掉，否则界面上
+        # 看着是"自动"，agent 启动时仍会去 connect 那台已经不在网里的盒子。
+        cfg["adb_connect"] = device if ":" in device else ""
         cfg["mock"] = bool(self.var_mock.get())
         try:
             tmp = CONFIG_PATH.with_suffix(".tmp")
@@ -716,7 +728,10 @@ class ExecutorApp:
                 self._update_detail()
         elif line.startswith("[adb] device resolution failed"):
             self._set_state("error", "没有可用设备",
-                            "adb devices 为空；盒子请先 adb connect <ip>:5555")
+                            "没有可用的安卓设备；请插好 USB 线，或把「被测设备」填成 adb devices 里的序列号")
+        elif "falling back to a locally attached device" in line:
+            self._set_state("retrying", "已跳过连不上的设备地址",
+                            line.split("[adb]", 1)[-1].strip()[:120])
         elif line.startswith("[stat]"):
             m = re.search(r"sent=(\d+) acked=(\d+) pending=(\d+) frame=(\S+)", line)
             if m:

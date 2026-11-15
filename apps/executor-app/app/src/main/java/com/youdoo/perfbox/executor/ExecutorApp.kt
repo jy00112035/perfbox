@@ -23,10 +23,19 @@ class ExecutorApp : Application() {
         }
     }
 
+    /** 工位心跳：进程活着就每 20 秒报一次，独立于当前在哪个页面。 */
+    private val beat = object : Runnable {
+        override fun run() {
+            Thread { Api.heartbeat(this@ExecutorApp) }.start()
+            main.postDelayed(this, 20_000L)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         watchNetwork()
         main.postDelayed(tick, 5_000L)
+        main.postDelayed(beat, 2_000L)
         // 启动即查一次版本；失败一律放行，不影响干活
         Update.maybeCheck(this)
     }

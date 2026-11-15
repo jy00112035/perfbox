@@ -105,6 +105,7 @@ body {
 .controls { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; padding: 14px 16px;
   background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; margin-bottom: 16px; }
 .field { display: flex; flex-direction: column; gap: 5px; }
+.field[hidden] { display: none; }
 .field > span { font-size: 11px; color: #64748b; }
 .app-label { margin-left: 5px; font-size: 11px; font-weight: 600; color: #0f766e; }
 .app-label:empty { display: none; }
@@ -254,6 +255,68 @@ body {
 .meta strong { color: #475569; font-weight: 600; }
 #latency { color: #94a3b8; }
 
+/* 用例页：左侧项目/版本树 + 右侧用例表 */
+.cases-layout { display: grid; grid-template-columns: 266px minmax(0, 1fr); gap: 16px; align-items: start; }
+.cases-main { min-width: 0; }
+
+.scope-tree-panel { position: sticky; top: 12px; display: flex; flex-direction: column;
+  max-height: calc(100vh - 32px); background: #fff; border: 1px solid #e8edf5;
+  border-radius: 12px; overflow: hidden; }
+.tree-head { display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 12px; border-bottom: 1px solid #eef2f7;
+  font-size: 12px; font-weight: 600; color: #475569; }
+.tree-body { flex: 1; overflow: auto; padding: 6px; }
+.tree-foot { border-top: 1px solid #eef2f7; padding: 8px 10px; font-size: 11px;
+  color: #94a3b8; line-height: 1.5; }
+.tree-foot:empty { display: none; }
+
+.tree-row-wrap { display: flex; align-items: center; gap: 2px; }
+.tree-row { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0;
+  padding: 6px 8px; border: 0; border-radius: 7px; background: none;
+  font-family: inherit; font-size: 12.5px; color: #475569; text-align: left; cursor: pointer; }
+.tree-row:hover { background: #f6f8fc; }
+.tree-project-row { font-weight: 600; color: #334155; }
+.tree-version-row { padding-left: 20px; }
+.tree-version.current > .tree-row-wrap > .tree-version-row {
+  background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+.tree-caret { font-size: 9px; color: #94a3b8; transition: transform .15s ease; flex: none; }
+.tree-caret.open { transform: rotate(90deg); }
+.tree-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-count { font-size: 11px; color: #94a3b8; flex: none; }
+.tree-badge { font-size: 10px; color: #1d4ed8; background: #eff6ff;
+  border-radius: 4px; padding: 1px 5px; flex: none; }
+.tree-mini { flex: none; width: 22px; height: 22px; margin-right: 4px;
+  border: 1px solid #e2e8f0; border-radius: 6px; background: #fff;
+  color: #64748b; font-size: 13px; line-height: 1; cursor: pointer; }
+.tree-mini:hover { border-color: #93c5fd; background: #eff6ff; color: #1d4ed8; }
+
+.tree-module { margin: 1px 0; }
+.tree-modcheck { flex: none; margin: 0 2px 0 6px; cursor: pointer; }
+.tree-module-row { font-size: 12px; color: #64748b; }
+.tree-case { display: flex; align-items: center; gap: 6px; padding: 3px 4px;
+  border-radius: 6px; }
+.tree-case:hover { background: #f6f8fc; }
+.tree-case.is-dropped .tree-case-title { color: #94a3b8; text-decoration: line-through; }
+.tree-case-title { flex: 1; font-size: 12px; color: #475569;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-del { flex: none; border: 0; background: none; color: #cbd5e1;
+  font-size: 13px; line-height: 1; padding: 2px 4px; border-radius: 4px; cursor: pointer; }
+.tree-del:hover { color: #dc2626; background: #fef2f2; }
+.tree-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 4px 0 6px 24px; font-size: 11px; color: #94a3b8; }
+.tree-hint { padding: 4px 8px 4px 20px; font-size: 11px; color: #94a3b8; }
+.tree-pull { margin: 2px 0 6px 24px; padding: 6px 8px; border-left: 1px solid #eef2f7; }
+.tree-pull label { display: flex; align-items: center; gap: 6px; padding: 3px 0;
+  font-size: 12px; color: #475569; cursor: pointer; }
+.tree-pull .tree-pull-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-pull-bar { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+.tree-pull-bar .btn { padding: 4px 10px; font-size: 11px; }
+
+@media (max-width: 1180px) {
+  .cases-layout { grid-template-columns: 1fr; }
+  .scope-tree-panel { position: static; max-height: none; }
+  .tree-body { max-height: 320px; }
+}
 @media (max-width: 1100px) {
   .grid { grid-template-columns: repeat(2, 1fr); }
   .kpis { grid-template-columns: repeat(3, 1fr); }
