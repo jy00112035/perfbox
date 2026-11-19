@@ -153,6 +153,7 @@ CREATE TABLE IF NOT EXISTS runs (
     video TEXT DEFAULT '',
     video_state TEXT DEFAULT 'none',
     uploaded_bytes INTEGER DEFAULT 0,
+    video_started_at REAL DEFAULT 0,
     rec_state TEXT DEFAULT '',
     rec_reason TEXT DEFAULT '',
     rec_updated_at REAL DEFAULT 0,
@@ -162,11 +163,30 @@ CREATE TABLE IF NOT EXISTS runs (
     executor_code INTEGER DEFAULT 0,
     recorder_version TEXT DEFAULT '',
     recorder_code INTEGER DEFAULT 0,
-    rerun_of TEXT DEFAULT ''
+    rerun_of TEXT DEFAULT '',
+    log_state TEXT DEFAULT 'none',
+    log_segments INTEGER DEFAULT 0,
+    log_bytes INTEGER DEFAULT 0,
+    log_error TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_runs_case ON runs(case_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_assignment ON runs(assignment_id);
 CREATE INDEX IF NOT EXISTS idx_runs_station ON runs(station_id, status);
+
+-- run log capture (stage 5, optional): one row per 15-min segment. The pkg of
+-- each segment is kept because the agent follows the live app and may switch
+-- packages mid-run; runs.pkg only records the starting package.
+CREATE TABLE IF NOT EXISTS run_log_segments (
+    run_id TEXT NOT NULL,
+    seg INTEGER NOT NULL,
+    pkg TEXT NOT NULL DEFAULT '',
+    bytes INTEGER DEFAULT 0,
+    lines INTEGER DEFAULT 0,
+    started_at TEXT DEFAULT '',
+    ended_at TEXT DEFAULT '',
+    uploaded_at TEXT DEFAULT '',
+    PRIMARY KEY (run_id, seg)
+);
 
 -- ---- projects / versions (P1) ---------------------------------------------
 -- A project owns exactly one baseline version; other versions only record what
@@ -302,6 +322,7 @@ def iso(ts):
 class Store:
     def __init__(self, path):
         self.lock = threading.RLock()
+        self.path = str(path)
         self.keep_days = 0  # retention window; 0 = disabled (set by app.py)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -312,6 +333,7 @@ class Store:
             self._ensure_column("errors", "evidence", "TEXT")
             self._ensure_column("sessions", "case_run_id", "TEXT DEFAULT ''")
             self._ensure_column("runs", "pkg", "TEXT DEFAULT ''")
+            self._ensure_column("runs", "video_started_at", "REAL DEFAULT 0")
             self._ensure_column("runs", "rec_state", "TEXT DEFAULT ''")
             self._ensure_column("runs", "rec_reason", "TEXT DEFAULT ''")
             self._ensure_column("runs", "rec_updated_at", "REAL DEFAULT 0")
@@ -329,6 +351,10 @@ class Store:
             self._ensure_column("runs", "recorder_uid", "TEXT DEFAULT ''")
             self._ensure_column("runs", "recorder_name", "TEXT DEFAULT ''")
             self._ensure_column("runs", "rerun_of", "TEXT DEFAULT ''")
+            self._ensure_column("runs", "log_state", "TEXT DEFAULT 'none'")
+            self._ensure_column("runs", "log_segments", "INTEGER DEFAULT 0")
+            self._ensure_column("runs", "log_bytes", "INTEGER DEFAULT 0")
+            self._ensure_column("runs", "log_error", "TEXT DEFAULT ''")
             self.db.executescript(POST_MIGRATION_INDEXES)
             self._seed_station_heartbeats()
             self.db.commit()
@@ -620,7 +646,8 @@ class Store:
         return sql, args
 
     def _case_filter(self, suite="", q="", enabled=None, project_id=0, case_no="",
-                     case_type="", nodes=None):
+                     case_type="", nodes=None, unassigned_version=0,
+                     assigned_version=0):
         where, args = [], []
         if suite:
             where.append("suite=?")
@@ -640,6 +667,21 @@ class Store:
         if case_type:
             where.append("COALESCE(NULLIF(case_type,''),'other')=?")
             args.append(case_type)
+        if unassigned_version:
+            # 未分配 = 本版本既没有有效分配（state=0 待执行 / state=1 已完成），
+            # 也没有执行记录（run）。只有已取消 state=2 记录且从未跑过的用例，
+            # 会回到未分配；被物理删除分配行但确实跑过的用例仍留在已分配。
+            where.append("id NOT IN (SELECT case_id FROM assignments "
+                         "WHERE version_id=? AND state IN (0,1)) AND id NOT IN "
+                         "(SELECT case_id FROM runs WHERE COALESCE(version_id,0)=?)")
+            args += [int(unassigned_version)] * 2
+        if assigned_version:
+            # 已分配 = 有有效分配（state=0/1）或有执行记录，二者满足其一。
+            # 取消分配（state=2）不再占用已分配，除非别人仍有待办/已完成或已执行。
+            where.append("(id IN (SELECT case_id FROM assignments WHERE version_id=? "
+                         "AND state IN (0,1)) OR id IN (SELECT case_id FROM runs "
+                         "WHERE COALESCE(version_id,0)=?))")
+            args += [int(assigned_version)] * 2
         paths = [p for p in (nodes or []) if isinstance(p, (list, tuple))]
         if paths:
             parts = []
@@ -661,11 +703,14 @@ class Store:
 
     def version_case_rows(self, version_id, suite="", q="", enabled=None,
                           limit=200, offset=0, project_id=0, case_no="",
-                          case_type="", nodes=None, include_dropped=False):
+                          case_type="", nodes=None, include_dropped=False,
+                          unassigned=False, assigned=False):
         """The only allowed reader of a version's case set."""
         source, src_args = self._version_case_source(version_id, include_dropped)
-        where, args = self._case_filter(suite, q, enabled, project_id, case_no,
-                                        case_type, nodes)
+        where, args = self._case_filter(
+            suite, q, enabled, project_id, case_no, case_type, nodes,
+            unassigned_version=version_id if unassigned else 0,
+            assigned_version=version_id if assigned else 0)
         sql = "SELECT * FROM (%s) AS vc" % source
         count_sql = "SELECT COUNT(*) FROM (%s) AS vc" % source
         if where:
@@ -701,11 +746,14 @@ class Store:
                                   "modify" if cid in modified else "")
 
     def case_ids_filtered(self, version_id, suite="", q="", enabled=None,
-                          project_id=0, case_type="", nodes=None):
+                          project_id=0, case_type="", nodes=None, unassigned=False,
+                          assigned=False):
         """Every id matching the current filter, for "select all results"."""
         source, src_args = self._version_case_source(version_id)
         where, args = self._case_filter(suite, q, enabled, project_id, "",
-                                        case_type, nodes)
+                                        case_type, nodes,
+                                        unassigned_version=version_id if unassigned else 0,
+                                        assigned_version=version_id if assigned else 0)
         sql = "SELECT id FROM (%s) AS vc" % source
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -713,7 +761,8 @@ class Store:
             rows = self.db.execute(sql, src_args + args).fetchall()
         return [int(r["id"]) for r in rows]
 
-    def case_tree(self, version_id, case_type="", q="", enabled=None):
+    def case_tree(self, version_id, case_type="", q="", enabled=None,
+                  unassigned=False, assigned=False):
         """Three-level module tree with counts (design §5.2.1).
 
         Only modules that actually hold rows are emitted; missing levels fall
@@ -721,7 +770,7 @@ class Store:
         """
         rows, _ = self.version_case_rows(
             version_id, q=q, enabled=enabled, case_type=case_type,
-            limit=1000000, offset=0)
+            limit=1000000, offset=0, unassigned=unassigned, assigned=assigned)
         nodes = {}
         for row in rows:
             key = (_module_key(row.get("module_l1")),
@@ -752,11 +801,12 @@ class Store:
 
         return {"tree": finish(tree, []), "total": len(rows)}
 
-    def case_type_counts(self, version_id, nodes=None, q="", enabled=None, suite=""):
+    def case_type_counts(self, version_id, nodes=None, q="", enabled=None, suite="",
+                         unassigned=False, assigned=False):
         """Counts for 全部/功能/性能/其他 under the module selection (§5.2.2)."""
         rows, _ = self.version_case_rows(
             version_id, suite=suite, q=q, enabled=enabled, nodes=nodes,
-            limit=1000000, offset=0)
+            limit=1000000, offset=0, unassigned=unassigned, assigned=assigned)
         counts = {"all": len(rows)}
         for row in rows:
             key = normalize_case_type(row.get("case_type"), row.get("case_type"))
@@ -1028,6 +1078,23 @@ class Store:
             row = self.db.execute("SELECT * FROM sessions WHERE id=?",
                                   (session_id,)).fetchone()
         return dict(row) if row else {}
+
+    def run_for_session(self, session_id):
+        """The test run behind a performance session, if any.
+
+        Normally runs.session_id points at the session; older rows only record
+        the link on the session side (sessions.case_run_id), so fall back to it."""
+        if not session_id:
+            return None
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM runs WHERE session_id=? ORDER BY started_at DESC LIMIT 1",
+                (session_id,)).fetchone()
+            if row is None:
+                row = self.db.execute(
+                    "SELECT r.* FROM sessions s JOIN runs r ON r.id=s.case_run_id "
+                    "WHERE s.id=? AND s.case_run_id!=''", (session_id,)).fetchone()
+        return dict(row) if row else None
 
     def insert_sample(self, sample):
         m = sample.get("metrics") or {}
@@ -1455,12 +1522,13 @@ class Store:
     # ---- test platform: cases ----------------------------------------------
     def list_cases(self, suite="", q="", enabled=None, limit=200, offset=0,
                    project_id=0, version_id=0, case_no="", case_type="", nodes=None,
-                   include_dropped=False):
+                   include_dropped=False, unassigned=False, assigned=False):
         if version_id:
             return self.version_case_rows(
                 version_id, suite=suite, q=q, enabled=enabled, limit=limit,
                 offset=offset, project_id=project_id, case_no=case_no,
-                case_type=case_type, nodes=nodes, include_dropped=include_dropped)
+                case_type=case_type, nodes=nodes, include_dropped=include_dropped,
+                unassigned=unassigned, assigned=assigned)
         where, args = self._case_filter(suite, q, enabled, project_id, case_no,
                                         case_type, nodes)
         sql = "SELECT * FROM cases"
@@ -1760,7 +1828,8 @@ class Store:
         return {"baseline_case_id": base_id}
 
     # ---- test platform: assignments ----------------------------------------
-    def list_assignments(self, person_id=None, state=None, limit=500, version_id=0):
+    @staticmethod
+    def _assignment_where(person_id=None, state=None, version_id=0, station_id=None):
         where, args = [], []
         if person_id:
             where.append("a.person_id=?")
@@ -1771,6 +1840,14 @@ class Store:
         if version_id:
             where.append("a.version_id=?")
             args.append(int(version_id))
+        if station_id is not None:
+            where.append("COALESCE(a.station_id,0)=?")
+            args.append(int(station_id))
+        return ((" WHERE " + " AND ".join(where)) if where else ""), args
+
+    def list_assignments(self, person_id=None, state=None, limit=1000, version_id=0,
+                         station_id=None):
+        clause, args = self._assignment_where(person_id, state, version_id, station_id)
         sql = ("SELECT a.*, c.title AS case_title, c.suite AS case_suite, "
                "c.case_no AS case_no, c.case_type AS case_type, "
                "c.priority AS case_priority, c.enabled AS case_enabled, "
@@ -1790,14 +1867,21 @@ class Store:
                "FROM assignments a LEFT JOIN cases c ON c.id=a.case_id "
                "LEFT JOIN persons p ON p.id=a.person_id "
                "LEFT JOIN stations s ON s.id=a.station_id "
-               "LEFT JOIN project_versions v ON v.id=a.version_id")
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY a.id DESC LIMIT ?"
-        args.append(int(limit))
+               "LEFT JOIN project_versions v ON v.id=a.version_id" + clause +
+               " ORDER BY a.id DESC")
+        if limit:
+            sql += " LIMIT ?"
+            args = args + [int(limit)]
         with self.lock:
             rows = self.db.execute(sql, args).fetchall()
         return [dict(r) for r in rows]
+
+    def count_assignments(self, person_id=None, state=None, version_id=0,
+                          station_id=None):
+        clause, args = self._assignment_where(person_id, state, version_id, station_id)
+        with self.lock:
+            return int(self.db.execute(
+                "SELECT COUNT(*) FROM assignments a" + clause, args).fetchone()[0])
 
     def get_assignment(self, aid):
         with self.lock:
@@ -1805,8 +1889,101 @@ class Store:
                                   (aid,)).fetchone()
         return dict(row) if row else {}
 
+    def assignment_summary(self, version_id):
+        """Case-level progress for one version (board KPIs).
+
+        Counts are over the version's enabled case set, so assignments left on
+        disabled/dropped cases never inflate the numbers. Aggregated without the
+        old 500-row list cap. 已分配只认 state=0/1 或 run：取消分配(state=2)
+        不再占用已分配；run-only 用例（分配行已被物理清理）仍算已分配。
+        """
+        ver = self.get_version(version_id)
+        if not ver:
+            raise ValueError("version_not_found")
+        # 只看本版启用用例，停用/移出版本的行不算数（也不会出现在两个视图里）。
+        ids = set(self.case_ids_filtered(version_id, enabled=True))
+        now = time.time()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT a.case_id, a.state, a.person_id, "
+                "COALESCE(p.name,'') AS person_name, a.due_at "
+                "FROM assignments a LEFT JOIN persons p ON p.id=a.person_id "
+                "WHERE a.version_id=? AND a.state IN (0,1)",
+                (int(version_id),)).fetchall()
+        assigned, pending, done, overdue = set(), set(), set(), set()
+        people = {}
+        for row in rows:
+            cid = row["case_id"]
+            if cid not in ids:
+                continue  # 停用/移出版本的脏分配记录不计入统计
+            assigned.add(cid)
+            person = people.setdefault(int(row["person_id"]), {
+                "person_id": int(row["person_id"]),
+                "person_name": row["person_name"],
+                "assigned": set(), "pending": set(), "done": set(),
+                "overdue": set()})
+            person["assigned"].add(cid)
+            if row["state"] == 0:
+                pending.add(cid)
+                person["pending"].add(cid)
+                if row["due_at"] and float(row["due_at"]) < now:
+                    overdue.add(cid)
+                    person["overdue"].add(cid)
+            elif row["state"] == 1:
+                done.add(cid)
+                person["done"].add(cid)
+        # 有执行记录但分配记录已被物理删除的用例：仍然算已分配，并计入已执行。
+        with self.lock:
+            run_rows = self.db.execute(
+                "SELECT r.case_id, r.person_id, "
+                "COALESCE(p.name,'') AS person_name, "
+                "MAX(CASE WHEN r.status<>'cancelled' THEN 1 ELSE 0 END) AS effective "
+                "FROM runs r LEFT JOIN persons p ON p.id=r.person_id "
+                "WHERE COALESCE(r.version_id,0)=? "
+                "GROUP BY r.case_id, r.person_id",
+                (int(version_id),)).fetchall()
+        for row in run_rows:
+            cid = row["case_id"]
+            if cid not in ids:
+                continue  # 停用/移出版本的执行记录同样不计入
+            assigned.add(cid)
+            effective = bool(row["effective"])
+            if effective:
+                done.add(cid)
+            pid = int(row["person_id"] or 0)
+            if not pid:
+                continue
+            person = people.setdefault(pid, {
+                "person_id": pid, "person_name": row["person_name"],
+                "assigned": set(), "pending": set(), "done": set(),
+                "overdue": set()})
+            person["assigned"].add(cid)
+            if effective:
+                person["done"].add(cid)
+        total = len(ids)
+        return {
+            "total": total,
+            "assigned": len(assigned),
+            "unassigned": total - len(assigned),
+            "pending": len(pending),
+            "overdue": len(overdue),
+            "done": len(done),
+            "rate": round(len(done) / len(assigned), 4) if assigned else 0,
+            "people": [{
+                "person_id": p["person_id"], "person_name": p["person_name"],
+                "assigned": len(p["assigned"]), "pending": len(p["pending"]),
+                "done": len(p["done"]), "overdue": len(p["overdue"]),
+            } for p in sorted(people.values(),
+                              key=lambda x: (-len(x["assigned"]), x["person_id"]))],
+        }
+
     def assignment_preview(self, version_id, case_ids, person_id, station_id=0):
-        """Preview before assigning: 共 N 条，其中 M 条已分配 (design §5.2.4)."""
+        """Preview before assigning: 共 N 条，其中 M 条已分配 (design §5.2.4).
+
+        One case belongs to one person inside a version, so cases already
+        pending for somebody else are reported as `taken` (with `taken_by`)
+        and are not counted in `will_assign`.
+        """
         ver = self.get_version(version_id)
         if not ver:
             raise ValueError("version_not_found")
@@ -1825,6 +2002,8 @@ class Store:
             else:
                 missing.append(cid)
         already = 0
+        taken = 0
+        holders = {}
         with self.lock:
             for cid in wanted:
                 dup = self.db.execute(
@@ -1832,22 +2011,49 @@ class Store:
                     "AND person_id=? AND COALESCE(station_id,0)=? AND state=0",
                     (int(version_id), cid, int(person_id or 0),
                      int(station_id or 0))).fetchone()
-                already += 1 if dup else 0
-        return {"total": len(wanted), "already": already,
-                "will_assign": len(wanted) - already,
+                if dup:
+                    already += 1
+                    continue
+                rows = self.db.execute(
+                    "SELECT a.person_id, COALESCE(p.name,'') AS name, "
+                    "COALESCE(s.name,'') AS station_name FROM assignments a "
+                    "LEFT JOIN persons p ON p.id=a.person_id "
+                    "LEFT JOIN stations s ON s.id=a.station_id "
+                    "WHERE a.version_id=? AND a.case_id=? AND a.state=0 "
+                    "AND a.person_id<>?",
+                    (int(version_id), cid, int(person_id or 0))).fetchall()
+                if rows:
+                    taken += 1
+                    for row in rows:
+                        key = (int(row["person_id"]), row["name"] or "",
+                               row["station_name"] or "")
+                        holders[key] = holders.get(key, 0) + 1
+        return {"total": len(wanted), "already": already, "taken": taken,
+                "taken_by": [{"person_id": pid, "person_name": name,
+                              "station_name": station, "count": n}
+                             for (pid, name, station), n in sorted(holders.items())],
+                "will_assign": len(wanted) - already - taken,
                 "missing": len(missing), "version_id": int(version_id),
                 "version_name": ver["name"]}
 
     def create_assignments(self, case_ids, person_id, due_at=None, version_id=0,
                            station_id=0):
-        """Returns the new ids. A pending (state=0) duplicate is skipped.
+        """Returns (created, skipped, invalid, conflicts, moved).
+
+        Rules (v1.1):
+        * One case belongs to one person inside a version: if another person
+          still holds a pending assignment for the same version+case it is
+          refused and reported in `conflicts` (nothing is written).
+        * A pending duplicate for the same person+station is `skipped`.
+        * Re-assigning the same case to the same person at another station
+          cancels the old pending row (`moved`) so it never exists twice.
 
         version_id defaults to the case row's own version so stage-1 callers
         keep the previous behaviour; the row always records a version.
         Baseline is never assignable: work is always handed out for a release.
         """
         now = time.time()
-        created, skipped, invalid = [], [], []
+        created, skipped, invalid, conflicts, moved = [], [], [], [], []
         ver = self.get_version(version_id) if version_id else None
         if ver and ver["kind"] == BASELINE_KIND:
             raise ValueError("baseline_cannot_assign")
@@ -1872,26 +2078,51 @@ class Store:
                 if dup:
                     skipped.append(dup["id"])
                     continue
+                holders = self.db.execute(
+                    "SELECT a.person_id, COALESCE(p.name,'') AS name, "
+                    "COALESCE(s.name,'') AS station_name FROM assignments a "
+                    "LEFT JOIN persons p ON p.id=a.person_id "
+                    "LEFT JOIN stations s ON s.id=a.station_id "
+                    "WHERE a.version_id=? AND a.case_id=? AND a.state=0 "
+                    "AND a.person_id<>? ORDER BY a.id",
+                    (vid, cid, person_id)).fetchall()
+                if holders:
+                    conflicts.append({"case_id": cid,
+                                      "person_id": int(holders[0]["person_id"]),
+                                      "person_name": holders[0]["name"] or "",
+                                      "station_name": holders[0]["station_name"] or ""})
+                    continue
+                old = self.db.execute(
+                    "SELECT id FROM assignments WHERE version_id=? AND case_id=? "
+                    "AND person_id=? AND state=0 AND COALESCE(station_id,0)<>?",
+                    (vid, cid, person_id, int(station_id or 0))).fetchall()
+                busy = any(self.db.execute(
+                    "SELECT 1 FROM runs WHERE assignment_id=? AND status='running' LIMIT 1",
+                    (o["id"],)).fetchone() for o in old)
+                if busy:
+                    conflicts.append({"case_id": cid, "person_id": int(person_id),
+                                      "person_name": "", "reason": "running"})
+                    continue
+                for o in old:
+                    self.db.execute("UPDATE assignments SET state=2 WHERE id=?",
+                                    (o["id"],))
+                    moved.append(o["id"])
                 cur = self.db.execute(
                     "INSERT INTO assignments(case_id,person_id,assigned_at,due_at,state,"
                     "version_id,station_id) VALUES(?,?,?,?,0,?,?)",
                     (cid, person_id, now, due_at, vid, int(station_id or 0)))
                 created.append(cur.lastrowid)
             self.db.commit()
-        return created, skipped, invalid
+        return created, skipped, invalid, conflicts, moved
 
     def delete_assignment(self, aid):
-        """Cancel: physical delete until a run was created from it, then state=2."""
+        """Cancel keeps the row as state=2 for audit/history, but it no longer
+        counts as assigned: the case returns to 未分配 unless another person
+        still has a valid assignment or the case has run records."""
         with self.lock:
-            used = self.db.execute("SELECT COUNT(*) FROM runs WHERE assignment_id=?",
-                                   (aid,)).fetchone()[0]
-            if used:
-                cur = self.db.execute("UPDATE assignments SET state=2 WHERE id=?", (aid,))
-                self.db.commit()
-                return "cancelled" if cur.rowcount else ""
-            cur = self.db.execute("DELETE FROM assignments WHERE id=?", (aid,))
+            cur = self.db.execute("UPDATE assignments SET state=2 WHERE id=?", (aid,))
             self.db.commit()
-            return "deleted" if cur.rowcount else ""
+            return "cancelled" if cur.rowcount else ""
 
     # ---- test platform: runs -----------------------------------------------
     def create_run(self, run_id, case_id, person_id, station_id, device="",
@@ -1973,11 +2204,24 @@ class Store:
     def set_run_rec(self, rid, state, reason=""):
         """Recorder state machine: start_pending/started/stop_pending/stopped/
         cancel_pending/cancelled/failed. Pending values survive a recorder
-        reconnect so the command can be replayed once the device is back."""
+        reconnect so the command can be replayed once the device is back.
+
+        The first `started` event also pins the video time origin: the recorder
+        sends it right after MediaRecorder.start(), so this server timestamp is
+        the wall-clock moment video t=0 corresponds to on the sample time axis.
+        Repeated `started` events keep the first anchor (already_recording)."""
+        now = time.time()
         with self.lock:
-            self.db.execute(
-                "UPDATE runs SET rec_state=?, rec_reason=?, rec_updated_at=? WHERE id=?",
-                (state, reason, time.time(), rid))
+            if state == "started":
+                self.db.execute(
+                    "UPDATE runs SET rec_state=?, rec_reason=?, rec_updated_at=?, "
+                    "video_started_at=CASE WHEN video_started_at>0 "
+                    "THEN video_started_at ELSE ? END WHERE id=?",
+                    (state, reason, now, now, rid))
+            else:
+                self.db.execute(
+                    "UPDATE runs SET rec_state=?, rec_reason=?, rec_updated_at=? WHERE id=?",
+                    (state, reason, now, rid))
             self.db.commit()
 
     def pending_rec_runs(self, station_id):
@@ -1998,6 +2242,15 @@ class Store:
                 "WHERE id=?", (filename, int(total_bytes), rid))
             self.db.commit()
 
+    def delete_video_group(self, run_id):
+        """Manual delete from the results page: the whole run group is gone."""
+        with self.lock:
+            self.db.execute(
+                "UPDATE runs SET video='', video_state='deleted', uploaded_bytes=0 "
+                "WHERE id=? OR video=? OR video LIKE ?",
+                (run_id, run_id + ".mp4", run_id + "-%.mp4"))
+            self.db.commit()
+
     def expire_video_group(self, run_id):
         """Artifact retention drops a whole run group; clear the DB link once."""
         with self.lock:
@@ -2007,6 +2260,119 @@ class Store:
                 (run_id, run_id + ".mp4", run_id + "-%.mp4"))
             self.db.commit()
             return cur.rowcount
+
+    # ---- run log capture (stage 5) -----------------------------------------
+    def set_run_log_state(self, rid, state, error=None):
+        """Only the log aggregate columns; never touches the run status."""
+        with self.lock:
+            if error is None:
+                self.db.execute("UPDATE runs SET log_state=? WHERE id=?",
+                                (state, rid))
+            else:
+                self.db.execute("UPDATE runs SET log_state=?, log_error=? WHERE id=?",
+                                (state, str(error or "")[:120], rid))
+            self.db.commit()
+
+    def set_run_log_pkg(self, rid, pkg):
+        """Record the package the agent actually attached to. Only fills a
+        missing starting package; an explicit runs.pkg from the app wins."""
+        with self.lock:
+            self.db.execute(
+                "UPDATE runs SET pkg=? WHERE id=? AND (pkg IS NULL OR pkg='')",
+                (str(pkg or "")[:120], rid))
+            self.db.commit()
+
+    def upsert_log_segment(self, run_id, seg, pkg, nbytes, lines,
+                           started_at="", ended_at=""):
+        """First arrival wins; a retransmission changes nothing.
+
+        Returns True when the segment row was created, False when it already
+        existed or the run no longer keeps logs (pass/discarded/deleted)."""
+        now = time.time()
+        with self.lock:
+            run = self.db.execute("SELECT log_state FROM runs WHERE id=?",
+                                  (run_id,)).fetchone()
+            if not run or (run["log_state"] or "none") in ("discarded", "deleted",
+                                                           "expired"):
+                return False
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO run_log_segments"
+                "(run_id,seg,pkg,bytes,lines,started_at,ended_at,uploaded_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (run_id, int(seg), str(pkg or "")[:120], int(nbytes or 0),
+                 int(lines or 0), str(started_at or "")[:40],
+                 str(ended_at or "")[:40],
+                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))))
+            created = cur.rowcount > 0
+            row = self.db.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b "
+                "FROM run_log_segments WHERE run_id=?", (run_id,)).fetchone()
+            self.db.execute(
+                "UPDATE runs SET log_segments=?, log_bytes=?, "
+                "log_state=CASE WHEN log_state IN ('none','pending') "
+                "THEN 'pending' ELSE log_state END WHERE id=?",
+                (int(row["n"]), int(row["b"]), run_id))
+            self.db.commit()
+            return created
+
+    def get_log_segments(self, run_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM run_log_segments WHERE run_id=? ORDER BY seg",
+                (run_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def finish_log(self, run_id, seg_total, error=""):
+        """Reconcile segment receipts against the agent's seg_total."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT COUNT(*) AS n FROM run_log_segments WHERE run_id=?",
+                (run_id,)).fetchone()
+            got = int(row["n"] if row else 0)
+            try:
+                want = int(seg_total or 0)
+            except (TypeError, ValueError):
+                want = 0
+            if want <= 0:
+                state = "uploaded" if got else "none"
+            elif got >= want:
+                state = "uploaded"
+            else:
+                state = "partial"
+            self.db.execute(
+                "UPDATE runs SET log_state=?, log_error=? WHERE id=?",
+                (state, str(error or "")[:120], run_id))
+            self.db.commit()
+            return state
+
+    def _drop_log_segments(self, run_id, state):
+        with self.lock:
+            self.db.execute("DELETE FROM run_log_segments WHERE run_id=?", (run_id,))
+            self.db.execute(
+                "UPDATE runs SET log_state=?, log_segments=0, log_bytes=0 WHERE id=?",
+                (state, run_id))
+            self.db.commit()
+
+    def expire_log_group(self, run_id):
+        """Retention removed the files: keep the run history, drop the payload."""
+        self._drop_log_segments(run_id, "expired")
+
+    def delete_log_group(self, run_id):
+        """Manual delete (or cancel): the payload is gone on purpose."""
+        self._drop_log_segments(run_id, "deleted")
+
+    def discard_log_group(self, run_id):
+        """pass 按口径不留日志：结单即删，状态固定为 discarded。"""
+        self._drop_log_segments(run_id, "discarded")
+
+    def stale_pending_logs(self, hours=24):
+        """Runs still waiting for log segments long after they ended."""
+        cutoff = time.time() - float(hours) * 3600
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id FROM runs WHERE log_state='pending' AND status<>'running' "
+                "AND COALESCE(ended_at, started_at, 0) < ?", (cutoff,)).fetchall()
+        return [r["id"] for r in rows]
 
     def expire_stale_runs(self, hours=12):
         cutoff = time.time() - float(hours) * 3600
@@ -2022,7 +2388,8 @@ class Store:
     def list_results(self, case_id=None, person_id=None, status=None,
                      day_start=None, day_end=None, limit=50, offset=0,
                      version_id=0, latest=False, ended_start=None, ended_end=None,
-                     include_voided=False, project_id=0, q=""):
+                     include_voided=False, project_id=0, q="",
+                     station_id=0, log_state="", video_state=""):
         where, args = [], []
         if q:
             # 用例标题 / 用例编号 / 备注；转义 % _ \，ASCII 大小写不敏感（SQLite LIKE 默认）
@@ -2043,6 +2410,15 @@ class Store:
         if version_id:
             where.append("r.version_id=?")
             args.append(int(version_id))
+        if station_id:
+            where.append("r.station_id=?")
+            args.append(int(station_id))
+        if log_state:
+            where.append("IFNULL(r.log_state,'none')=?")
+            args.append(log_state)
+        if video_state:
+            where.append("IFNULL(r.video_state,'none')=?")
+            args.append(video_state)
         if status:
             where.append("r.status=?")
             args.append(status)
@@ -2071,6 +2447,8 @@ class Store:
                 "LEFT JOIN project_versions v ON v.id=r.version_id")
         sql = ("SELECT r.*, c.title AS case_title, c.suite AS case_suite, "
                "c.case_no AS case_no, c.priority AS case_priority, "
+               "c.module_l1 AS module_l1, c.module_l2 AS module_l2, "
+               "c.module_l3 AS module_l3, "
                "p.name AS person_name, s.name AS station_name, "
                "v.name AS version_name " + base)
         if where:

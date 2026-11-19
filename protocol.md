@@ -20,6 +20,12 @@
 
 **v1.0 变化（复测保留历史 P4）**：`runs` 补 `rerun_of`（指向上一有效 run，旧行空串，启动时幂等迁移）。新增 `POST /api/test/assignments/<id>/rerun`（对已跑完的分配再开一次 run）、`GET /api/test/results/history?case_id=`（按用例翻历史）、`GET /api/test/runs/completed?person_id=&date=`（执行端问「某人今天跑完哪些」）。结果列表默认 `latest=1`：**同一版本 + 同一用例 + 同一执行人**只留最新一条，不同人各一行；行内新增 `attempt/attempts/is_latest/rerun_of`。作废 run 不算一次复测、不进历史、不占编号。`tasks` 的 `done_today` 改为按 `ended_at` 统计，与 completed 列表一致。WebSocket 帧格式与消息类型不变。
 
+**v1.1 变化（run 日志采集，可选、默认关闭）**：`runs` 新增 `log_state/log_segments/log_bytes/log_error`，新增 `run_log_segments` 段元数据表；日志正文按 run 段存 `server/logs/<run_id>-<NN>.log.gz`（gzip）。新增 Agent 下行 `log_start` / `log_stop`、上行 `log_event`，以及 `POST /api/test/log/upload`、`GET /api/test/log/<file>`、`DELETE /api/test/logs/<run_id>` 三个 HTTP 接口。功能由 `--run-logcat-devices` 控制，**默认空 = 关闭**；关闭时不下发任何 `log_*` 消息、不产生日志文件。日志配额独立于视频：`--log-days 14`、`--log-gb 30`、`--log-max-mb 50`。结果行新增 `logs` 字段。
+
+**v1.2 变化（分配互斥）**：**同一版本内一条用例只归一个人**。`assignments/preview` 增加 `taken` / `taken_by`（已被其他执行人待办的条数与归属），`will_assign = total - already - taken`；`assignments` 创建时同样跨执行人判重，被拒的进 `conflicts`（不写库），换工位重分时同人同用例的旧待办自动置 `state=2` 并列入 `moved`。`GET /api/test/tasks` 支持 `station_id`（只返回该工位待办，未带时退回全部工位）并按用例去重，执行端列表可按 `station_name` 显示工位。WebSocket 帧格式与消息类型不变。
+
+**v1.2 日志口径（只保留 fail）**：执行中照常采集；`POST /api/test/runs/<id>/result` 提交 **pass** 时服务端在**同一请求内**下发 `log_stop{discard:true}` 并整组删除该 run 的日志段，`runs.log_state='discarded'`（`log_segments/log_bytes=0`），不等采集端确认；`fail` 保留并照常对账为 `uploaded/partial`。pass 之后的迟到段上传一律 409 `log_discarded`（已落盘也会删除），迟到的 `log_event(stopped)` 不会把状态改回 `uploaded`。断网/超时/未结单的 run 不预删，补传后按最终结果处理。结果行 `logs.state='discarded'` 在页面上显示「不保留」，不显示为丢文件。历史日志不回溯删除。
+
 ## 端点
 
 | 路径 | 用途 |
@@ -32,7 +38,7 @@
 | `GET /api/devices` | 可见设备列表（agent_id / 在线状态 / 当前包名 / 应用名 / 样本数）。在线设备 + 离线未满 10 分钟的才返回，更久的历史会话只存在于会话列表 |
 | `GET /api/sessions` | 会话列表（含样本数）与当前设备状态 |
 | `GET /api/labels` | 应用名映射 `{包名: 显示名}` |
-| `GET /api/history?session=<id>` | 历史样本 + 事件 + 错误，用于回放 |
+| `GET /api/history?session=<id>` | 历史样本 + 事件 + 错误，用于回放；另带 `video`（录像回放用，见下） |
 | `GET /api/errors?session=<id>` | 错误统计：`total`（条数）、`summary`（按指纹聚类的 Top，含首末时间与完整栈）、`series`（每分钟错误率序列） |
 | `GET /api/csv?session=<id>` | 导出会话 CSV（带 UTF-8 BOM） |
 | `GET /api/version` | `{hash, ts}` — Server 本机 agent/common 代码的内容哈希（执行端自升级的比对基准） |
@@ -71,8 +77,8 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 | `GET` | `/api/test/versions/<id>/unpulled` | 本版未纳入的基线用例 `{items[],unpulled,new,baseline_cutoff}`；`group=new` 为建版后基线新增的行 |
 | `GET` | `/api/test/versions/<id>/diff` | 四计数 + 差异三栏：`pulled/added/modified/dropped/case_count/diff_total/unpulled/baseline_total` 与 `items{added,modified,dropped}` |
 | `GET` | `/api/test/assignments?person_id=&state=&version_id=` | 分配列表 |
-| `POST` | `/api/test/assignments/preview` | 分配前预览 `{person_id, case_ids[], version_id, station_id?}` → `{total,already,will_assign,missing,version_id,version_name}`；基线 400 `baseline_cannot_assign` |
-| `POST` | `/api/test/assignments` | 批量分配 `{person_id, case_ids[], version_id, station_id?, due_at?}`；**必须指定发布版本**（基线 400 `baseline_cannot_assign`），不在版本生效集的 id 进 `invalid`；按 `version_id+case_id+person_id+station_id` 判重，返回 `created(ids)/skipped/invalid` |
+| `POST` | `/api/test/assignments/preview` | 分配前预览 `{person_id, case_ids[], version_id, station_id?}` → `{total,already,taken,taken_by[],will_assign,missing,version_id,version_name}`；`taken` 为已被**其他执行人**待办的条数（`taken_by` 给出归属），基线 400 `baseline_cannot_assign` |
+| `POST` | `/api/test/assignments` | 批量分配 `{person_id, case_ids[], version_id, station_id?, due_at?}`；**必须指定发布版本**（基线 400 `baseline_cannot_assign`），不在版本生效集的 id 进 `invalid`；**同一版本一条用例只归一个人**：他人仍待办的进 `conflicts`（不写库），同人同工位重复进 `skipped`，换工位的旧待办自动置 `state=2` 并列入 `moved`；返回 `ids/skipped/invalid/conflicts/moved` |
 | `DELETE` | `/api/test/assignments/<id>` | 无 run 时物理删除，有 run 时置 `state=2`（取消），返回 `deleted`/`cancelled` |
 | `POST` | `/api/test/assignments/<id>/rerun` | 复测：对已跑完的分配再开一次 run（见下「复测与历史」） |
 | `POST` | `/api/test/runs` | 开工：`{case_id, person_id, station_id, assignment_id?, pkg?, version_id?, executor_version?, executor_code?, recorder_version?, recorder_code?}`；工位占用返回 409 `station_busy`；响应带 `perf`、`session_id`、`perf_reason`、`recorder_online`；`version_id` 缺省取用例版本；版本字段缺省按空串/0 落库（旧版 App 兼容） |
@@ -81,7 +87,7 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 | `GET` | `/api/test/results?date=&person_id=&status=&case_id=&project_id=&version_id=&latest=&q=&page=&page_size=` | 结果列表（join 用例 / 人员 / 工位），含 `video`、`video_state`、`uploaded_bytes`、真实 `perf`（`session_perf_summary`）、`rec_state`、App 版本对账（`executor_version/executor_code/recorder_version/recorder_code`，未上报为空串/0）与看板深链 `replay`；`date` 按**结束时间落天**（仅 `status=running` 用开始时间）；`latest` 默认 1（同版本 + 用例 + 执行人只留最新），行内带 `attempt/attempts/is_latest/rerun_of`；`project_id` 用于「基线」范围下看整个项目；`q` 见下「记录页筛选与搜索」 |
 | `GET` | `/api/test/results/history?case_id=&person_id=&version_id=&q=&include_voided=&page=&page_size=` | 按用例翻历史，按 `started_at` 倒序；作废 run 默认不出现（`include_voided=1` 才带出）；缺 `case_id` 400 `case_id_required`；`q` 同上 |
 | `GET` | `/api/test/runs/completed?person_id=&date=&case_id=&version_id=&q=&include_voided=&page=&page_size=` | 某人某天跑完了哪些（按 `ended_at`，默认当天）；缺 `person_id` 400 `person_id_required`；`q` 同上 |
-| `GET` | `/api/test/tasks?person_id=` | 某人待办 / 进行中 / 今日完成 |
+| `GET` | `/api/test/tasks?person_id=&station_id=` | 某人待办 / 进行中 / 今日完成；带 `station_id` 只返回该工位待办，同一用例只出现一次（新分配优先） |
 | `GET` `POST` | `/api/test/persons` | 人员列表 / 新建 |
 | `PUT` `DELETE` | `/api/test/persons/<id>` | 修改 / 停用（软删 `active=0`） |
 | `GET` `POST` | `/api/test/stations` | 工位列表 / 新建。列表返回 `stations[]`（每行带 `agent_online` / `recorder_online`）、`devices[]`（可绑定设备：在线在前，最近 7 天出现过的离线设备在后并带 `last_seen`；更早的历史设备不列出）、`online_devices[]`（此刻在线的设备号）。新建要求 `device` 此刻在线，否则 400 `device_offline` / `unknown_device`；重复绑定 409 `station_device_exists`；失败时 `message` 是可直接展示的中文 |
@@ -93,6 +99,9 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 | `GET` | `/api/test/home` | 首页车间地图：今日账 + 每台工位的方块状态、三路连接、正在跑与最近一次结果；见下「车间地图口径」 |
 | `POST` | `/api/test/upload?run=<run_id>&seg=<n>` | multipart 流式上传，字段名 `file`（见下） |
 | `GET` | `/api/test/video/<文件名>` | 视频点播，支持 `Range`（见下） |
+| `POST` | `/api/test/log/upload?run=<run_id>&seg=<n>` | run 日志段上传（multipart：`file` + `pkg/lines/started_at/ended_at`）；同段重复 409 `already_uploaded`，run 已取消 409 `run_cancelled`；见下「run 日志采集口径」 |
+| `GET` | `/api/test/log/<文件名>` | 日志段下载，`application/gzip`，文件名白名单防穿越；见下 |
+| `DELETE` | `/api/test/logs/<run_id>` | 整组删除该 run 的全部日志段与段元数据，`log_state='deleted'`；见下 |
 | `GET` | `/api/test/app/version?app=executor&code=10099` | App 更新清单：`latest{code,name,size,sha256,notes,mandatory,published_at}`、`update`、`mandatory`、`min_supported{code}`、`url`、`size`、`sha256`、`notes`、`policy`；见下「App 自动更新」 |
 | `GET` `HEAD` | `/api/test/app/download/<app>/<file>` | APK 下载，`application/vnd.android.package-archive`，支持 `Range`（206/416）；文件名白名单 + 目录逃逸校验，否则 404 |
 | `POST` | `/api/test/app/report` | App 上报下载/校验/安装失败（可选）：`{app,code,event,file?,detail?}` → 202，只记日志，不阻断 |
@@ -194,8 +203,8 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 - **基线改动不自动进版本**：基线新增行只出现在未纳入清单，需「从基线追加」；基线修改已拉取且未被覆盖的行是共享内容，会即时影响所有未覆盖版本（`GET /cases/<id>/impact` 给出清单，保存前提示）。
 - **四计数统一口径**：`本版用例数 = 已拉入 − 剔除 + 新增`；`差异合计 = 新增 + 修改 + 剔除`；`未纳入数 = 基线总数 − 已拉入`；`基线总数` 为项目基线全部行。
 - **类型归一**：`case_type` 取 `func/perf/other`；原文含「性能」/`perf` → `perf`，含「功能」/`func` → `func`，其余（含空）→ `other`，原值保留在 `case_type_raw`。
-- **分配页筛选**：三级模块树 + 类型筛选为「并且」；树为空层级通配（点父节点=其下全部），缺级补「未分类」；切换任一条件重新计数、清空勾选、回到第 1 页。列表分页（`page/page_size`，上限 200）；勾选用 id 集合跨页保留，「全选筛选结果」走 `/cases/ids`。
-- **分配只认版本**：基线视图不提供分配入口；目标区为人员 / 工位 / 版本，提交前先 `assignments/preview` 预览「共 N 条，其中 M 条已分配」，确认后才写库。
+- **分配页筛选**：三级模块树 + 类型筛选为「并且」；树为空层级通配（点父节点=其下全部），缺级补「未分类」；切换任一条件重新计数、清空勾选、回到第 1 页。列表分页（`page/page_size`，上限 200）；勾选用 id 集合跨页保留，「全选筛选结果」走 `/cases/ids`。分配页三处请求（`/cases`、`/cases/tree`、`/cases/types`）固定带 `unassigned=1`：只列**本版当前无人待办**的用例（`assignments.state=0` 视为占用，已执行 `state=1` 不算），树计数与类型计数同口径。
+- **分配只认版本**：基线视图不提供分配入口；目标区为人员 / 工位 / 版本，提交前先 `assignments/preview` 预览「共 N 条，其中 M 条已分配 / K 条已被他人待办」，确认后才写库。**同一版本内一条用例只归一个人**；换工位重分时同人同用例的旧待办自动取消。
 
 ### 用例导入（P3 口径）
 
@@ -315,21 +324,47 @@ Server 落库到 `runs.rec_state`（`start_pending/started/stop_pending/stopped/
 
 - **按体积切片**：`MediaRecorder.setMaxFileSize`，阈值约 **295 MB**（由标称 720p 2.5 Mbps + AAC 128k 折算 15 分钟得出，`SLICE_BYTES`），到量轮转并预建下一段，录制不中断。实测静态画面约 **0.75–0.8 Mbps**（15 分钟仅约 90 MB），所以单段时长可能**显著超过 15 分钟**，不承诺「每 15 分钟一段」。
 - **按段独立、幂等**：`POST /api/test/upload?run=<id>&seg=<n>`，每段单独重传；同段重传直接覆盖（先写 `.part` 再 `os.replace` 原子改名），不返回冲突。某段失败只影响该段，已成功的段保持可用。
-- 单文件上限 **500 MB**（超过返回 413 `file_too_large`，`.part` 清理）；中途断线残留的 `.part` 超过 24 小时由清理任务删除。
+- 单文件上限 **500 MB**（超过返回 413 `file_too_large`，`.part` 清理）；中途断线残留的 `.part` 只在显式开启保留策略后才按 24 小时清理，默认保留。
 - 每次上传成功后按组重算总字节数写回 `runs.uploaded_bytes`，`runs.video` 指向编号最小的段；响应 `{ok, file, bytes, seg, segments, total_bytes}`。
-- **过期按 run 整组删除**：`--artifact-days`（默认 14 天，按组内最新 mtime 判定）与 `--artifact-gb`（默认 300 GB）双上限，超限时按组最旧优先整组删除，绝不只删前几段；删除后对应 run 置 `video_state='expired'`。
+- **默认不自动删除**：`--artifact-days` 与 `--artifact-gb` 默认 **0（关闭）**，显式开启后才按组内最新 mtime 判年龄、按组最旧优先整组删除，绝不只删前几段；删除后对应 run 置 `video_state='expired'`。占用到 `--warn-video-gb`（默认 300 GB）只在界面提示导出后手动删，不删文件。
 - 点播：`GET /api/test/video/<文件名>` 校验文件名白名单 `^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}(?:-[0-9]{2})?\.mp4$` 并确认解析后的父目录就是 `server/artifacts/`（杜绝路径穿越，非法名 404）。`Range: bytes=a-b` / `bytes=-n` 返回 206 + `Content-Range`，其余 `Accept-Ranges: bytes`；`HEAD` 返回与 `GET` 相同的头、无响应体。
+- **回放页取录像**：`GET /api/history` 响应带 `video`：`{state, run_id, session_id, anchor_ts, estimated, segments[], started_at, ended_at}`。`state` 为 `ready`（至少一段文件仍在磁盘）/`pending`/`expired`/`deleted`/`none`；`segments` 每段 `{seg, file, bytes, url}`（按段号升序，只列真实存在的文件）；`anchor_ts` 是视频 t=0 对应的服务器时间，`estimated=true` 表示该 run 录制时还没有锚点、用 `started_at` 估算。会话没有对应 run 时返回 `{state:"none", reason:"no_run", segments:[]}`。
+
+### run 日志采集口径
+
+> 可选功能，**默认关闭**。启动参数 `--run-logcat-devices=<device[,device...]>` 为空时，创建/结单/取消 run 都不下发任何 `log_*` 消息，也不写日志目录。
+
+- **开关与灰度**：只有列出的工位在创建 run 时才下发 `log_start`；回滚只需从参数移除该设备并重启 Server（Agent 侧代码沉默，不采集）。
+- **开始**：run 创建时按顺序判断——开关含该设备、`runs.pkg` 非空、Agent 在线；任一不满足则 `log_state='none'`（未启用/无包名）或 `'failed'` + `log_error='agent_offline'`。满足则置 `pending` 并下发 `log_start {run_id, device, pkg, segment_seconds:900, max_segment_bytes, server_time}`。
+- **段命名**：`server/logs/<run_id>-<NN>.log.gz`，NN 从 `01` 起，按 15 分钟切段（Agent 以 `log_start` 为 0 点独立计时）；gzip 压缩，正文不进 DB。
+- **上传**：`POST /api/test/log/upload?run=<id>&seg=<n>`，multipart 字段 `file`（必填，gzip 字节）与段元数据 `pkg`（**该段实际采集的包名**，中途换包后的新段记新包名）、`lines`、`started_at`、`ended_at`。先写 `.part` 再原子改名；成功后 upsert `run_log_segments` 并重算 `runs.log_segments/log_bytes`（仅在 `none/pending` 时把状态提升为 `pending`）。同 run 同 seg 重复上传返回 409 `already_uploaded`，**不覆盖首到元数据**；单段上限 `--log-max-mb`（默认 50 MB），超限 413 `file_too_large` 且不阻塞其他段。
+- **结束**：result 结单时若 `log_state='pending'` 下发 `log_stop {run_id, discard:false}`；Agent 停 logcat、flush 当前段、补齐上传后上报 `log_event{kind:'stopped', seg_total, lines, bytes, error}`。Server 对账：已收段数 == `seg_total` → `uploaded`，否则 `partial`。
+- **取消**：先下发 `log_stop {run_id, discard:true}`（Agent 停止并丢弃未上传段，不再补传），随后整组删除已有文件、删除段元数据，`log_state='deleted'`（作废 run 不保留日志）。
+- **失败**：Agent 定位不到进程时上报 `log_event{kind:'failed', reason:'app_not_running'}`，run 继续执行；`log_state='failed'`，`log_error` 记原因（`app_not_running|logcat_unavailable|pkg_unknown|agent_offline|upload_lost|segment_too_large`）。run 结束 24 h 仍 `pending` 的兜底置 `failed/upload_lost`。
+- **保留与清理**：默认**不自动删除**（`--log-days` / `--log-gb` 默认 0）；显式开启后按 `<run_id>` 前缀整组删除，绝不止删前段，清理后 `log_state='expired'`、`log_bytes=0`、`log_segments=0` 并删除段元数据。`.part` 也只在开启后才按 24 h 清理。占用到 `--warn-log-gb`（默认 30 GB）只在界面提示导出后手动删。与视频保留策略完全独立。
+- **下载**：`GET /api/test/log/<文件名>` 校验 `^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}(-[0-9]{2})?\.log\.gz$`，`Content-Type: application/gzip`；非法名/穿越 404。
+- **结果行**：`GET /results`、`/results/history`、`/runs/completed` 的每行新增 `logs:{state,segments,bytes,error,segments_detail[]}`；`segments_detail` 每段含 `seg/pkg/bytes/lines/started_at/ended_at/url`，`url` 只对磁盘上真实存在的段生成，避免死链。
+- **Agent 职责边界**：Server 只做开关、控制消息、归档与对账，不直接连盒子；过滤在 Agent 进程内完成，只保留 W/E/crash/ANR，I/D/V 与其他 tag 不上传。日志不依赖录制 APP，也不参与 `rec_*` 链路。
+
+### 存储预警口径（只提示，不删除）
+
+`GET /api/test/storage?token=` 返回 `{ok, warn, items[], database_bytes, disk_total, paths, auto_delete:false, hint}`：
+
+- `items[]` 三项：`videos`（`artifacts/*.mp4` 合计）、`logs`（`logs/*.log.gz` 合计）、`disk_free`（视频目录所在卷剩余，`lower_better`）。
+- 每项带 `bytes`、`warn_bytes`（预警线，`--warn-video-gb` 300 / `--warn-log-gb` 30 / `--warn-disk-free-gb` 10）与 `warn`；`warn` 为真时测试页顶部显示占用、剩余空间与该导出建议。
+- 接口只读：不删文件、不改库；`auto_delete` 固定 `false`。
 
 ### 表（`server/storage.py`）
 
 - `persons(id, name, code, active, created_at)`
 - `stations(id, name, device, agent_id, created_at)`
 - `cases(id, suite, title, precondition, steps, expected, priority, enabled, created_at, updated_at, project_id, version_id, case_no, owner_kind, baseline_case_id, case_type, case_type_raw, module_l1, module_l2, module_l3)` — `owner_kind`: `baseline` / `version`；`module_l1/l2/l3` 为三级模块路径
-- `assignments(id, case_id, person_id, version_id, station_id, assigned_at, due_at, state)` — `state`: 0 待办 / 1 执行中 / 2 取消；判重 `(version_id, case_id, person_id, station_id)` 且 `state=0`
+- `assignments(id, case_id, person_id, version_id, station_id, assigned_at, due_at, state)` — `state`: 0 待办 / 1 执行中 / 2 取消；**同一版本内一条用例只允许一个人持有待办**（跨执行人互斥），同人同工位判重 `(version_id, case_id, person_id, station_id)` 且 `state=0`，换工位时旧待办自动置 `state=2`
 - `projects(id, name, code, active, note, created_at)`；`project_versions(id, project_id, name, kind, source_version_id, baseline_cutoff, state, pkg, note, created_at, archived_at)` — `kind`: `baseline` / `release`
 - `version_pull_items(version_id, baseline_case_id, pulled_at)` — 建版/追加时勾选的凭据
 - `version_case_changes(id, version_id, op, baseline_case_id, case_id, changed_fields, created_at, updated_at)` — `op`: `add` / `modify` / `drop`
-- `runs(id PK, case_id, person_id, assignment_id, station_id, device, session_id, pkg, status, note, started_at, ended_at, video, video_state, uploaded_bytes, rec_state, rec_reason, rec_updated_at, created_at)` — `status`: `running` / `pass` / `fail` / `skip` / `blocked` / `error` / `cancelled`（作废，默认不出现在结果列表）
+- `runs(id PK, case_id, person_id, assignment_id, station_id, device, session_id, pkg, status, note, started_at, ended_at, video, video_state, uploaded_bytes, video_started_at, rec_state, rec_reason, rec_updated_at, created_at, log_state, log_segments, log_bytes, log_error)` — `status`: `running` / `pass` / `fail` / `skip` / `blocked` / `error` / `cancelled`（作废，默认不出现在结果列表）；`log_state`: `none` / `pending` / `uploaded` / `partial` / `failed` / `expired` / `deleted`；`video_started_at` 是录像 t=0 对应的服务器时间（收到录制端 `started` 事件时写入，只写首次），用于回放时把视频时间对齐到样本时间轴
+- `run_log_segments(run_id, seg, pkg, bytes, lines, started_at, ended_at, uploaded_at, PK(run_id, seg))` — 每段一行，`pkg` 是该段实际采集的包名，用于中途换包后的对账
 
 老库通过 `PRAGMA table_info` + `ALTER TABLE` 自动补列（`runs.pkg`、`sessions.case_run_id` 等），无需手工迁移。
 
@@ -381,9 +416,23 @@ Server 落库到 `runs.rec_state`（`start_pending/started/stop_pending/stopped/
     "fp":"line:EGameEngineFailed to load texture <n>",
     "msg":"Failed to load texture 10483","count":3}]}
 ```
-采集范围：被测应用进程的错误级及以上日志 + 系统 tag 白名单（`ActivityManager` 的 ANR/死亡行、`lowmemorykiller`、`DEBUG`/`libc`/`tombstoned` 的 native 崩溃）；指纹对数字/十六进制地址归一化，同类错误重复出现只累计 `count`。走与样本相同的 spool/ack 通道，`errors` 表唯一约束 `(session_id, device, rec_seq, item_idx)`，重放幂等。配置：`log_capture`（默认开）、`log_level`（E/W）、`log_keywords`（正则白名单，命中即抓不看级别）、`log_raw_path`（原始行滚动落盘 2MB×2）。
+采集范围：被测应用进程的错误级及以上日志 + 系统 tag 白名单（`ActivityManager` 的 ANR/死亡行、`lowmemorykiller`、`DEBUG`/`libc`/`tombstoned` 的 native 崩溃）；指纹对数字/十六进制地址归一化，同类错误重复出现只累计 `count`。走与样本相同的 spool/ack 通道，`errors` 表唯一约束 `(session_id, device, rec_seq, item_idx)`，重放幂等。配置：`log_capture`（默认开）、`log_level`（E/W）、`log_keywords`（正则白名单，命中即抓不看级别）、`log_raw_path`（原始行只追加落盘，不自动滚动删除）。
 
 **`status`** — 预留，用于 Agent 心跳与设备状态更新。
+
+**`log_event`** — run 日志采集的生命周期事件（不参与 seq/spool/ack，失败只记服务端日志，不影响 run）
+```json
+{"type":"log_event","run_id":"20261116-101500-abcd","kind":"started",
+ "pkg":"com.example.game","pid":4242}
+{"type":"log_event","run_id":"20261116-101500-abcd","kind":"failed",
+ "reason":"app_not_running"}
+{"type":"log_event","run_id":"20261116-101500-abcd","kind":"segment","seg":2,
+ "pkg":"com.example.game","lines":120,"bytes":34567,
+ "started_at":"2026-11-16 10:15:00","ended_at":"2026-11-16 10:30:00"}
+{"type":"log_event","run_id":"20261116-101500-abcd","kind":"stopped",
+ "seg_total":3,"lines":800,"bytes":120000,"error":""}
+```
+`kind` ∈ `started|failed|segment|stopped`；未知 kind 忽略。`failed.reason` ∈ `app_not_running|logcat_unavailable|pkg_unknown|agent_offline`。`stopped.seg_total` 用于与已收段数对账（相等 `uploaded`，否则 `partial`）。
 
 ### Server → Agent
 
@@ -392,6 +441,8 @@ Server 落库到 `runs.rec_state`（`start_pending/started/stop_pending/stopped/
 | `session` | `session_id, running, pkg, server_time` | 连接建立、开始/停止会话时下发；Agent 据此更新会话与时钟 offset |
 | `ack` | `seq, session` | 确认已落库的样本，Agent 据此清理 spool |
 | `command` | `cmd=pkg, pkg` | 切换被测应用包名 |
+| `log_start` | `run_id, device, pkg, segment_seconds, max_segment_bytes, server_time` | 开始为某次 run 采日志；仅在 `--run-logcat-devices` 含该设备且 Agent 在线时下发 |
+| `log_stop` | `run_id, discard, server_time` | 停止采集；`discard=true` 表示取消的 run 丢弃未上传段、不再补传 |
 
 ### Viewer → Server（统一 `{"type":"command", ...}`）
 

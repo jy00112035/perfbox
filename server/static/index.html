@@ -106,6 +106,31 @@
     <button class="btn" id="btn-back-results">返回测试结果</button>
   </div>
 
+  <section class="replay-video" id="replay-video" hidden>
+    <div class="rv-player">
+      <video id="rv-video" playsinline preload="metadata"></video>
+      <div class="rv-progress" id="rv-progress" title="拖动调整播放进度">
+        <div class="rv-progress-fill" id="rv-progress-fill"></div>
+      </div>
+      <div class="rv-controls">
+        <button type="button" class="rv-btn" id="rv-play" aria-label="播放或暂停">▶</button>
+        <span class="rv-time" id="rv-time">00:00 / 00:00</span>
+        <span class="rv-seg" id="rv-seg"></span>
+        <span class="rv-flex"></span>
+        <span class="rv-offset-label">对齐偏移</span>
+        <button type="button" class="rv-btn" id="rv-off-minus" title="播放头向左微调 0.1 秒">−0.1s</button>
+        <span class="rv-offset" id="rv-offset" title="双击归零">0.0s</span>
+        <button type="button" class="rv-btn" id="rv-off-plus" title="播放头向右微调 0.1 秒">+0.1s</button>
+      </div>
+      <div class="rv-note" id="rv-note" hidden></div>
+    </div>
+    <aside class="rv-readout">
+      <div class="rv-clock"><span>当前时刻</span><strong id="rv-clock">—</strong></div>
+      <ul class="rv-values" id="rv-values"></ul>
+      <div class="rv-tip">拖动任意曲线或上方进度条，可让视频与曲线同步跳转</div>
+    </aside>
+  </section>
+
   <section class="sheet active" id="sheet-perf" role="tabpanel">
 
     <section class="kpis" id="kpis">

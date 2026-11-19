@@ -46,6 +46,16 @@
     cursor: pointer; }
   .op-link:hover { text-decoration: underline; }
   .op-link.danger { color: #dc2626; }
+  .btn.danger { color: #dc2626; border-color: #fecaca; }
+  .storage-alert { display: flex; gap: 14px; align-items: flex-start; justify-content: space-between;
+    margin-bottom: 12px; padding: 11px 14px; border-radius: 10px; background: #fffbeb;
+    border: 1px solid #fde68a; color: #92400e; font-size: 12px; line-height: 1.55; }
+  .storage-alert[hidden] { display: none; }
+  .storage-alert strong { display: block; font-size: 13px; color: #b45309; margin-bottom: 3px; }
+  .storage-alert .sa-actions { display: flex; gap: 8px; flex: none; align-items: center; }
+  .log-view { max-height: 46vh; overflow: auto; background: #0f172a; color: #e2e8f0;
+    padding: 10px 12px; border-radius: 8px; font-size: 12px; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-all; margin: 10px 0 0; }
   .check-list { max-height: 320px; overflow: auto; border: 1px solid #e2e8f0;
     border-radius: 9px; padding: 6px 8px; background: #fff; }
   .check-list label { display: flex; align-items: flex-start; gap: 8px; padding: 5px 4px;
@@ -66,6 +76,32 @@
   .perf-cell .dim { color: #94a3b8; }
   .empty-row td { text-align: center; color: #94a3b8; padding: 22px 0; }
   .mono { font-variant-numeric: tabular-nums; font-size: 11px; color: #64748b; }
+  /* 用例详情（结果页只读弹层） */
+  .case-view-body { max-height: 62vh; overflow: auto; padding-right: 4px; }
+  .case-field { margin-top: 12px; }
+  .case-field > label { display: block; margin-bottom: 3px; font-size: 11.5px;
+    color: #64748b; }
+  .case-field > div { font-size: 12.5px; line-height: 1.6; color: #1e293b;
+    white-space: pre-wrap; word-break: break-word; }
+  .case-steps { margin: 0; padding-left: 18px; }
+  .case-steps li { margin: 2px 0; }
+  .case-link { text-align: left; font-size: 12.5px; }
+  /* 表头筛选：列标题旁的小箭头 + 悬浮菜单 */
+  .th-filter { border: 0; background: none; padding: 0 1px; margin-left: 2px;
+    color: #94a3b8; font-size: 10px; line-height: 1; cursor: pointer; }
+  .th-filter:hover { color: #2563eb; }
+  .th-filter.on { color: #2563eb; font-weight: 700; }
+  .col-filter { position: fixed; z-index: 50; width: 232px; padding: 10px;
+    background: #fff; border: 1px solid #e2e8f0; border-radius: 10px;
+    box-shadow: 0 12px 30px rgba(15,23,42,.16); }
+  .col-filter[hidden] { display: none; }
+  .col-filter .cf-title { font-size: 12px; font-weight: 600; color: #475569;
+    margin-bottom: 8px; }
+  .col-filter .cf-body input, .col-filter .cf-body select { width: 100%;
+    padding: 6px 8px; border: 1px solid #d8e0ea; border-radius: 7px;
+    background: #fff; color: #1e293b; font-size: 12px; }
+  .col-filter .cf-actions { display: flex; align-items: center;
+    justify-content: flex-end; gap: 12px; margin-top: 8px; }
   .toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px; padding: 10px 14px;
     border-radius: 9px; font-size: 12px; background: #0f172a; color: #fff; opacity: 0;
     transform: translateY(6px); transition: opacity .15s, transform .15s; pointer-events: none;
@@ -104,6 +140,20 @@
     padding: 3px 10px; font-size: 12px; cursor: pointer; }
   .type-chip.active { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; font-weight: 600; }
   .type-chip .n { color: #94a3b8; margin-left: 4px; }
+  .scope-tabs { display: flex; gap: 0; margin: 2px 0 10px; border: 1px solid #e2e8f0;
+    border-radius: 8px; overflow: hidden; }
+  .scope-tab { flex: 1; padding: 7px 6px; font-size: 12.5px; border: 0; cursor: pointer;
+    background: #fff; color: #475569; }
+  .scope-tab + .scope-tab { border-left: 1px solid #e2e8f0; }
+  .scope-tab.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+  .scope-tab b { margin-left: 5px; font-variant-numeric: tabular-nums; }
+  .assign-filter-row th { padding: 4px 6px; background: #f8fafc; }
+  .assign-filter-row input, .assign-filter-row select { width: 100%; min-width: 0;
+    box-sizing: border-box; padding: 3px 6px; border: 1px solid #d8e0ea; border-radius: 5px;
+    background: #fff; color: #1e293b; font-size: 12px; font-family: inherit; outline: none; }
+  .assign-filter-row input:focus, .assign-filter-row select:focus {
+    border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37,99,235,.08); }
+  .assign-filter-row .op-link { font-size: 12px; }
   .tree { border: 1px solid #e2e8f0; border-radius: 9px; background: #fff;
     max-height: 460px; overflow: auto; padding: 4px 6px; }
   .tree ul { list-style: none; margin: 0; padding-left: 14px; }
@@ -157,6 +207,11 @@
   .conn-detail b { color: #b91c1c; }
   .match-hint { margin-top: 3px; font-size: 10.5px; color: #a16207; background: #fef9c3;
     border-radius: 5px; padding: 1px 6px; display: inline-block; line-height: 1.5; }
+  /* 执行端填写的备注（runs.note）：结果页与历史弹层直接显示 */
+  .note-text { margin-top: 4px; max-width: 240px; font-size: 11px; line-height: 1.5;
+    color: #6B7280; white-space: pre-wrap; word-break: break-word;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+    overflow: hidden; }
   /* 首页：车间地图 */
   .tab-link { text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
   .tab-link::after { content: '↗'; font-size: 11px; color: #94a3b8; }
@@ -304,6 +359,18 @@
   <main class="main">
   <div class="wrap">
 
+  <!-- 存储预警：达到线只提示，不自动删除 -->
+  <div class="storage-alert" id="storage-alert" hidden role="status">
+    <div class="sa-main">
+      <strong id="storage-title">存储占用接近预警线</strong>
+      <div class="sa-body" id="storage-body"></div>
+    </div>
+    <div class="sa-actions">
+      <button class="btn" id="storage-go">去结果页导出 / 下载</button>
+      <button class="btn" id="storage-refresh">刷新占用</button>
+    </div>
+  </div>
+
   <!-- 首页：车间地图 -->
   <section class="sheet active" id="sheet-home">
     <div class="ledger" id="home-ledger"></div>
@@ -416,13 +483,17 @@
     <div class="assign-layout">
       <aside class="panel">
         <div class="panel-head"><h2>模块</h2><span class="err-meta" id="assign-tree-meta">—</span></div>
+        <div class="scope-tabs" id="assign-scope-tabs">
+          <button class="scope-tab active" data-scope="unassigned">未分配用例<b id="assign-scope-unassigned">0</b></button>
+          <button class="scope-tab" data-scope="assigned">已分配用例<b id="assign-scope-assigned">0</b></button>
+        </div>
         <div class="type-chips" id="assign-types"></div>
         <div class="tree" id="assign-tree"></div>
         <p class="hint" id="assign-tree-hint">点父节点等于选中它下面全部；与类型筛选为「并且」。</p>
       </aside>
       <div class="panel">
         <div class="panel-head">
-          <h2>可分配用例</h2>
+          <h2 id="assign-list-title">未分配用例</h2>
           <span class="hint" id="assign-hint"></span>
           <span class="err-meta" id="assign-case-meta">—</span>
         </div>
@@ -476,6 +547,22 @@
           <thead><tr>
             <th>ID</th><th>用例</th><th>版本</th><th>执行人</th><th>工位</th>
             <th>分配时间</th><th>截止</th><th>状态</th><th>操作</th>
+          </tr>
+          <tr class="assign-filter-row">
+            <th><input id="af-id" type="text" inputmode="numeric" placeholder="ID"></th>
+            <th><input id="af-case" type="text" placeholder="编号/标题"></th>
+            <th><select id="af-version"></select></th>
+            <th><select id="af-person"></select></th>
+            <th><select id="af-station"></select></th>
+            <th><input id="af-assigned" type="date"></th>
+            <th><input id="af-due" type="date"></th>
+            <th><select id="af-state">
+              <option value="">全部</option>
+              <option value="0">待执行</option>
+              <option value="1">已完成</option>
+              <option value="2">已取消</option>
+            </select></th>
+            <th><button class="op-link" id="af-reset" type="button">清空</button></th>
           </tr></thead>
           <tbody id="assign-rows"></tbody>
         </table>
@@ -512,11 +599,40 @@
       <div class="err-table-wrap">
         <table class="err-table">
           <thead><tr>
-            <th>开始时间</th><th>用例</th><th>执行人</th><th>工位</th>
-            <th>结果</th><th>耗时</th><th>执行次数</th><th>性能摘要</th><th>视频</th>
+            <th>开始时间<button class="th-filter" data-col="date" title="按日期筛选">▾</button></th>
+            <th>用例<button class="th-filter" data-col="q" title="按用例筛选">▾</button></th>
+            <th>模块信息</th>
+            <th>用例编号</th>
+            <th>执行人<button class="th-filter" data-col="person" title="按执行人筛选">▾</button></th>
+            <th>工位<button class="th-filter" data-col="station" title="按工位筛选">▾</button></th>
+            <th>结果 / 备注<button class="th-filter" data-col="status" title="按结果筛选">▾</button></th>
+            <th>耗时</th><th>执行次数</th><th>性能摘要</th>
+            <th>视频<button class="th-filter" data-col="video" title="按视频状态筛选">▾</button></th>
+            <th>日志<button class="th-filter" data-col="log" title="按日志状态筛选">▾</button></th>
           </tr></thead>
           <tbody id="result-rows"></tbody>
         </table>
+      </div>
+      <div class="pager">
+        <button class="btn" id="result-prev">上一页</button>
+        <span id="result-page-info">第 1 / 1 页</span>
+        <button class="btn" id="result-next">下一页</button>
+        <label>每页
+          <select id="result-page-size">
+            <option value="20">20</option>
+            <option value="50" selected>50</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+          </select>
+        </label>
+      </div>
+      <div class="col-filter" id="col-filter" hidden>
+        <div class="cf-title" id="cf-title">筛选</div>
+        <div class="cf-body" id="cf-body"></div>
+        <div class="cf-actions">
+          <button class="op-link" id="cf-clear">清除</button>
+          <button class="btn" id="cf-apply">应用</button>
+        </div>
       </div>
     </div>
   </section>
@@ -734,11 +850,41 @@
     <div class="err-table-wrap">
       <table class="err-table">
         <thead><tr><th>第几次</th><th>开始时间</th><th>执行人</th><th>工位</th>
-          <th>结果</th><th>耗时</th><th>视频</th></tr></thead>
+          <th>结果 / 备注</th><th>耗时</th><th>视频</th><th>日志</th></tr></thead>
         <tbody id="history-rows"></tbody>
       </table>
     </div>
     <div class="modal-actions"><button class="btn" id="history-close">关闭</button></div>
+  </div>
+</div>
+
+<!-- 用例详情：结果页点用例名打开，只读展示全部字段 -->
+<div class="modal-backdrop" id="case-view-modal" hidden>
+  <div class="modal" style="width:min(780px,100%)">
+    <h2 id="case-view-title">用例详情</h2>
+    <p class="hint" id="case-view-sub">—</p>
+    <div class="case-view-body" id="case-view-body"></div>
+    <div class="modal-actions"><button class="btn" id="case-view-close">关闭</button></div>
+  </div>
+</div>
+
+<!-- run 日志（可选功能，默认关闭；关闭时结果页只显示“无日志”） -->
+<div class="modal-backdrop" id="log-modal" hidden>
+  <div class="modal" style="width:min(1000px,100%)">
+    <h2 id="log-title">run 日志</h2>
+    <p class="hint" id="log-meta">—</p>
+    <div class="err-table-wrap">
+      <table class="err-table">
+        <thead><tr><th>段</th><th>该段包名</th><th>大小</th><th>行数</th>
+          <th>起止</th><th>操作</th></tr></thead>
+        <tbody id="log-rows"></tbody>
+      </table>
+    </div>
+    <pre class="log-view" id="log-view" hidden></pre>
+    <div class="modal-actions">
+      <button class="btn danger" id="log-delete">删除日志</button>
+      <button class="btn" id="log-close">关闭</button>
+    </div>
   </div>
 </div>
 
@@ -753,6 +899,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261115-12"></script>
+<script src="/test.js?v=20261118-07"></script>
 </body>
 </html>

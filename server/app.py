@@ -165,6 +165,15 @@ class Hub:
         self.rec_seen = {}         # "s:<station>" / "d:<device>" / "u:<uid>" -> last ws activity
         self._rec_write = {}       # "u:<uid>" -> last persisted last_seen
         self.primary = ""          # default device for HTTP APIs / new viewers
+        # Stage 5: devices allowed to capture run logs. Empty (the default)
+        # means the feature is completely off and no log_* frame is ever sent.
+        self.log_devices = set()
+        # Storage warnings only: these numbers never delete anything. They are
+        # the old automatic-deletion quotas, reused as "export then delete by
+        # hand" lines shown on the dashboard.
+        self.warn_video_bytes = 300 * 1024 ** 3
+        self.warn_log_bytes = 30 * 1024 ** 3
+        self.warn_free_bytes = 10 * 1024 ** 3
         self.labels_path = ROOT / "labels.json"
         self.labels = {}
         if self.labels_path.exists():
@@ -299,6 +308,25 @@ class Hub:
     def device_state(self, device):
         with self.lock:
             return self.devices.get(device) if device else None
+
+    def send_agent(self, device, payload):
+        """Send one frame to the agent connection owning `device`.
+
+        Returns False when nobody is connected; never raises into the caller
+        (run logs are best effort and must not fail a run).
+        """
+        with self.lock:
+            st = self.devices.get(device) if device else None
+            conn = st.conn if st else None
+            if conn is None:
+                return False
+            try:
+                conn.send_json(payload)
+                return True
+            except OSError:
+                return False
+            except Exception:  # noqa: BLE001 - broken frame must not break runs
+                return False
 
     # Compatibility views for the single-device HTTP API and old clients.
     @property
@@ -902,6 +930,14 @@ class Hub:
                                 "session": sid, "items": live})
             conn.send_json({"type": "ack", "seq": seq, "session": sid})
             return
+        if kind == "log_event":
+            # Stage 5 lifecycle reports; validation lives in testapi and an
+            # invalid event is ignored without affecting the sampling channel.
+            try:
+                testapi.handle_log_event(self, msg)
+            except Exception:  # noqa: BLE001
+                pass
+            return
         if kind == "status":
             with self.lock:
                 key = self.conn_device.get(conn, "")
@@ -982,7 +1018,8 @@ class Hub:
                             "errors": self.store.error_items(sid_req, 2000),
                             "device": info.get("device", device),
                             "pkg": info.get("pkg", ""), "replay": True,
-                            "archived": archived, "keep_days": keep})
+                            "archived": archived, "keep_days": keep,
+                            "video": testapi.session_video(self.store, sid_req)})
 
 
 def _pump(conn, dispatch, on_close, ping=15.0, timeout=45.0):
@@ -1099,7 +1136,8 @@ class Handler(BaseHTTPRequestHandler):
             sid = self._resolve_session(q)
             samples, events = self.hub.store.history(sid)
             self._json({"session_id": sid, "samples": samples, "events": events,
-                        "errors": self.hub.store.error_items(sid, 2000)})
+                        "errors": self.hub.store.error_items(sid, 2000),
+                        "video": testapi.session_video(self.hub.store, sid)})
             return
         if p == "/api/errors":
             sid = self._resolve_session(q)
@@ -1215,7 +1253,8 @@ class Server(ThreadingHTTPServer):
         self.hub = Hub(store, token)
 
 
-def _retention_loop(store, days, artifact_days=0, artifact_gb=0, every=6 * 3600):
+def _retention_loop(store, days, artifact_days=0, artifact_gb=0,
+                    log_days=0, log_gb=0, every=6 * 3600):
     """Strip rows past the retention window on a long-running server.
 
     VACUUM is left to startup only: freed pages go straight to SQLite's
@@ -1242,6 +1281,14 @@ def _retention_loop(store, days, artifact_days=0, artifact_gb=0, every=6 * 3600)
                                          gone["freed_bytes"] / 1048576.0))
         except Exception as exc:  # noqa: BLE001
             print("[retention] artifact cleanup failed: %s" % exc)
+        try:
+            gone = testapi.purge_logs(store, log_days, log_gb)
+            if gone["removed"] or gone["parts_removed"]:
+                print("[retention] logs: %d segments, %d .part leftovers, "
+                      "%.1f MB freed" % (len(gone["removed"]), gone["parts_removed"],
+                                         gone["freed_bytes"] / 1048576.0))
+        except Exception as exc:  # noqa: BLE001
+            print("[retention] log cleanup failed: %s" % exc)
 
 
 def main():
@@ -1250,12 +1297,34 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--token", default="perfbox")
     ap.add_argument("--db", default=str(ROOT / "perfbox.db"))
-    ap.add_argument("--keep-days", type=int, default=30,
-                    help="retention window for samples/errors/events; 0 disables")
-    ap.add_argument("--artifact-days", type=float, default=14,
-                    help="retention window for test videos; 0 disables the age cap")
-    ap.add_argument("--artifact-gb", type=float, default=300,
-                    help="hard cap on server/artifacts size in GB; 0 disables it")
+    ap.add_argument("--keep-days", type=int, default=0,
+                    help="delete samples/errors/events older than N days at startup "
+                         "and every 6 h; 0 (default) keeps them forever")
+    ap.add_argument("--artifact-days", type=float, default=0,
+                    help="delete test videos older than N days; 0 (default) disables "
+                         "automatic deletion")
+    ap.add_argument("--artifact-gb", type=float, default=0,
+                    help="delete oldest test videos above N GB; 0 (default) disables "
+                         "automatic deletion")
+    ap.add_argument("--run-logcat-devices", default="",
+                    help="comma-separated devices allowed to capture run logs; "
+                         "empty (default) disables the whole feature")
+    ap.add_argument("--log-days", type=float, default=0,
+                    help="delete run logs older than N days; 0 (default) disables "
+                         "automatic deletion")
+    ap.add_argument("--log-gb", type=float, default=0,
+                    help="delete oldest run logs above N GB; 0 (default) disables "
+                         "automatic deletion")
+    ap.add_argument("--warn-video-gb", type=float, default=300,
+                    help="warn on the dashboard when test videos exceed this size "
+                         "(warning only, nothing is deleted)")
+    ap.add_argument("--warn-log-gb", type=float, default=30,
+                    help="warn when run logs exceed this size (warning only)")
+    ap.add_argument("--warn-disk-free-gb", type=float, default=10,
+                    help="warn when the disk holding server/artifacts has less free "
+                         "space than this (warning only)")
+    ap.add_argument("--log-max-mb", type=int, default=50,
+                    help="max size of one uploaded log segment in MB")
     ap.add_argument("--apk-dir", default="",
                     help="where app install packages + index.json live "
                          "(default server/apks, or PERFBOX_APKS; never touched "
@@ -1274,6 +1343,8 @@ def main():
     store = Store(args.db)
     if args.apk_dir:
         testapi.APK_DIR = Path(args.apk_dir)
+    testapi.LOG_MAX_UPLOAD = max(1, args.log_max_mb) * 1024 * 1024
+    log_devices = {d.strip() for d in args.run_logcat_devices.split(",") if d.strip()}
     store.keep_days = args.keep_days
     purged = store.purge_older_than(args.keep_days)
     if purged:
@@ -1282,12 +1353,19 @@ def main():
     if gone["removed"] or gone["parts_removed"]:
         print("[retention] startup artifacts: %d videos, %d .part leftovers"
               % (len(gone["removed"]), gone["parts_removed"]))
-    if args.keep_days > 0 or args.artifact_days > 0 or args.artifact_gb > 0:
+    for rid in store.stale_pending_logs(24):
+        store.set_run_log_state(rid, "failed", "upload_lost")
+    if args.keep_days > 0 or args.artifact_days > 0 or args.artifact_gb > 0 \
+            or args.log_days > 0 or args.log_gb > 0:
         threading.Thread(target=_retention_loop,
                          args=(store, args.keep_days, args.artifact_days,
-                               args.artifact_gb),
+                               args.artifact_gb, args.log_days, args.log_gb),
                          daemon=True).start()
     srv = Server((args.host, args.port), Handler, store, args.token)
+    srv.hub.log_devices = log_devices
+    srv.hub.warn_video_bytes = max(0.0, args.warn_video_gb) * 1024 ** 3
+    srv.hub.warn_log_bytes = max(0.0, args.warn_log_gb) * 1024 ** 3
+    srv.hub.warn_free_bytes = max(0.0, args.warn_disk_free_gb) * 1024 ** 3
     ip = lan_ip()
     print("PerfBox server listening on %s:%d" % (args.host, args.port))
     print("  dashboard : http://127.0.0.1:%d/?token=%s" % (args.port, args.token))
@@ -1297,11 +1375,23 @@ def main():
     print("  database  : %s" % args.db)
     print("  retention : %s" % (
         "keep %d days (startup purge removed %d rows)" % (args.keep_days, purged)
-        if args.keep_days > 0 else "disabled"))
-    print("  artifacts : %s (days %.0f, cap %.0f GB, %d MB per upload)" % (
-        testapi.ARTIFACTS, args.artifact_days, args.artifact_gb,
+        if args.keep_days > 0 else "auto-delete OFF (samples kept forever)"))
+    print("  artifacts : %s (auto-delete %s, %d MB per upload)" % (
+        testapi.ARTIFACTS,
+        ("days %.0f, cap %.0f GB" % (args.artifact_days, args.artifact_gb))
+        if args.artifact_days > 0 or args.artifact_gb > 0 else "OFF",
         testapi.MAX_UPLOAD // (1024 * 1024)))
+    print("  warn at   : videos %.0f GB, run logs %.0f GB, disk free %.0f GB "
+          "(warning only)" % (args.warn_video_gb, args.warn_log_gb,
+                              args.warn_disk_free_gb))
     print("  apks      : %s (app auto-update, no retention)" % testapi.APK_DIR)
+    print("  run logs  : %s" % (
+        ("on for %s -> %s (auto-delete %s, %d MB per segment)"
+         % (", ".join(sorted(log_devices)), testapi.LOG_DIR,
+            ("days %.0f, cap %.0f GB" % (args.log_days, args.log_gb))
+            if args.log_days > 0 or args.log_gb > 0 else "OFF",
+            testapi.LOG_MAX_UPLOAD // (1024 * 1024)))
+        if log_devices else "disabled (--run-logcat-devices is empty)"))
     print("  firewall  : allow inbound TCP %d on this PC" % args.port)
     print("  devices   : %s" % (", ".join(d["device"] for d in srv.hub.devices_status())
                                   or "none yet (waiting for agents)"))

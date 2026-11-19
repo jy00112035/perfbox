@@ -15,10 +15,14 @@
     conn: null, connOpen: "",
     home: null, homeFilter: "", homeStation: null,
     onlineDevices: [], rebind: null,
+    historyResults: [], logCaseId: 0,
+    resultPage: 1, resultPageSize: 50, resultTotal: 0,
+    resultFilters: { station: '', video: '', log: '' },
     assign: {
-      projectId: 0, versionId: 0, nodes: new Set(), type: '',
+      projectId: 0, versionId: 0, nodes: new Set(), type: '', scope: 'unassigned',
       page: 1, pageSize: 50, total: 0, rows: [], ids: [],
       picked: new Set(), tree: [], types: [], loading: false,
+      records: [], total: 0,
     },
   };
 
@@ -91,6 +95,39 @@
     fillPersonSelects();
     fillDeviceSelect();
     fillAssignScope();
+  }
+
+  // ---- storage warning ----------------------------------------------------
+  // 服务端不再自动删除视频/日志；越过预警线只在这里提示「导出后手动删」。
+  const fmtCap = (bytes) => {
+    const b = bytes || 0;
+    return b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB'
+      : (b / 1073741824).toFixed(1) + ' GB';
+  };
+
+  async function loadStorage() {
+    try {
+      renderStorage(await api('/api/test/storage'));
+    } catch (err) {
+      // 预警只是提示，拉取失败不能打断主流程
+    }
+  }
+
+  function renderStorage(data) {
+    const box = $('storage-alert');
+    const items = data.items || [];
+    const hit = items.filter((i) => i.warn);
+    if (!data.warn || !hit.length) { box.hidden = true; return; }
+    const disk = items.find((i) => i.key === 'disk_free') || {};
+    $('storage-title').textContent = disk.warn
+      ? '磁盘剩余空间不足，请导出后手动清理' : '存储占用接近预警线';
+    const lines = hit.map((i) => i.key === 'disk_free'
+      ? i.label + '：剩 ' + fmtCap(i.bytes) + '（预警线 ' + fmtCap(i.warn_bytes) + '）'
+      : i.label + '：已占用 ' + fmtCap(i.bytes) + '（预警线 ' + fmtCap(i.warn_bytes) + '）· ' + i.action);
+    lines.push('自动清理已关闭：不会自动删除任何视频或日志，请先下载/导出，再在本机手动删除旧文件。');
+    $('storage-body').innerHTML = lines
+      .map((t) => '<div class="sa-line">' + esc(t) + '</div>').join('');
+    box.hidden = false;
   }
 
   // ---- project / version scope --------------------------------------------
@@ -943,7 +980,7 @@
     $('assign-version').value = releases.length
       ? (releases.find((v) => v.id === state.assign.versionId) || releases[0]).name : '—';
     $('assign-scope-note').textContent = releases.length
-      ? '只显示本版生效用例；基线不能直接分配。'
+      ? '未分配 = 本版既没有待办/已完成分配，也没有执行记录；取消分配后若没人持有且未执行，会回到这里。基线不能直接分配。'
       : '还没有可分配版本，请先在用例页新建版本。';
     $('assign-submit').disabled = !releases.length;
     $('assign-scope-meta').textContent = releases.length ? '版本已锁定' : '无版本';
@@ -953,6 +990,8 @@
     const q = new URLSearchParams();
     q.set('version_id', state.assign.versionId);
     q.set('enabled', '1');
+    // 两个视图互斥：未分配 = 无 state=0/1 分配且无执行记录；已分配 = 待办/已完成/跑过。
+    q.set(state.assign.scope === 'assigned' ? 'assigned' : 'unassigned', '1');
     const keyword = $('assign-filter').value.trim();
     if (keyword) q.set('q', keyword);
     if (state.assign.type) q.set('case_type', state.assign.type);
@@ -978,6 +1017,7 @@
       const keyword = $('assign-filter').value.trim();
       const treeQuery = new URLSearchParams({ version_id: String(state.assign.versionId),
         enabled: '1' });
+      treeQuery.set(state.assign.scope === 'assigned' ? 'assigned' : 'unassigned', '1');
       if (state.assign.type) treeQuery.set('case_type', state.assign.type);
       if (keyword) treeQuery.set('q', keyword);
       const typeQuery = assignFilterParams();
@@ -1049,7 +1089,8 @@
       '<td class="num">P' + c.priority + '</td></tr>');
     $('assign-case-rows').innerHTML = rows.length ? rows.join('')
       : '<tr class="empty-row"><td colspan="7">' + (state.assign.versionId
-        ? '当前筛选下没有用例' : '先选择版本') + '</td></tr>';
+        ? (state.assign.scope === 'assigned'
+          ? '当前筛选下没有已分配用例' : '当前筛选下没有未分配用例') : '先选择版本') + '</td></tr>';
     const pages = Math.max(1, Math.ceil(state.assign.total / state.assign.pageSize));
     $('assign-page-info').textContent = '第 ' + state.assign.page + ' / ' + pages +
       ' 页 · 共 ' + state.assign.total + ' 条';
@@ -1077,45 +1118,32 @@
       return;
     }
     try {
-      const pair = await Promise.all([
-        api('/api/test/cases?version_id=' + vid + '&enabled=1&page_size=1'),
-        api('/api/test/assignments?version_id=' + vid),
-      ]);
-      const total = pair[0].total || 0;
-      const list = (pair[1].assignments || []).filter((a) => a.state !== 2);
-      const assignedIds = new Set(list.map((a) => a.case_id));
-      const done = list.filter((a) => a.state === 1).length;
-      const todo = list.length - done;
-      const now = Date.now() / 1000;
-      const overdue = list.filter((a) => a.state === 0 && a.due_at && a.due_at < now).length;
-      const rate = list.length ? Math.round(done / list.length * 100) : 0;
+      // 后端聚合计数：严格按“用例数”统计，且只算本版启用用例，不受分配记录条数上限影响。
+      const sum = await api('/api/test/assignments/summary?version_id=' + vid);
+      $('assign-list-title').textContent =
+        state.assign.scope === 'assigned' ? '已分配用例' : '未分配用例';
+      $('assign-scope-unassigned').textContent = sum.unassigned;
+      $('assign-scope-assigned').textContent = sum.assigned;
       const kpi = (label, val, sub, cls) =>
         '<div class="kpi' + (cls ? ' ' + cls : '') + '"><div class="k-label">' + label + '</div>' +
         '<strong>' + val + '</strong><small>' + (sub || '') + '</small></div>';
+      const rate = Math.round((sum.rate || 0) * 100);
       $('board-kpis').innerHTML =
-        kpi('用例总数', total, '本版启用用例') +
-        kpi('已分配', assignedIds.size, list.length + ' 条分配记录') +
-        kpi('未分配', Math.max(total - assignedIds.size, 0), '尚未指派') +
-        kpi('已执行', done, '') +
-        kpi('待执行', todo, overdue ? overdue + ' 条已逾期' : '', todo && overdue ? 'warn' : '') +
+        kpi('用例总数', sum.total, '本版启用用例') +
+        kpi('已分配', sum.assigned, '待办/已完成/跑过（用例数）') +
+        kpi('未分配', sum.unassigned, '无有效分配且未执行') +
+        kpi('已执行', sum.done, '用例数') +
+        kpi('待执行', sum.pending, sum.overdue ? sum.overdue + ' 条已逾期' : '',
+          sum.pending && sum.overdue ? 'warn' : '') +
         kpi('执行率', rate + '%', '已执行 / 已分配');
-      const byPerson = new Map();
-      for (const a of list) {
-        const key = a.person_name || ('#' + a.person_id);
-        let row = byPerson.get(key);
-        if (!row) { row = { name: key, total: 0, done: 0, overdue: 0 }; byPerson.set(key, row); }
-        row.total++;
-        if (a.state === 1) row.done++;
-        else if (a.due_at && a.due_at < now) row.overdue++;
-      }
-      const rows = Array.from(byPerson.values()).sort((x, y) => y.total - x.total);
+      const rows = sum.people || [];
       $('board-people').innerHTML = rows.length
         ? rows.map((r) => {
-            const pct = r.total ? Math.round(r.done / r.total * 100) : 0;
+            const pct = r.assigned ? Math.round(r.done / r.assigned * 100) : 0;
             return '<div class="bp-row">' +
-              '<span class="bp-name">' + esc(r.name) + '</span>' +
-              '<span class="bp-nums">分配 ' + r.total + ' · 已执行 ' + r.done +
-                ' · 待执行 ' + (r.total - r.done) +
+              '<span class="bp-name">' + esc(r.person_name || ('#' + r.person_id)) + '</span>' +
+              '<span class="bp-nums">分配 ' + r.assigned + ' · 已执行 ' + r.done +
+                ' · 待执行 ' + r.pending +
                 (r.overdue ? ' · <b class="bp-over">逾期 ' + r.overdue + '</b>' : '') + '</span>' +
               '<div class="bp-bar"><i style="width:' + pct + '%"></i></div>' +
               '<span class="bp-pct">' + pct + '%</span></div>';
@@ -1126,16 +1154,90 @@
     } catch (err) { /* 看板失败不阻塞分配主流程 */ }
   }
 
-  async function loadAssignments() {
-    loadAssignBoard();
-    const personId = $('assign-person').value;
-    const q = new URLSearchParams();
-    if (personId) q.set('person_id', personId);
-    if (state.assign.versionId) q.set('version_id', String(state.assign.versionId));
-    const data = await api('/api/test/assignments?' + q.toString());
-    const rows = (data.assignments || []).map((a) =>
+  // ---- 分配记录表头筛选（只作用于这张表，不影响模块树/看板/其他页面） ----
+  const ASSIGN_FILTER_IDS = ['af-id', 'af-case', 'af-version', 'af-person',
+    'af-station', 'af-assigned', 'af-due', 'af-state'];
+
+  function assignFilterValue(id) {
+    const el = $(id);
+    return el ? String(el.value || '').trim() : '';
+  }
+
+  function assignFiltersActive() {
+    return ASSIGN_FILTER_IDS.some((id) => assignFilterValue(id) !== '');
+  }
+
+  function fillAssignFilterOptions() {
+    const rows = state.assign.records || [];
+    const collect = (pairs) => {
+      const seen = new Set();
+      const out = [];
+      pairs.forEach(([value, label]) => {
+        if (value == null || value === '') return;
+        const key = String(value);
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push([value, label]);
+      });
+      return out;
+    };
+    const fill = (id, items) => {
+      const sel = $(id);
+      if (!sel) return;
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">全部</option>' + items.map(([value, label]) =>
+        '<option value="' + esc(value) + '">' + esc(label) + '</option>').join('');
+      sel.value = items.some((i) => String(i[0]) === cur) ? cur : '';
+    };
+    // 选项来自基础数据，避免上面的“执行人”下拉先缩小数据后表头选项跟着变少。
+    fill('af-version', collect([
+      ...state.versions.map((v) => [v.id, v.name]),
+      ...rows.map((a) => [a.version_id, a.version_name || ('#' + a.version_id)]),
+    ]));
+    fill('af-person', collect([
+      ...state.persons.map((p) => [p.id, p.name]),
+      ...rows.map((a) => [a.person_id, a.person_name || ('#' + a.person_id)]),
+    ]));
+    fill('af-station', collect([
+      [0, '未指定工位'],
+      ...state.stations.map((s) => [s.id, s.name]),
+      ...rows.map((a) => [a.station_id || 0, a.station_name || '未指定工位']),
+    ]));
+  }
+
+  function assignRecordMatches(a) {
+    const id = assignFilterValue('af-id');
+    if (id && !String(a.id).includes(id)) return false;
+    const kw = assignFilterValue('af-case').toLowerCase();
+    if (kw) {
+      const hay = [a.case_no, a.case_title, a.case_suite]
+        .filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    const version = assignFilterValue('af-version');
+    if (version && String(a.version_id) !== version) return false;
+    const person = assignFilterValue('af-person');
+    if (person && String(a.person_id) !== person) return false;
+    const station = assignFilterValue('af-station');
+    if (station !== '' && String(a.station_id || 0) !== station) return false;
+    const assignedDay = assignFilterValue('af-assigned');
+    if (assignedDay && fmtDay(a.assigned_at) !== assignedDay) return false;
+    const dueDay = assignFilterValue('af-due');
+    if (dueDay && (!a.due_at || fmtDay(a.due_at) !== dueDay)) return false;
+    const stateVal = assignFilterValue('af-state');
+    if (stateVal !== '' && String(a.state) !== stateVal) return false;
+    return true;
+  }
+
+  function renderAssignRows() {
+    const all = state.assign.records || [];
+    const rows = all.filter(assignRecordMatches);
+    const html = rows.map((a) =>
       '<tr><td class="num">' + a.id + '</td>' +
-      '<td>' + esc(a.case_title || ('#' + a.case_id)) + '</td>' +
+      '<td><button class="op-link" type="button" data-case-detail="' + a.case_id + '">' +
+      esc(a.case_title || ('#' + a.case_id)) + '</button>' +
+      (a.case_no ? ' <button class="op-link mono" type="button" data-case-detail="' +
+        a.case_id + '">' + esc(a.case_no) + '</button>' : '') + '</td>' +
       '<td>' + esc(a.version_name || '—') + '</td>' +
       '<td>' + esc(a.person_name || '—') + '</td>' +
       '<td>' + esc(a.station_name || '—') + '</td>' +
@@ -1146,9 +1248,34 @@
       '<td>' + (a.state === 0
         ? '<button class="op-link danger" data-cancel-assign="' + a.id + '">取消</button>'
         : '<span class="mono">—</span>') + '</td></tr>');
-    $('assign-rows').innerHTML = rows.length ? rows.join('')
-      : '<tr class="empty-row"><td colspan="9">该版本暂无分配记录</td></tr>';
-    $('assign-meta').textContent = (data.assignments || []).length + ' 条';
+    $('assign-rows').innerHTML = html.length ? html.join('')
+      : '<tr class="empty-row"><td colspan="9">' +
+        (all.length ? '没有符合筛选条件的记录' : '该版本暂无分配记录') + '</td></tr>';
+    const total = state.assign.total || all.length;
+    let meta;
+    if (total > all.length) {
+      // 接口有条数上限：必须明确告知只加载了最新的一部分，不能静默截断。
+      meta = '仅显示最新 ' + all.length + ' / 共 ' + total + ' 条';
+      if (assignFiltersActive()) meta += '（筛选后 ' + rows.length + ' 条）';
+    } else {
+      meta = assignFiltersActive()
+        ? '筛选后 ' + rows.length + ' / 共 ' + all.length + ' 条'
+        : all.length + ' 条';
+    }
+    $('assign-meta').textContent = meta;
+  }
+
+  async function loadAssignments() {
+    loadAssignBoard();
+    const personId = $('assign-person').value;
+    const q = new URLSearchParams();
+    if (personId) q.set('person_id', personId);
+    if (state.assign.versionId) q.set('version_id', String(state.assign.versionId));
+    const data = await api('/api/test/assignments?' + q.toString());
+    state.assign.records = data.assignments || [];
+    state.assign.total = data.total != null ? data.total : state.assign.records.length;
+    fillAssignFilterOptions();
+    renderAssignRows();
   }
 
   async function submitAssignments() {
@@ -1168,26 +1295,153 @@
       const preview = await api('/api/test/assignments/preview', {
         method: 'POST', body: JSON.stringify(body),
       });
-      const text = '共 ' + preview.total + ' 条，其中 ' + preview.already + ' 条已分配；' +
-        '本次将新增 ' + preview.will_assign + ' 条' +
-        (preview.missing ? '（' + preview.missing + ' 条不在本版，已忽略）' : '') + '。确认分配？';
+      const bits = ['共 ' + preview.total + ' 条'];
+      if (preview.already) bits.push(preview.already + ' 条本人已分配');
+      if (preview.taken) {
+        const who = (preview.taken_by || [])
+          .map((x) => (x.person_name || ('#' + x.person_id)) +
+            (x.station_name ? '（' + x.station_name + '）' : '') + ' ' + x.count + ' 条')
+          .join('、');
+        bits.push(preview.taken + ' 条已被其他人/工位待办' + (who ? '（' + who + '）' : ''));
+      }
+      if (preview.missing) bits.push(preview.missing + ' 条不在本版，已忽略');
+      const text = bits.join('；') + '。本次将新增 ' + preview.will_assign + ' 条。确认分配？';
       if (!confirm(text)) return;
       const data = await api('/api/test/assignments', {
         method: 'POST', body: JSON.stringify(body),
       });
-      toast('已分配 ' + (data.ids || []).length + ' 条' +
-        ((data.skipped || []).length ? '，跳过重复 ' + data.skipped.length + ' 条' : ''));
+      const done = ['已分配 ' + (data.ids || []).length + ' 条'];
+      if ((data.moved || []).length) done.push('原工位旧待办已取消 ' + data.moved.length + ' 条');
+      if ((data.skipped || []).length) done.push('跳过本人重复 ' + data.skipped.length + ' 条');
+      if ((data.conflicts || []).length) {
+        const names = (data.conflicts || []).slice(0, 3).map((c) =>
+          (c.person_name || ('#' + c.person_id)) +
+          (c.station_name ? '（' + c.station_name + '）' : '')).join('、');
+        done.push('跳过 ' + data.conflicts.length + ' 条已被占用' +
+          (names ? '（' + names + (data.conflicts.length > 3 ? ' 等' : '') + '）' : ''));
+      }
+      toast(done.join('，'), (data.conflicts || []).length > 0);
       state.assign.picked.clear();
       await Promise.all([loadAssignAll(), loadAssignments()]);
     } catch (err) { toast(err.message, true); }
   }
 
   // ---- results ------------------------------------------------------------
+  // 表头筛选：每列标题旁的小箭头打开一个悬浮筛选菜单。能复用顶栏的列
+  // （日期/用例/执行人/结果）直接写顶栏控件，工位/视频/日志走独立参数，
+  // 全部由服务端过滤，翻页后依然成立。
+  const COL_FILTERS = {
+    date: { label: '开始时间', kind: 'date' },
+    q: { label: '用例', kind: 'text', placeholder: '标题 / 编号 / 备注' },
+    person: { label: '执行人', kind: 'select',
+              options: () => state.persons.map((p) => [String(p.id), p.name]) },
+    station: { label: '工位', kind: 'select',
+               options: () => state.stations.map((s) => [String(s.id), s.name]) },
+    status: { label: '结果', kind: 'select', options: () => [
+      ['pass', '通过'], ['fail', '失败'], ['skip', '跳过'], ['blocked', '阻塞'],
+      ['running', '执行中'], ['error', '异常']] },
+    video: { label: '视频', kind: 'select', options: () => [
+      ['none', '无视频'], ['pending', '待上传'], ['uploaded', '已上传'],
+      ['expired', '已过期'], ['deleted', '已删除']] },
+    log: { label: '日志', kind: 'select', options: () => [
+      ['none', '无日志'], ['pending', '待上传'], ['uploaded', '已上传'],
+      ['partial', '部分上传'], ['failed', '采集失败'], ['discarded', '不保留'],
+      ['expired', '已过期'], ['deleted', '已删除']] },
+  };
+  let colFilterCol = '';
+
+  function colFilterValue(col) {
+    if (col === 'date') return $('result-date').value;
+    if (col === 'q') return $('result-q').value.trim();
+    if (col === 'person') return $('result-person').value;
+    if (col === 'status') return $('result-status').value;
+    return state.resultFilters[col] || '';
+  }
+
+  function setColFilterValue(col, value) {
+    if (col === 'date') $('result-date').value = value;
+    else if (col === 'q') $('result-q').value = value;
+    else if (col === 'person') $('result-person').value = value;
+    else if (col === 'status') $('result-status').value = value;
+    else state.resultFilters[col] = value;
+  }
+
+  function markResultFilters() {
+    document.querySelectorAll('.th-filter').forEach((btn) => {
+      btn.classList.toggle('on', !!colFilterValue(btn.dataset.col));
+    });
+  }
+
+  function closeColFilter() {
+    $('col-filter').hidden = true;
+    colFilterCol = '';
+  }
+
+  function openColFilter(col, anchor) {
+    const spec = COL_FILTERS[col];
+    if (!spec) return;
+    colFilterCol = col;
+    $('cf-title').textContent = spec.label + '筛选';
+    const body = $('cf-body');
+    const current = colFilterValue(col);
+    if (spec.kind === 'select') {
+      body.innerHTML = ['<select id="cf-value">', '<option value="">全部</option>']
+        .concat(spec.options().map(([value, text]) =>
+          '<option value="' + esc(value) + '">' + esc(text) + '</option>'))
+        .join('') + '</select>';
+    } else if (spec.kind === 'date') {
+      body.innerHTML = '<input type="date" id="cf-value">';
+    } else {
+      body.innerHTML = '<input type="text" id="cf-value" placeholder="' +
+        esc(spec.placeholder || '') + '" autocomplete="off">';
+    }
+    const input = $('cf-value');
+    input.value = current;
+    const menu = $('col-filter');
+    menu.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    const width = menu.offsetWidth;
+    const height = menu.offsetHeight;
+    menu.style.left = Math.max(8, Math.min(rect.left,
+      window.innerWidth - width - 8)) + 'px';
+    let top = rect.bottom + 4;
+    if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 4);
+    menu.style.top = top + 'px';
+    input.focus();
+    if (spec.kind === 'select') {
+      input.addEventListener('change', applyColFilter);
+    } else {
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') applyColFilter();
+        if (event.key === 'Escape') closeColFilter();
+      });
+    }
+  }
+
+  function applyColFilter() {
+    if (!colFilterCol) return;
+    setColFilterValue(colFilterCol, ($('cf-value').value || '').trim());
+    closeColFilter();
+    state.resultPage = 1;
+    loadResults().catch((e) => toast(e.message, true));
+  }
+
+  function clearColFilter() {
+    if (!colFilterCol) return;
+    setColFilterValue(colFilterCol, '');
+    closeColFilter();
+    state.resultPage = 1;
+    loadResults().catch((e) => toast(e.message, true));
+  }
+
   async function loadResults() {
     const q = new URLSearchParams();
     if ($('result-date').value) q.set('date', $('result-date').value);
     if ($('result-person').value) q.set('person_id', $('result-person').value);
     if ($('result-status').value) q.set('status', $('result-status').value);
+    if (state.resultFilters.station) q.set('station_id', state.resultFilters.station);
+    if (state.resultFilters.video) q.set('video_state', state.resultFilters.video);
+    if (state.resultFilters.log) q.set('log_state', state.resultFilters.log);
     const kw = ($('result-q').value || '').trim();
     if (kw) q.set('q', kw);
     // 跟着顶部导航走：基线看本项目全部执行，版本只看本版。
@@ -1200,8 +1454,20 @@
     const project = state.projects.find((p) => p.id === state.projectId);
     $('result-scope').textContent = '范围：' + (project ? project.name : '—') + ' · ' +
       (version ? (version.kind === 'baseline' ? '基线（本项目全部执行）' : version.name) : '—');
+    q.set('page', String(state.resultPage));
+    q.set('page_size', String(state.resultPageSize));
     const data = await api('/api/test/results?' + q.toString());
     state.results = data.results || [];
+    state.resultTotal = data.total || 0;
+    const pages = Math.max(1, Math.ceil(state.resultTotal / state.resultPageSize));
+    if (state.resultPage > pages) {
+      state.resultPage = pages;
+      return loadResults();
+    }
+    $('result-page-info').textContent = '第 ' + state.resultPage + ' / ' + pages +
+      ' 页 · 共 ' + state.resultTotal + ' 条';
+    $('result-prev').disabled = state.resultPage <= 1;
+    $('result-next').disabled = state.resultPage >= pages;
     const rows = state.results.map((r) => {
       let perf = '<span class="dim">无采样</span>';
       if (r.perf) {
@@ -1219,33 +1485,50 @@
       let video = '<span class="mono">—</span>';
       if (r.video) {
         video = '<button class="op-link" data-play="' + esc(r.video) + '">播放</button>' +
-          '<div class="mono">' + fmtSize(r.uploaded_bytes) + '</div>';
+          '<div class="mono">' + fmtSize(r.uploaded_bytes) + '</div>' +
+          '<div><button class="op-link danger" data-video-del="' + r.run_id +
+          '">删除</button></div>';
       } else if (r.video_state === 'pending') {
         video = '<span class="status-tag running">待上传</span>';
       } else if (r.video_state === 'expired') {
         video = '<span class="status-tag expired">已过期</span>';
+      } else if (r.video_state === 'deleted') {
+        video = '<span class="status-tag expired">已删除</span>';
       }
       return '<tr><td class="mono">' + fmtTime(r.started_at) + '</td>' +
-        '<td>' + esc(r.case.title || ('#' + r.case.id)) +
+        '<td><button class="op-link case-link" data-case="' + r.case.id + '" ' +
+        'title="查看用例完整字段">' + esc(r.case.title || ('#' + r.case.id)) +
+        '</button>' +
         (r.case.suite ? '<div class="mono">' + esc(r.case.suite) + '</div>' : '') +
         (r.match && r.match.field === 'note'
           ? '<div class="match-hint">备注命中：' + esc(r.match.text) + '</div>' : '') + '</td>' +
+        '<td>' + esc(moduleText(r.case)) + '</td>' +
+        '<td class="mono">' + esc(r.case.case_no || '—') + '</td>' +
         '<td>' + esc(r.person || '—') + '</td>' +
         '<td>' + esc(r.station || '—') +
         '<div class="mono">录制手机 · ' +
         (r.recorder ? esc(r.recorder.name || '未记录') + (r.recorder.online ? '' : '（离线）')
                     : '未记录') + '</div></td>' +
         '<td><span class="status-tag ' + r.status + '">' +
-        (STATUS_TEXT[r.status] || r.status) + '</span></td>' +
+        (STATUS_TEXT[r.status] || r.status) + '</span>' + noteCell(r) + '</td>' +
         '<td class="num">' + (r.duration_s == null ? '—' : r.duration_s + 's') + '</td>' +
         '<td class="num">' + attemptCell(r) + '</td>' +
         '<td class="perf-cell">' + perf + '</td>' +
-        '<td>' + video + '</td></tr>';
+        '<td>' + video + '</td>' +
+        '<td>' + logCell(r) + '</td></tr>';
     });
     $('result-rows').innerHTML = rows.length ? rows.join('')
-      : '<tr class="empty-row"><td colspan="9">该条件下没有执行记录</td></tr>';
+      : '<tr class="empty-row"><td colspan="12">该条件下没有执行记录</td></tr>';
     $('result-meta').textContent = '共 ' + (data.total || 0) + ' 条' +
-      (data.latest ? '（每人每用例只显示最新一次）' : '');
+      (data.latest ? '（每人每用例只显示最新一次，看历史可查复测）' : '');
+    markResultFilters();
+  }
+
+  // 执行端结单时填的备注（runs.note）。接口一直有返回，页面以前没渲染。
+  function noteCell(r) {
+    const note = String(r.note == null ? '' : r.note).trim();
+    if (!note) return '';
+    return '<div class="note-text" title="' + esc(note) + '">备注：' + esc(note) + '</div>';
   }
 
   // “第 N/M 次”：同一个人复测多次才有 M>1，可点开看历史。
@@ -1257,15 +1540,53 @@
       '<div><button class="op-link" data-history="' + r.case.id + '">看历史</button></div>';
   }
 
+  // 日志列：默认关闭时后端只回 state=none，这里显示“无日志”，不造链接。
+  const LOG_STATE_TEXT = {
+    none: '无日志', pending: '待上传', uploaded: '已上传', partial: '部分上传',
+    failed: '采集失败', expired: '已过期', deleted: '已删除', discarded: '不保留',
+  };
+
+  function logCell(r) {
+    const logs = r.logs || {};
+    const state = logs.state || 'none';
+    if (state === 'uploaded' || state === 'partial') {
+      const segs = logs.segments || 0;
+      const text = (state === 'partial' ? '部分 · ' : '') + segs + ' 段 · ' +
+        fmtSize(logs.bytes);
+      if ((logs.segments_detail || []).length) {
+        return '<button class="op-link" data-logs="' + esc(r.run_id) + '">查看日志</button>' +
+          '<div class="mono">' + esc(text) + '</div>';
+      }
+      return '<span class="mono">' + esc(text) + '</span>';
+    }
+    if (state === 'pending') return '<span class="status-tag running">待上传</span>';
+    if (state === 'failed') {
+      return '<span class="status-tag fail" title="' +
+        esc(logs.error || '采集端没有上报原因') + '">采集失败</span>';
+    }
+    if (state === 'discarded') {
+      return '<span class="status-tag expired" title="按口径：通过的用例不保留日志">不保留</span>';
+    }
+    if (state === 'expired') return '<span class="status-tag expired">已过期</span>';
+    if (state === 'deleted') return '<span class="status-tag expired">已删除</span>';
+    return '<span class="dim">无日志</span>';
+  }
+
   async function openHistory(caseId) {
     const data = await api('/api/test/results/history?case_id=' + caseId + '&page_size=100');
     const info = data.case || {};
+    state.historyResults = data.results || [];
+    state.logCaseId = caseId;
     const head = [info.case_no, info.title].filter(Boolean).join(' ');
     $('history-title').textContent = '执行历史 · ' + (head || ('#' + caseId));
     const rows = (data.results || []).map((r) => {
       const play = r.video
-        ? '<button class="op-link" data-play="' + esc(r.video) + '">播放</button>'
-        : '<span class="mono">—</span>';
+        ? '<button class="op-link" data-play="' + esc(r.video) + '">播放</button>' +
+          '<div><button class="op-link danger" data-video-del="' + r.run_id +
+          '">删除</button></div>'
+        : (r.video_state === 'deleted'
+          ? '<span class="status-tag expired">已删除</span>'
+          : '<span class="mono">—</span>');
       return '<tr><td class="num">第 ' + (r.attempt || 1) + ' 次' +
         (r.is_latest ? ' <span class="status-tag pass">最新</span>' : '') + '</td>' +
         '<td class="mono">' + fmtTime(r.started_at) + '</td>' +
@@ -1275,13 +1596,121 @@
         (r.recorder ? esc(r.recorder.name || '未记录') + (r.recorder.online ? '' : '（离线）')
                     : '未记录') + '</div></td>' +
         '<td><span class="status-tag ' + r.status + '">' +
-        (STATUS_TEXT[r.status] || r.status) + '</span></td>' +
+        (STATUS_TEXT[r.status] || r.status) + '</span>' + noteCell(r) + '</td>' +
         '<td class="num">' + (r.duration_s == null ? '—' : r.duration_s + 's') + '</td>' +
-        '<td>' + play + '</td></tr>';
+        '<td>' + play + '</td>' +
+        '<td>' + logCell(r) + '</td></tr>';
     });
     $('history-rows').innerHTML = rows.length ? rows.join('')
-      : '<tr class="empty-row"><td colspan="7">这条用例还没有执行记录</td></tr>';
+      : '<tr class="empty-row"><td colspan="8">这条用例还没有执行记录</td></tr>';
     $('history-modal').hidden = false;
+  }
+
+  // 结果页点用例名：只读展示用例的全部字段（数据取单条用例接口）。
+  const CASE_PRIORITY_TEXT = { 1: 'P1 · 高', 2: 'P2 · 中', 3: 'P3 · 低' };
+
+  async function openCaseDetail(caseId) {
+    const data = await api('/api/test/cases/' + caseId);
+    const c = data.case || data;
+    const steps = Array.isArray(c.steps)
+      ? c.steps : String(c.steps || '').split('\n').filter(Boolean);
+    $('case-view-title').textContent = c.title || ('用例 #' + caseId);
+    const meta = [
+      c.case_no ? '编号 ' + c.case_no : '',
+      '优先级 ' + (CASE_PRIORITY_TEXT[c.priority] || ('P' + (c.priority || '?'))),
+      (c.case_type_raw || c.case_type) ? '类型 ' + (c.case_type_raw || c.case_type) : '',
+      [c.module_l1, c.module_l2, c.module_l3].filter(Boolean).length
+        ? '模块 ' + [c.module_l1, c.module_l2, c.module_l3].filter(Boolean).join(' / ')
+        : '',
+      c.enabled === 0 ? '已停用' : '',
+    ].filter(Boolean);
+    $('case-view-sub').textContent = meta.join(' · ') || '—';
+    const blocks = [];
+    const block = (label, html) => {
+      if (!html) return;
+      blocks.push('<div class="case-field"><label>' + esc(label) + '</label><div>' +
+        html + '</div></div>');
+    };
+    block('分组', esc(c.suite));
+    block('测试项', esc(c.test_item));
+    block('设计方法', esc(c.design_method));
+    block('前置条件', esc(c.precondition));
+    block('步骤', steps.length
+      ? '<ol class="case-steps">' + steps.map((s) => '<li>' + esc(s) + '</li>').join('') + '</ol>'
+      : '');
+    block('预期结果', esc(c.expected));
+    block('覆盖点', esc(c.coverage));
+    block('正文动作', esc(c.body_action));
+    block('测试数据', esc(c.test_data));
+    block('需求引用', esc(c.requirement_ref));
+    block('重叠引用', esc(c.overlap_refs));
+    $('case-view-body').innerHTML = blocks.length ? blocks.join('')
+      : '<p class="hint">这条用例没有更多字段。</p>';
+    $('case-view-modal').hidden = false;
+  }
+
+  // 手动删除一次执行的整组视频（长时间挂机的大文件，确认无用后清掉）。
+  async function deleteRunVideo(runId) {
+    const run = findRun(runId);
+    const size = run && run.uploaded_bytes ? fmtSize(run.uploaded_bytes) : '';
+    if (!confirm('删除该次执行的视频' + (size ? '（' + size + '）' : '') +
+        '？该 run 的全部分段会一起删除，不可恢复。')) return;
+    try {
+      const res = await api('/api/test/runs/' + encodeURIComponent(runId) + '/video',
+        { method: 'DELETE' });
+      toast('视频已删除' + (res && res.bytes ? '，释放 ' + fmtSize(res.bytes) : ''));
+      const historyOpen = !$('history-modal').hidden;
+      await loadResults();
+      if (historyOpen && state.logCaseId) await openHistory(state.logCaseId);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
+  function findRun(runId) {
+    return (state.results || []).find((r) => r.run_id === runId) ||
+      (state.historyResults || []).find((r) => r.run_id === runId) || null;
+  }
+
+  function withToken(url) {
+    return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
+  }
+
+  // 日志弹层：段表 + 在线解压查看 + 下载 + 整组删除。
+  function openLogs(runId) {
+    const run = findRun(runId);
+    if (!run) return;
+    const logs = run.logs || {};
+    const title = (run.case && run.case.title) || ('#' + (run.case && run.case.id));
+    $('log-title').textContent = 'run 日志 · ' + title;
+    $('log-meta').textContent = 'run ' + runId + ' · ' +
+      (LOG_STATE_TEXT[logs.state] || logs.state) +
+      (logs.error ? '（' + logs.error + '）' : '') +
+      ' · ' + (logs.segments || 0) + ' 段 · ' + fmtSize(logs.bytes) +
+      ' · 工位 ' + (run.station || '—') + ' · 设备 ' + (run.device || '—');
+    const detail = logs.segments_detail || [];
+    const rows = detail.map((seg) => {
+      const actions = '<button class="op-link" data-log-open="' + esc(seg.url) +
+        '">查看</button> <button class="op-link" data-log-dl="' + esc(seg.url) +
+        '">下载</button>';
+      return '<tr><td class="num">第 ' + seg.seg + ' 段</td>' +
+        '<td class="mono">' + esc(seg.pkg || '—') + '</td>' +
+        '<td class="num">' + fmtSize(seg.bytes) + '</td>' +
+        '<td class="num">' + (seg.lines || 0) + '</td>' +
+        '<td class="mono">' + esc((seg.started_at || '—') + ' ~ ' + (seg.ended_at || '—')) +
+        '</td><td>' + actions + '</td></tr>';
+    });
+    $('log-rows').innerHTML = rows.length ? rows.join('')
+      : '<tr class="empty-row"><td colspan="6">' +
+        (logs.state === 'discarded'
+          ? '该次执行结果为 pass：按「只保留 fail 日志」口径，日志已在结单时丢弃。'
+          : '没有已上传的日志段：' + esc(LOG_STATE_TEXT[logs.state] || logs.state || '无日志')) +
+        '</td></tr>';
+    $('log-view').hidden = true;
+    $('log-view').textContent = '';
+    $('log-delete').dataset.run = runId;
+    $('log-delete').hidden = !detail.length;
+    $('log-modal').hidden = false;
   }
 
   // ---- persons / stations -------------------------------------------------
@@ -1991,6 +2420,11 @@
         }
       });
     });
+    $('storage-go').addEventListener('click', () => {
+      const tab = document.querySelector('.tab[data-tab="results"]');
+      if (tab) tab.click();
+    });
+    $('storage-refresh').addEventListener('click', () => loadStorage());
   }
 
   function bindCaseEvents() {
@@ -2219,6 +2653,17 @@
       });
       renderAssignCases();
     });
+    $('assign-scope-tabs').addEventListener('click', (event) => {
+      const tab = event.target.closest('[data-scope]');
+      if (!tab || tab.dataset.scope === state.assign.scope) return;
+      state.assign.scope = tab.dataset.scope;
+      Array.from($('assign-scope-tabs').querySelectorAll('.scope-tab'))
+        .forEach((el) => el.classList.toggle('active', el === tab));
+      state.assign.page = 1;
+      state.assign.picked.clear();
+      $('assign-hint').textContent = '';
+      loadAssignAll().catch((e) => toast(e.message, true));
+    });
     $('assign-all-page').addEventListener('click', () => {
       state.assign.rows.forEach((c) => state.assign.picked.add(c.id));
       renderAssignCases();
@@ -2245,8 +2690,24 @@
     $('assign-person').addEventListener('change', () => {
       loadAssignments().catch((e) => toast(e.message, true));
     });
+    ASSIGN_FILTER_IDS.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener('input', renderAssignRows);
+      el.addEventListener('change', renderAssignRows);
+    });
+    $('af-reset').addEventListener('click', () => {
+      ASSIGN_FILTER_IDS.forEach((id) => { if ($(id)) $(id).value = ''; });
+      renderAssignRows();
+    });
     $('assign-submit').addEventListener('click', submitAssignments);
     $('assign-rows').addEventListener('click', async (event) => {
+      const caseLink = event.target.closest('[data-case-detail]');
+      if (caseLink) {
+        openCaseDetail(parseInt(caseLink.dataset.caseDetail, 10))
+          .catch((err) => toast(err.message, true));
+        return;
+      }
       const cancel = event.target.closest('[data-cancel-assign]');
       if (!cancel) return;
       try {
@@ -2258,17 +2719,75 @@
   }
 
   function bindResultEvents() {
-    $('result-search').addEventListener('click', () => loadResults().catch((e) => toast(e.message, true)));
+    document.querySelectorAll('.th-filter').forEach((btn) => {
+      btn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        if (!$('col-filter').hidden && colFilterCol === btn.dataset.col) {
+          closeColFilter();
+          return;
+        }
+        openColFilter(btn.dataset.col, btn);
+      });
+    });
+    $('cf-apply').addEventListener('click', applyColFilter);
+    $('cf-clear').addEventListener('click', clearColFilter);
+    document.addEventListener('click', (event) => {
+      if ($('col-filter').hidden) return;
+      if (event.target.closest('#col-filter') || event.target.closest('.th-filter')) return;
+      closeColFilter();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !$('col-filter').hidden) closeColFilter();
+    });
+    $('result-search').addEventListener('click', () => {
+      state.resultPage = 1;
+      loadResults().catch((e) => toast(e.message, true));
+    });
     $('result-q').addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') loadResults().catch((e) => toast(e.message, true));
+      if (event.key === 'Enter') {
+        state.resultPage = 1;
+        loadResults().catch((e) => toast(e.message, true));
+      }
     });
     $('result-today').addEventListener('click', () => {
       const now = new Date();
       $('result-date').value = now.getFullYear() + '-' +
         String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
+      state.resultPage = 1;
+      loadResults().catch((e) => toast(e.message, true));
+    });
+    $('result-prev').addEventListener('click', () => {
+      if (state.resultPage <= 1) return;
+      state.resultPage -= 1;
+      loadResults().catch((e) => toast(e.message, true));
+    });
+    $('result-next').addEventListener('click', () => {
+      if (state.resultPage * state.resultPageSize >= state.resultTotal) return;
+      state.resultPage += 1;
+      loadResults().catch((e) => toast(e.message, true));
+    });
+    $('result-page-size').addEventListener('change', () => {
+      state.resultPageSize = Number($('result-page-size').value) || 50;
+      state.resultPage = 1;
       loadResults().catch((e) => toast(e.message, true));
     });
     $('result-rows').addEventListener('click', (event) => {
+      const caseLink = event.target.closest('[data-case]');
+      if (caseLink) {
+        openCaseDetail(parseInt(caseLink.dataset.case, 10))
+          .catch((e) => toast(e.message, true));
+        return;
+      }
+      const logs = event.target.closest('[data-logs]');
+      if (logs) {
+        openLogs(logs.dataset.logs);
+        return;
+      }
+      const videoDel = event.target.closest('[data-video-del]');
+      if (videoDel) {
+        deleteRunVideo(videoDel.dataset.videoDel);
+        return;
+      }
       const history = event.target.closest('[data-history]');
       if (history) {
         openHistory(parseInt(history.dataset.history, 10))
@@ -2318,7 +2837,18 @@
       $('video-modal').hidden = true;
     });
     $('history-close').addEventListener('click', () => { $('history-modal').hidden = true; });
+    $('case-view-close').addEventListener('click', () => { $('case-view-modal').hidden = true; });
     $('history-rows').addEventListener('click', (event) => {
+      const logs = event.target.closest('[data-logs]');
+      if (logs) {
+        openLogs(logs.dataset.logs);
+        return;
+      }
+      const videoDel = event.target.closest('[data-video-del]');
+      if (videoDel) {
+        deleteRunVideo(videoDel.dataset.videoDel);
+        return;
+      }
       const play = event.target.closest('[data-play]');
       if (!play) return;
       const src = play.dataset.play;
@@ -2326,6 +2856,49 @@
         'token=' + encodeURIComponent(TOKEN);
       $('video-title').textContent = '执行视频';
       $('video-modal').hidden = false;
+    });
+    $('log-close').addEventListener('click', () => { $('log-modal').hidden = true; });
+    $('log-rows').addEventListener('click', async (event) => {
+      const download = event.target.closest('[data-log-dl]');
+      if (download) {
+        window.location.href = withToken(download.dataset.logDl);
+        return;
+      }
+      const open = event.target.closest('[data-log-open]');
+      if (!open) return;
+      const pre = $('log-view');
+      pre.hidden = false;
+      pre.textContent = '读取中…';
+      try {
+        const resp = await fetch(withToken(open.dataset.logOpen));
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        if (typeof DecompressionStream !== 'function') {
+          throw new Error('当前浏览器不支持在线解压，请用“下载”');
+        }
+        const stream = resp.body.pipeThrough(new DecompressionStream('gzip'));
+        let text = await new Response(stream).text();
+        if (text.length > 400000) text = text.slice(0, 400000) + '\n…（已截断）';
+        pre.textContent = text || '（这一段的压缩包是空的）';
+        pre.scrollTop = 0;
+      } catch (err) {
+        pre.textContent = '无法查看：' + err.message;
+      }
+    });
+    $('log-delete').addEventListener('click', async () => {
+      const runId = $('log-delete').dataset.run;
+      if (!runId) return;
+      if (!confirm('将删除该次执行（run）的全部日志段，不可恢复。继续？')) return;
+      try {
+        await api('/api/test/logs/' + encodeURIComponent(runId), { method: 'DELETE' });
+        $('log-modal').hidden = true;
+        toast('日志已删除');
+        await loadResults();
+        if (!$('history-modal').hidden && state.logCaseId) {
+          await openHistory(state.logCaseId);
+        }
+      } catch (err) {
+        toast(err.message, true);
+      }
     });
   }
 
@@ -2454,6 +3027,8 @@
       if (tab) tab.click();
     }
     setInterval(() => { loadBootstrap().catch(() => {}); }, 30000);
+    loadStorage();
+    setInterval(loadStorage, 60000);
     setInterval(() => {
       if ($('sheet-home').classList.contains('active')) {
         loadHome().catch(() => {});

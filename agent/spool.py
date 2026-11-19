@@ -18,13 +18,14 @@ FIELDS = [
 
 
 class Spool:
-    def __init__(self, path, max_items=20000):
+    def __init__(self, path, max_items=0):
         self.path = Path(path)
         self.state_path = self.path.with_name(self.path.name + ".seq")
-        self.max_items = max_items
+        # 0 (default) = never drop unacked samples; set max_spool to opt back in.
+        self.max_items = int(max_items or 0)
         self.lock = threading.Lock()
         self.items = []
-        self._last_trim_warn = 0.0
+        self._last_warn = 0.0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.exists():
             try:
@@ -55,18 +56,27 @@ class Spool:
     def append(self, rec):
         with self.lock:
             self.items.append(rec)
-            if len(self.items) > self.max_items:
+            trimmed = bool(self.max_items and len(self.items) > self.max_items)
+            if trimmed:
                 self.items = self.items[-self.max_items:]
                 self._rewrite()
-                now = time.monotonic()
-                if now - self._last_trim_warn > 60:
-                    self._last_trim_warn = now
-                    print("[spool] buffer full (%d); dropping oldest unacked "
-                          "samples" % self.max_items)
             else:
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             self._save_seq(rec.get("seq", 0))
+            if trimmed:
+                self._warn("[spool] buffer full (%d); dropping oldest unacked "
+                           "samples" % self.max_items, every=60)
+            elif len(self.items) > 20000:
+                self._warn("[spool] %d samples waiting for ack; local buffer "
+                           "keeps growing (no auto-drop)" % len(self.items),
+                           every=300)
+
+    def _warn(self, text, every=60):
+        now = time.monotonic()
+        if now - self._last_warn > every:
+            self._last_warn = now
+            print(text)
 
     def ack(self, seq):
         # Remove exactly the record the server confirmed. A cumulative

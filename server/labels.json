@@ -7,5 +7,13 @@
   "com.android.tv.settings": "設定",
   "com.youdoo.yms": "LobbyYms",
   "com.youdoo.yd1000": "yd1000",
-  "com.youdoo.perfbox.executor": "PerfBox 执行"
+  "com.youdoo.perfbox.executor": "PerfBox 执行",
+  "com.sdt.settings.apiservice": "SettingsAPI",
+  "com.tianci.movieplatform": "影视主页",
+  "com.youdoo.yd1042": "yd1042_tanxindazuozhan",
+  "com.android.permissioncontroller": "アクセス権限の管理",
+  "com.youdoo.yd1002": "yd1002_maozhuategong",
+  "com.tianci.appstore": "應用圈",
+  "com.youdoo.yd1041": "carrotsquat",
+  "com.android.packageinstaller": "パッケージ インストーラ"
 }

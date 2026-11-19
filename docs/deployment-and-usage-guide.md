@@ -608,9 +608,9 @@ bin\adb.exe connect 盒子IP:5555
 | `temp_c` 是 N/A | 设备没有可读的温度传感器，属正常；盒子优先读 thermalservice 的 SoC 温度 |
 | 执行 App 灯红，但手机开着 | 确认 App 已选工位、没有被系统冻结、没有被省电策略限制；看连接总览里的心跳来源 |
 | 录制端一直离线 | 检查 App 里的服务器地址/token/工位；确认 App 没被划掉、后台白名单已设置；检查 WS 地址是否为 `ws://服务端IP:8765/ws?role=recorder&token=...` |
-| 视频不能播放 | 视频可能还没上传完，或已超过保留期被清理；结果页会显示状态 |
+| 视频不能播放 | 视频可能还没上传完，或被手动删除；自动清理默认关闭，结果页会显示状态 |
 | 工位删不掉 | 该工位已有执行记录（run），不能删除；可以改绑设备或保留 |
-| `perfbox.db` 太大 | 默认保留 30 天样本/错误/事件；启动时加 `--keep-days 7` 可以更短；运行中每 6 小时清一次，文件大小停在峰值附近属正常 |
+| `perfbox.db` / 视频 / 日志太大 | 默认**不自动删除**。先按测试页顶部预警导出，再手动删 `server\artifacts`、`server\logs` 里的旧文件；确需自动清理再加 `--keep-days` / `--artifact-*` / `--log-*` 参数重启 |
 
 ---
 
@@ -633,36 +633,34 @@ bin\adb.exe connect 盒子IP:5555
 
 ### 8.2 数据保留与清理
 
-- `server\perfbox.db` 默认只保留 **30 天**的样本、错误、事件；会话元数据（设备、包名、起止时间）保留，所以过期会话仍能在历史列表看到，只是打开后提示数据已超出保留期。
-- 启动时先删一次过期数据；如果有数据被删，再做一次 `VACUUM` 把文件缩回去。运行中每 6 小时再清一次，但不再 `VACUUM`，文件大小会稳定在峰值附近。
-- 调整保留期：
+- **默认不自动删除任何数据**：样本/错误/事件、录制视频、run 日志都永久保留（`--keep-days`、`--artifact-days`、`--artifact-gb`、`--log-days`、`--log-gb` 默认全为 0）。
+- **到线只提示**：测试页顶部横幅显示当前占用、剩余空间和「导出后手动删」的建议，数据源 `GET /api/test/storage`；默认预警线为视频 300 GB、run 日志 30 GB、磁盘剩余 10 GB。
+- 确实需要自动清理时才显式加参数（启动时清一次 + 每 6 小时再清）；开启 `--keep-days` 时启动清理后会 `VACUUM`：
 
 ```bat
-rem 默认保留 30 天
-python server\app.py --port 8765 --token perfbox --keep-days 30
-rem 只留 7 天
-python server\app.py --port 8765 --token perfbox --keep-days 7
-rem 关闭清理，永久保留
-python server\app.py --port 8765 --token perfbox --keep-days 0
+rem 默认：全不删
+python server\app.py --port 8765 --token perfbox
+rem 示例：只留 7 天样本，视频 14 天 / 300 GB，日志 14 天 / 30 GB
+python server\app.py --port 8765 --token perfbox --keep-days 7 ^
+  --artifact-days 14 --artifact-gb 300 --log-days 14 --log-gb 30
+rem 调整预警线（只提示，不删文件）
+python server\app.py --port 8765 --token perfbox --warn-video-gb 200 --warn-log-gb 20 --warn-disk-free-gb 20
 ```
 
-- 录制视频在 `server\artifacts\`，默认 **14 天 / 300 GB** 双上限，按 run 整组删除，不会只删前几段留下后几段；上传中断留下的 `.part` 超过 24 小时自动清理。可调：
-
-```bat
-python server\app.py --port 8765 --token perfbox --artifact-days 14 --artifact-gb 300
-```
+- 录制视频在 `server\artifacts\`，默认永久保留；显式开启上限后按 run 整组删除，不会只删前几段留下后几段；`.part` 也只在开启上限后才按 24 小时清理。
+- 手动删除入口：结果页删除视频、日志弹层整组删除、清空测试数据。
 
 - 清空历史（谨慎）：先停服务端，再删除 `server\perfbox.db`（以及需要的 `server\labels.json`），然后重启。执行机上的 `agent\spool_*.jsonl` 只有在确认没有未补传数据时才删。
 - 备份：停服务端后复制 `server\perfbox.db`；需要保留视频时一起复制 `server\artifacts\`。不要在服务端运行时直接删库或覆盖库文件。
 
 ### 8.3 磁盘和日志上限
 
-- 执行机侧都是硬上限，不会无限涨：
-  - spool 最多 2 万条；
-  - `errors_raw.log` 2 MB × 2；
-  - `agent.log` 2 MB；
-  - `crashlogs\` 保留最近 20 个 zip。
-- 服务端视频按 14 天 / 300 GB 清理；APK 只保留最近 5 个版本，不参与视频清理。
+- 执行机侧**不再自动滚动覆盖**：
+  - spool 默认不丢未确认样本（`max_spool: 0`；设成非 0 才回到「超出丢最旧」）；
+  - `errors_raw.log`、`agent.log` 只追加，不生成 `.log.1`；
+  - `crashlogs\` 的 zip 不再自动删除。
+- 执行端 GUI 实时显示「本地数据 xx MB · 磁盘剩余 yy GB」，超过 `local_warn_mb`（默认 512 MB）或剩余低于 `local_warn_free_mb`（默认 2048 MB）时变橙色提示导出后手动删，旁边有「打开数据目录」按钮。
+- 服务端视频默认不清理，到 300 GB 只在界面预警；APK 只保留最近 5 个版本，不参与视频策略。
 - 容量参考：单设备约 1200 条样本/小时，约 0.3 MB/小时、7 MB/天；两台设备按 30 天保留大约 400 MB 量级。
 
 ### 8.4 安全边界

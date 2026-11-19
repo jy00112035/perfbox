@@ -455,6 +455,7 @@ class TaskActivity : Activity(), SyncEngine.Listener {
         card.addView(row)
         card.addView(Ui.spacer(this, 8))
         card.addView(Ui.text(this, case?.optString("title") ?: "（用例已删除）", 16f, Ui.TEXT, true))
+        card.addView(Ui.text(this, "模块：" + moduleText(case), 12f, Ui.MUTED))
         val station = run.optString("station")
         if (station.isNotEmpty()) card.addView(Ui.text(this, station, 12f, Ui.MUTED))
         card.addView(Ui.spacer(this, 10))
@@ -486,7 +487,12 @@ class TaskActivity : Activity(), SyncEngine.Listener {
         card.addView(tagRow)
         card.addView(Ui.spacer(this, 8))
         card.addView(Ui.text(this, case?.optString("title") ?: "（用例已删除）", 16f, Ui.TEXT, true))
+        card.addView(Ui.text(this, "模块：" + moduleText(case), 12f, Ui.MUTED))
 
+        val stationName = assignment.optString("station_name")
+        if (stationName.isNotEmpty()) {
+            card.addView(Ui.text(this, "工位：" + stationName, 12f, Ui.MUTED))
+        }
         val due = assignment.optDouble("due_at", 0.0)
         if (due > 0) card.addView(Ui.text(this, "截止 ${date(due)}", 12f, Ui.MUTED))
         val lastStatus = assignment.optString("last_status").let { if (it == "null") "" else it }
@@ -514,6 +520,16 @@ class TaskActivity : Activity(), SyncEngine.Listener {
         card.addView(go)
         return card
     }
+
+    /** 三级模块，和服务端测试页的展示口径一致（A / B / C，空层级跳过）。 */
+    private fun moduleText(case: JSONObject?): String = listOf(
+        case?.optString("module_l1").orEmpty(),
+        case?.optString("module_l2").orEmpty(),
+        case?.optString("module_l3").orEmpty()
+    ).map { it.trim() }
+        .filter { it.isNotEmpty() && it != "未分类" }
+        .joinToString(" / ")
+        .ifEmpty { "未分类" }
 
     // ---- 任务：已完成 / 记录 ---------------------------------------------
     private fun loadCompleted(silent: Boolean) {

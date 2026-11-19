@@ -1,5 +1,5 @@
 {
-  "server": "ws://192.168.1.67:8765/ws?role=agent&token=perfbox",
+  "server": "ws://127.0.0.1:8765/ws?role=agent&token=perfbox",
   "agent_id": "",
   "adb_path": "adb",
   "adb_connect": "",
@@ -12,6 +12,8 @@
   "app_labels": true,
   "label_cache": "labels.json",
   "spool_path": "spool_{device}.jsonl",
-  "max_spool": 20000,
+  "max_spool": 0,
+  "local_warn_mb": 512,
+  "local_warn_free_mb": 2048,
   "mock": false
 }

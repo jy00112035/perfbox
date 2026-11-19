@@ -26,7 +26,9 @@
     devices: [], deviceStats: {},
     tab: "perf", expandedErr: new Set(), errGroups: [], errSig: "", errFilter: "",
     replaySession: (/^#session=([^&]+)/.exec(location.hash || "") || [])[1] || "",
-    deviceHint: (/[#&]device=([^&]+)/.exec(location.hash || "") || [])[1] || ""
+    deviceHint: (/[#&]device=([^&]+)/.exec(location.hash || "") || [])[1] || "",
+    // 回放录像：videoReady 时所有曲线共用一条播放头竖线
+    videoReady: false, playheadTs: null
   };
 
   function getVal(sample, key) {
@@ -96,6 +98,11 @@
 
   function num(v, digits) {
     return (v === null || v === undefined) ? "—" : Number(v).toFixed(digits);
+  }
+
+  // 曲线标签 / 读数统一口径：大数值取整，小数值保留一位
+  function fmtMetric(v) {
+    return v >= 100 ? v.toFixed(0) : v.toFixed(1);
   }
 
   function renderDevices() {
@@ -218,6 +225,54 @@
       if (this.hoverX === null) return;
       this.hoverX = null; this.hoverY = null;
       if (this._last) this.draw(this._last.samples, this._last.events, this._last.t0, this._last.t1);
+    }
+    // 回放录像时：在曲线上按下/拖动即可把播放头挪到该时间点，
+    // 松开后恢复原有的播放/暂停状态（拖动过程中视频跟着走）
+    enableSeek() {
+      this.el.addEventListener("pointerdown", (e) => {
+        if (!state.videoReady) return;
+        const geo = this._geo;
+        if (!geo) return;
+        const rect = this.el.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        if (x < geo.pad.l || x > this.w - geo.pad.r) return;
+        this.hoverX = null; this.hoverY = null;
+        this._seeking = true;
+        try { this.el.setPointerCapture(e.pointerId); } catch (err) { /* 旧浏览器 */ }
+        beginScrub();
+        this.seekAt(x, true);
+        e.preventDefault();
+      });
+      this.el.addEventListener("pointermove", (e) => {
+        if (!this._seeking) return;
+        const rect = this.el.getBoundingClientRect();
+        this.seekAt(e.clientX - rect.left, false);
+      });
+      const end = () => {
+        if (!this._seeking) return;
+        this._seeking = false;
+        endScrub();
+      };
+      this.el.addEventListener("pointerup", end);
+      this.el.addEventListener("pointercancel", end);
+    }
+    seekAt(x, snap) {
+      const geo = this._geo;
+      if (!geo) return;
+      const px = Math.max(geo.pad.l, Math.min(this.w - geo.pad.r, x));
+      let ts = geo.t0 + ((px - geo.pad.l) / geo.pw) * geo.span;
+      if (snap) {
+        // 点在打点标记附近时精确吸附到标记时间，而不是最近像素
+        let hit = null, hd = Infinity;
+        for (const ev of state.events) {
+          const ets = Number(ev.ts);
+          if (!Number.isFinite(ets) || ets < geo.t0 || ets > geo.t1) continue;
+          const dx = Math.abs(x - (geo.pad.l + ((ets - geo.t0) / geo.span) * geo.pw));
+          if (dx < 7 && dx < hd) { hd = dx; hit = ets; }
+        }
+        if (hit !== null) ts = hit;
+      }
+      movePlayhead(ts);
     }
     resize() {
       const dpr = window.devicePixelRatio || 1;
@@ -364,6 +419,11 @@
       }
       ctx.restore();
 
+      // 录像播放头：回放且录像可用时，所有曲线共用同一条竖线并标出当前取值
+      if (state.videoReady && state.playheadTs !== null) {
+        this.drawPlayhead(state.playheadTs, vis, xOf, yOf, pad, pw, ph, w);
+      }
+
       if (this.hoverX !== null && vis.length) {
         const px = Math.max(pad.l, Math.min(w - pad.r, this.hoverX));
         const ts = t0 + ((px - pad.l) / pw) * span;
@@ -375,9 +435,12 @@
         }
         if (best) {
           const hx = xOf(best.ts);
-          ctx.strokeStyle = "#94a3b8";
-          ctx.lineWidth = 1;
-          ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke();
+          // 录像播放头已经在曲线上，悬停不再画第二条竖线
+          if (!state.videoReady) {
+            ctx.strokeStyle = "#94a3b8";
+            ctx.lineWidth = 1;
+            ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke();
+          }
 
           const rows = [];
           for (const se of cfg.series) {
@@ -385,26 +448,28 @@
             if (v === null) continue;
             rows.push({ color: se.color, name: se.name || se.tag || se.key, v: v, y: yOf(v) });
           }
-          // 高亮该时间点各条曲线上的落点
-          ctx.lineWidth = 1.5;
-          for (const rw of rows) {
-            ctx.beginPath(); ctx.arc(hx, rw.y, 3.5, 0, Math.PI * 2);
-            ctx.fillStyle = rw.color; ctx.fill();
-            ctx.strokeStyle = "#ffffff"; ctx.stroke();
-          }
-
-          // 鼠标时间贴在横轴上，替代该位置的刻度文字
           const label = axisLabel(best.ts);
-          ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
-          const tw = Math.ceil(ctx.measureText(label).width) + 10;
-          const bx = Math.max(0, Math.min(w - tw, hx - tw / 2));
-          const by = h - 16, bh = 15, r = 3;
-          ctx.fillStyle = "#334155";
-          pathRound(ctx, bx, by, tw, bh, r);
-          ctx.fill();
-          ctx.fillStyle = "#ffffff";
-          ctx.textAlign = "center";
-          ctx.fillText(label, bx + tw / 2, by + 11);
+          if (!state.videoReady) {
+            // 高亮该时间点各条曲线上的落点
+            ctx.lineWidth = 1.5;
+            for (const rw of rows) {
+              ctx.beginPath(); ctx.arc(hx, rw.y, 3.5, 0, Math.PI * 2);
+              ctx.fillStyle = rw.color; ctx.fill();
+              ctx.strokeStyle = "#ffffff"; ctx.stroke();
+            }
+
+            // 鼠标时间贴在横轴上，替代该位置的刻度文字
+            ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+            const tw = Math.ceil(ctx.measureText(label).width) + 10;
+            const bx = Math.max(0, Math.min(w - tw, hx - tw / 2));
+            const by = h - 16, bh = 15, r = 3;
+            ctx.fillStyle = "#334155";
+            pathRound(ctx, bx, by, tw, bh, r);
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.textAlign = "center";
+            ctx.fillText(label, bx + tw / 2, by + 11);
+          }
 
           // 数值提示框：该时间点每条曲线的取值 + 时间
           if (rows.length) {
@@ -445,10 +510,72 @@
         ctx.fillText(cfg.emptyText || "等待数据…", pad.l + pw / 2, pad.t + ph / 2);
       }
     }
+
+    drawPlayhead(ts, vis, xOf, yOf, pad, pw, ph, w) {
+      const geo = this._geo;
+      if (!geo || !Number.isFinite(ts) || ts < geo.t0 || ts > geo.t1) return;
+      const ctx = this.ctx;
+      const px = xOf(ts);
+      let best = null, bd = Infinity;
+      for (const s of vis) {
+        const d = Math.abs(s.ts - ts);
+        if (d < bd) { bd = d; best = s; }
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.l, pad.t, pw, ph);
+      ctx.clip();
+      ctx.strokeStyle = "#1d4ed8";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(px, pad.t);
+      ctx.lineTo(px, pad.t + ph);
+      ctx.stroke();
+      if (best) {
+        const rows = [];
+        for (const se of this.cfg.series) {
+          const v = getVal(best, se.key);
+          if (v === null) continue;
+          rows.push({ v: v, y: yOf(v), color: se.color });
+        }
+        for (const r of rows) {
+          ctx.beginPath();
+          ctx.arc(px, r.y, 3, 0, Math.PI * 2);
+          ctx.fillStyle = r.color;
+          ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        }
+        // 数值小标签贴竖线排布：靠近右边界时翻到左侧，上下错开避免重叠
+        ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+        const dir = px + 60 > w - pad.r ? -1 : 1;
+        rows.sort((a, b) => a.y - b.y);
+        let lastY = -Infinity;
+        for (const r of rows) {
+          let y = r.y;
+          if (y - lastY < 13) y = lastY + 13;
+          y = Math.max(pad.t + 7, Math.min(pad.t + ph - 3, y));
+          lastY = y;
+          const text = fmtMetric(r.v);
+          const tw = Math.ceil(ctx.measureText(text).width) + 8;
+          let bx = dir > 0 ? px + 5 : px - 5 - tw;
+          bx = Math.max(pad.l + 1, Math.min(w - pad.r - tw - 1, bx));
+          pathRound(ctx, bx, y - 11, tw, 14, 3);
+          ctx.fillStyle = r.color;
+          ctx.fill();
+          ctx.fillStyle = "#ffffff";
+          ctx.textAlign = "center";
+          ctx.fillText(text, bx + tw / 2, y);
+        }
+      }
+      ctx.restore();
+    }
   }
 
   const charts = Object.keys(CONFIG).map((k) => new Chart(k, CONFIG[k]));
   charts.forEach((c) => c.enableHover());
+  charts.forEach((c) => c.enableSeek());
 
   // 报错趋势：每个 TAG 一条线，横轴覆盖整个会话（按跨度自动选聚合粒度）
   const TREND_COLORS = ["#2563eb", "#dc2626", "#0d9488", "#d97706", "#7c3aed", "#db2777"];
@@ -960,7 +1087,7 @@
       ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
-  function drawAll() {
+  function perfRange() {
     const now = state.replay && state.samples.length
       ? state.samples[state.samples.length - 1].ts
       : Date.now() / 1000;
@@ -976,9 +1103,22 @@
         t1 = t0 + span;
       }
     }
+    return { t0: t0, t1: t1, now: now };
+  }
+
+  // 只重绘性能曲线：录像播放时按约 20fps 跟随播放头，
+  // 不能顺带重建报错趋势 / 内存分析，否则一路掉帧
+  function drawPerf() {
+    const r = perfRange();
     for (const c of charts) {
-      c.draw(state.samples, state.events, t0, t1);
+      c.draw(state.samples, state.events, r.t0, r.t1);
     }
+    return r;
+  }
+
+  function drawAll() {
+    const r = drawPerf();
+    const now = r.now;
 
     let trendT0 = sessionStartTs();
     if (!trendT0) {
@@ -1005,6 +1145,448 @@
     if (pending) return;
     pending = true;
     requestAnimationFrame(() => { pending = false; drawAll(); });
+  }
+
+  // ---- 回放录像：视频时间与性能曲线共用一条时间轴 --------------------------
+  // 映射关系：曲线时间 = anchor_ts + offset + 录像全局时间
+  // anchor_ts 由服务端给出（录制第一帧的墙钟时间），offset 是手工微调（±5 秒）
+  const video = {
+    el: null, runId: "", anchor: 0, offset: 0, estimated: false,
+    segs: [], starts: [], durations: [], total: 0, idx: -1,
+    ready: false, dragging: false, resumeWasPlaying: false,
+    suppressUntil: 0, pendingSeek: null, pendingPlay: false,
+    rows: [], redrawTimer: 0, loadToken: 0
+  };
+
+  let tickRaf = 0, tickLast = 0;
+
+  function fmtMmss(sec) {
+    sec = Math.max(0, Math.round(sec));
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  // 录像接口同样校验 token，<video> 不会自动带页面参数，必须显式拼接
+  function mediaUrl(url) {
+    return url + (url.indexOf("?") >= 0 ? "&" : "?") +
+      "token=" + encodeURIComponent(TOKEN);
+  }
+
+  function loadVideoInfo(sid, info) {
+    teardownVideo();
+    if (!state.replay || !sid || state.session !== sid) return;
+    if (!info || info.state !== "ready" || !(info.segments || []).length) return;
+    if (!(Number(info.anchor_ts) > 0)) return;
+    setupVideo(sid, info);
+  }
+
+  // 旧版服务端不在 WebSocket 的 history 消息里带 video 时，单独查一次接口
+  function fetchVideoInfo(sid) {
+    if (!sid) return;
+    fetch("/api/history?session=" + encodeURIComponent(sid))
+      .then((r) => r.json())
+      .then((data) => {
+        if (!state.replay || state.session !== sid) return;
+        loadVideoInfo(sid, data && data.video);
+      })
+      .catch(() => {});
+  }
+
+  function setupVideo(sid, info) {
+    const el = $("rv-video");
+    if (!el) return;
+    video.el = el;
+    video.runId = info.run_id || "";
+    video.anchor = Number(info.anchor_ts) || 0;
+    video.estimated = !!info.estimated;
+    video.offset = loadOffset(video.runId);
+    video.segs = (info.segments || []).slice().sort((a, b) => a.seg - b.seg);
+    video.starts = video.segs.map(() => 0);
+    video.durations = video.segs.map(() => 0);
+    video.total = 0;
+    video.idx = -1;
+    video.ready = true;
+    video.pendingSeek = 0;
+    video.pendingPlay = false;
+    state.videoReady = true;
+    state.playheadTs = video.anchor + video.offset;
+    const token = ++video.loadToken;
+
+    $("replay-video").hidden = false;
+    document.body.classList.add("video-sync");
+    const note = $("rv-note");
+    if (note) {
+      note.hidden = !video.estimated;
+      note.textContent = video.estimated
+        ? "录像开始时间按测试记录估算；若画面与曲线略有错位，可用右侧 −0.1s / +0.1s 微调"
+        : "";
+    }
+    renderOffset();
+    buildReadout();
+    bindVideoElement();
+    loadSegment(0, 0, false);
+
+    // 逐段探时长，拼出总进度与跨段跳转所需的起点
+    let left = video.segs.length;
+    video.segs.forEach((seg, i) => {
+      probeDuration(seg.url, (dur) => {
+        if (token !== video.loadToken) return;
+        video.durations[i] = dur;
+        if (--left === 0) afterDurations();
+      });
+    });
+
+    updateReadout();
+    updatePlayBtn();
+    drawPerf();
+  }
+
+  function probeDuration(url, cb) {
+    const probe = document.createElement("video");
+    probe.preload = "metadata";
+    probe.muted = true;
+    let done = false;
+    const finish = (dur) => {
+      if (done) return;
+      done = true;
+      probe.removeAttribute("src");
+      try { probe.load(); } catch (err) { /* 忽略 */ }
+      cb(dur);
+    };
+    probe.onloadedmetadata = () => finish(Number(probe.duration) || 0);
+    probe.onerror = () => finish(0);
+    setTimeout(() => finish(0), 8000);
+    probe.src = mediaUrl(url);
+  }
+
+  function afterDurations() {
+    let sum = 0;
+    video.starts = video.durations.map((d) => {
+      const s = sum;
+      sum += d;
+      return s;
+    });
+    video.total = sum;
+    updateReadout();
+  }
+
+  function bindVideoElement() {
+    const el = video.el;
+    el.onloadedmetadata = () => {
+      // 单段录像探时长失败时，用播放器自己报的时长兜底
+      if (!video.total && el.duration > 0) {
+        video.durations[video.idx] = el.duration;
+        afterDurations();
+      }
+      if (video.pendingSeek !== null) {
+        const want = video.pendingSeek;
+        video.pendingSeek = null;
+        video.suppressUntil = performance.now() + 180;
+        try {
+          el.currentTime = Math.max(0, Math.min(want, el.duration || want));
+        } catch (err) { /* 元数据异常 */ }
+      }
+      if (video.pendingPlay) {
+        video.pendingPlay = false;
+        el.play().catch(() => {});
+      }
+      updateReadout();
+    };
+    el.ontimeupdate = () => {
+      if (!video.ready || video.dragging) return;
+      if (performance.now() < video.suppressUntil) return;
+      syncFromVideo();
+    };
+    el.onplay = () => { updatePlayBtn(); startTick(); };
+    el.onpause = () => { updatePlayBtn(); };
+    el.onended = () => {
+      if (video.dragging) return;
+      if (video.idx + 1 < video.segs.length) {
+        loadSegment(video.idx + 1, 0, true);
+      } else {
+        updatePlayBtn();
+        if (video.total) {
+          state.playheadTs = video.anchor + video.offset + video.total;
+          updateReadout();
+          scheduleDraw();
+        }
+      }
+    };
+    el.onerror = () => {
+      const note = $("rv-note");
+      if (note && video.segs[video.idx]) {
+        note.hidden = false;
+        note.textContent = "录像片段加载失败：" + video.segs[video.idx].file;
+      }
+    };
+  }
+
+  function loadSegment(i, local, autoplay) {
+    const el = video.el;
+    if (!el || !video.segs[i]) return;
+    video.idx = i;
+    video.pendingSeek = Math.max(0, local || 0);
+    video.pendingPlay = !!autoplay;
+    video.suppressUntil = performance.now() + 400;
+    el.src = mediaUrl(video.segs[i].url);
+    el.load();
+    updateSegmentLabel();
+  }
+
+  // 曲线播放头 -> 视频：跨段时自动切换到对应片段
+  function seekVideoTo(ts) {
+    if (!video.ready || !video.el || !video.total) return;
+    const g = Math.max(0, Math.min(video.total - 0.02, ts - video.anchor - video.offset));
+    let i = 0;
+    while (i < video.starts.length - 1 && g >= video.starts[i + 1]) i++;
+    const local = g - video.starts[i];
+    video.suppressUntil = performance.now() + 160;
+    if (i !== video.idx || !video.el.src) {
+      loadSegment(i, local, video.el && !video.el.paused && !video.el.ended);
+    } else {
+      try { video.el.currentTime = local; } catch (err) { /* 元数据未就绪 */ }
+    }
+    updateSegmentLabel();
+  }
+
+  function syncFromVideo() {
+    if (!video.ready || !video.total || !video.el || video.idx < 0) return;
+    const g = video.starts[video.idx] + (video.el.currentTime || 0);
+    state.playheadTs = video.anchor + video.offset + g;
+    updateReadout();
+    scheduleDraw();
+  }
+
+  function startTick() {
+    if (tickRaf) return;
+    tickLast = 0;
+    tickRaf = requestAnimationFrame(tickStep);
+  }
+
+  // 播放时约 20fps 推进播放头，比 timeupdate 的 4Hz 顺滑，又不至于每帧重绘
+  function tickStep(now) {
+    tickRaf = 0;
+    if (!video.ready || !video.el) return;
+    if (video.el.paused || video.el.ended || video.dragging) return;
+    if (!tickLast || now - tickLast >= 50) {
+      tickLast = now;
+      syncFromVideo();
+    }
+    tickRaf = requestAnimationFrame(tickStep);
+  }
+
+  function scheduleDraw() {
+    if (video.redrawTimer) return;
+    video.redrawTimer = setTimeout(() => {
+      video.redrawTimer = 0;
+      if (state.videoReady) drawPerf();
+    }, 50);
+  }
+
+  // 统一的播放头入口：移动竖线、同步视频、刷新读数
+  function movePlayhead(ts) {
+    if (!video.ready) return;
+    state.playheadTs = ts;
+    seekVideoTo(ts);
+    updateReadout();
+    scheduleDraw();
+  }
+
+  function nearestSample(ts) {
+    let best = null, bd = Infinity;
+    for (const s of state.samples) {
+      const d = Math.abs(s.ts - ts);
+      if (d < bd) { bd = d; best = s; }
+    }
+    return bd <= 3 ? best : null;
+  }
+
+  function buildReadout() {
+    const box = $("rv-values");
+    if (!box) return;
+    const rows = [], html = [];
+    for (const key of Object.keys(CONFIG)) {
+      for (const se of CONFIG[key].series) {
+        const id = "rvv-" + key + "-" + se.key;
+        rows.push({ key: se.key, id: id });
+        html.push('<li><i style="background:' + se.color + '"></i>' +
+          "<span>" + escapeHtml(se.name) + "</span>" +
+          '<b id="' + id + '">—</b></li>');
+      }
+    }
+    box.innerHTML = html.join("");
+    video.rows = rows.map((r) => ({ key: r.key, el: $(r.id) }));
+  }
+
+  function updateReadout() {
+    if (!video.ready) return;
+    const ts = state.playheadTs || 0;
+    const clock = $("rv-clock");
+    if (clock) clock.textContent = ts ? fmtDateTime(ts) : "—";
+    const sample = ts ? nearestSample(ts) : null;
+    for (const r of video.rows) {
+      const v = sample ? getVal(sample, r.key) : null;
+      if (r.el) r.el.textContent = v === null ? "—" : fmtMetric(v);
+    }
+    updateSegmentLabel();
+    updateProgress();
+  }
+
+  function updateSegmentLabel() {
+    const el = $("rv-seg");
+    if (!el) return;
+    el.textContent = video.segs.length > 1
+      ? "第 " + (video.idx + 1) + "/" + video.segs.length + " 段"
+      : (video.segs.length ? "单段录像" : "");
+  }
+
+  function updateProgress() {
+    const fill = $("rv-progress-fill"), time = $("rv-time");
+    if (!video.total) {
+      if (fill) fill.style.width = "0%";
+      if (time) time.textContent = "00:00 / 00:00";
+      return;
+    }
+    const g = Math.max(0, Math.min(video.total,
+      (state.playheadTs || 0) - video.anchor - video.offset));
+    if (fill) fill.style.width = ((g / video.total) * 100).toFixed(2) + "%";
+    if (time) time.textContent = fmtMmss(g) + " / " + fmtMmss(video.total);
+  }
+
+  function bindProgress() {
+    const bar = $("rv-progress");
+    if (!bar) return;
+    let dragging = false;
+    const ratioOf = (e) => {
+      const r = bar.getBoundingClientRect();
+      return Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    };
+    bar.addEventListener("pointerdown", (e) => {
+      if (!video.ready || !video.total) return;
+      dragging = true;
+      try { bar.setPointerCapture(e.pointerId); } catch (err) { /* 旧浏览器 */ }
+      beginScrub();
+      movePlayhead(video.anchor + video.offset + ratioOf(e) * video.total);
+      e.preventDefault();
+    });
+    bar.addEventListener("pointermove", (e) => {
+      if (!dragging || !video.total) return;
+      movePlayhead(video.anchor + video.offset + ratioOf(e) * video.total);
+    });
+    const end = () => {
+      if (!dragging) return;
+      dragging = false;
+      endScrub();
+    };
+    bar.addEventListener("pointerup", end);
+    bar.addEventListener("pointercancel", end);
+  }
+
+  function beginScrub() {
+    if (!video.ready || video.dragging) return;
+    video.dragging = true;
+    video.resumeWasPlaying = !!(video.el && !video.el.paused && !video.el.ended);
+    if (video.resumeWasPlaying) video.el.pause();
+  }
+
+  function endScrub() {
+    if (!video.dragging) return;
+    video.dragging = false;
+    if (video.resumeWasPlaying && video.el) video.el.play().catch(() => {});
+    video.resumeWasPlaying = false;
+    updatePlayBtn();
+    scheduleDraw();
+  }
+
+  function toggleVideoPlay() {
+    if (!video.ready || !video.el) return;
+    const el = video.el;
+    if (el.paused || el.ended) {
+      if (video.total) {
+        const g = video.starts[video.idx] + (el.currentTime || 0);
+        if (el.ended || g >= video.total - 0.15) {
+          state.playheadTs = video.anchor + video.offset;
+          seekVideoTo(state.playheadTs);
+        }
+      }
+      el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  }
+
+  function updatePlayBtn() {
+    const b = $("rv-play");
+    if (!b || !video.el) return;
+    const playing = !video.el.paused && !video.el.ended;
+    b.textContent = playing ? "❚❚" : "▶";
+    b.setAttribute("aria-label", playing ? "暂停" : "播放");
+  }
+
+  function loadOffset(runId) {
+    if (!runId) return 0;
+    try {
+      const v = Number(localStorage.getItem("perfbox.videoOffset." + runId));
+      return Number.isFinite(v) ? Math.max(-5, Math.min(5, v)) : 0;
+    } catch (err) { return 0; }
+  }
+
+  function saveOffset() {
+    if (!video.runId) return;
+    try {
+      localStorage.setItem("perfbox.videoOffset." + video.runId, String(video.offset));
+    } catch (err) { /* 隐私模式不可写 */ }
+  }
+
+  function renderOffset() {
+    const el = $("rv-offset");
+    if (el) el.textContent = (video.offset > 0 ? "+" : "") + video.offset.toFixed(1) + "s";
+  }
+
+  function applyOffset(delta) {
+    if (!video.ready) return;
+    video.offset = Math.round(Math.max(-5, Math.min(5, video.offset + delta)) * 10) / 10;
+    saveOffset();
+    renderOffset();
+    if (video.total && video.el) {
+      const g = Math.max(0, Math.min(video.total,
+        video.starts[video.idx] + (video.el.currentTime || 0)));
+      state.playheadTs = video.anchor + video.offset + g;
+    }
+    updateReadout();
+    drawPerf();
+  }
+
+  function teardownVideo() {
+    video.loadToken++;
+    video.ready = false;
+    state.videoReady = false;
+    state.playheadTs = null;
+    const box = $("replay-video");
+    if (box) box.hidden = true;
+    document.body.classList.remove("video-sync");
+    const el = video.el || $("rv-video");
+    if (el) {
+      el.onloadedmetadata = null;
+      el.ontimeupdate = null;
+      el.onplay = null;
+      el.onpause = null;
+      el.onended = null;
+      el.onerror = null;
+      try { el.pause(); } catch (err) { /* 未播放 */ }
+      el.removeAttribute("src");
+      try { el.load(); } catch (err) { /* 忽略 */ }
+    }
+    video.el = null;
+    video.segs = [];
+    video.starts = [];
+    video.durations = [];
+    video.total = 0;
+    video.idx = -1;
+    video.dragging = false;
+    video.resumeWasPlaying = false;
+    video.rows = [];
+    if (video.redrawTimer) { clearTimeout(video.redrawTimer); video.redrawTimer = 0; }
   }
 
   function setPill(id, text, cls) {
@@ -1038,6 +1620,8 @@
     // 回放是纯查看：藏掉只对实时采集有意义的"采集控制"行，
     // 避免在回放里点了开始/停止/打点却作用到当前真机
     document.body.classList.toggle("replay", state.replay);
+    // 离开回放（切设备 / 回到实时）时彻底卸掉录像，避免继续占用解码资源
+    if (!state.replay && video.ready) teardownVideo();
   }
 
   function pushSample(s) {
@@ -1157,6 +1741,9 @@
         if (msg.session_id) $("sessions").value = msg.session_id;
         resetErrorView();
         renderDevices(); refreshStatus(); render();
+        // 有录像就挂上视频同步；旧服务端不带 video 时再单独查一次
+        if (msg.video !== undefined) loadVideoInfo(msg.session_id, msg.video);
+        else fetchVideoInfo(msg.session_id);
         break;
       case "errors":
         if (state.replay || !matches(msg)) break;
@@ -1270,6 +1857,13 @@
   $("btn-back-results").onclick = () => {
     location.href = "/test.html?token=" + encodeURIComponent(TOKEN) + "#results";
   };
+
+  // 录像控制：播放/暂停、±0.1 秒对齐微调、进度条拖动
+  $("rv-play").onclick = toggleVideoPlay;
+  $("rv-off-minus").onclick = () => applyOffset(-0.1);
+  $("rv-off-plus").onclick = () => applyOffset(0.1);
+  $("rv-offset").ondblclick = () => applyOffset(-video.offset);
+  bindProgress();
 
   window.addEventListener("resize", () => { drawAll(); });
   setInterval(() => {

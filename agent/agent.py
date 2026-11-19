@@ -25,6 +25,7 @@ from adb_shell import AdbShell, AdbShellError  # noqa: E402
 from apk_label import AppLabelResolver, valid_pkg  # noqa: E402
 from common.ws import WSClient  # noqa: E402
 from logprobe import build_log_capture  # noqa: E402
+from logrun import RunLogManager  # noqa: E402
 from probes import METRIC_KEYS, Snapshot, build_probes  # noqa: E402
 from spool import Spool  # noqa: E402
 from update import check_and_update, local_code_hash, reexec  # noqa: E402
@@ -133,7 +134,8 @@ class Agent:
         self.auto_package = bool(cfg.get("auto_package", True)) and not mock
         self.snap = Snapshot()
         self.spool_tpl = cfg.get("spool_path", "spool_{device}.jsonl")
-        self.max_spool = int(cfg.get("max_spool", 20000))
+        # 0 = keep every unacked sample; dropping is opt-in via max_spool.
+        self.max_spool = int(cfg.get("max_spool", 0) or 0)
         self.spool = None          # created once the real device serial is known
         self.seq = 0
         self.seq_lock = threading.Lock()
@@ -152,6 +154,7 @@ class Agent:
         self.ws = None
         self.probes = []
         self.logcap = None
+        self.runlog = None
         self.labels_enabled = bool(cfg.get("app_labels", True)) and not mock
         self.label_resolver = None
         self.label_force = False
@@ -172,6 +175,8 @@ class Agent:
             probe.set_pkg(pkg)
         if self.logcap:
             self.logcap.set_pkg(pkg)
+        if self.runlog:
+            self.runlog.set_pkg(pkg)
 
     def next_seq(self):
         with self.seq_lock:
@@ -226,6 +231,13 @@ class Agent:
             self.spool.ack(int(msg.get("seq", 0)))
             with self.lock:
                 self.acked += 1
+        elif kind in ("log_start", "log_stop"):
+            if not self._for_me(msg) or not self.runlog:
+                return
+            if kind == "log_start":
+                self.runlog.start(msg)
+            else:
+                self.runlog.stop(msg.get("run_id"), bool(msg.get("discard")))
         elif kind == "command":
             if not self._for_me(msg):
                 return
@@ -244,6 +256,11 @@ class Agent:
             elif cmd == "stop":
                 with self.lock:
                     self.running = False
+
+    def _send_log_event(self, payload):
+        """Best-effort lifecycle report for run logs (never blocks capture)."""
+        if self.ws:
+            self.ws.send_json(payload)
 
     def label_loop(self):
         """Resolve the foreground APK's display name and publish it.
@@ -401,6 +418,10 @@ class Agent:
             print("[errlog] capture enabled (level>=%s keywords=%d raw=%s)" %
                   (self.cfg.get("log_level", "E"),
                    len(self.logcap.keywords), self.logcap.raw_path.name))
+        self.runlog = RunLogManager(self.cfg, adb, self.device, HERE,
+                                    self._send_log_event, mock=self.mock)
+        print("[runlog] per-run logcat capture ready (spool=%s)"
+              % self.runlog.spool_dir)
         url = self.cfg["server"]
         print("[net] server=%s device=%s agent_id=%s" %
               (url, self.device, self.agent_id))
@@ -426,6 +447,8 @@ class Agent:
                     probe.stop()
             if self.logcap:
                 self.logcap.stop()
+            if self.runlog:
+                self.runlog.shutdown()
 
 
 def main():

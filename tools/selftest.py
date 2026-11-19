@@ -9,6 +9,7 @@ control commands and spool acknowledgement. No adb or real device required.
 """
 
 import collections
+import gzip
 import hashlib
 import http.client
 import io
@@ -34,6 +35,7 @@ sys.path.insert(0, str(ROOT / "agent"))
 from common.ws import WSClient  # noqa: E402
 from storage import Store  # noqa: E402
 from logprobe import normalize  # noqa: E402
+from logrun import build_multipart  # noqa: E402
 import testapi  # noqa: E402
 import caseimport  # noqa: E402
 
@@ -105,12 +107,42 @@ def wait_health(timeout=10):
     return False
 
 
+def _post_multipart(path, body, ctype):
+    """Raw multipart POST (the JSON api() helper cannot carry a file part)."""
+    url = BASE + path + ("&" if "?" in path else "?") + "token=" + TOKEN
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", ctype)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+
+
+def _log_multipart(run_id, seg, pkg, blob, boundary="----perfboxselftest"):
+    fields = {"pkg": pkg, "lines": "1",
+              "started_at": "2026-11-16 10:00:00",
+              "ended_at": "2026-11-16 10:15:00"}
+    chunks = []
+    for name, value in fields.items():
+        chunks.append(("--%s\r\n" % boundary).encode())
+        chunks.append(('Content-Disposition: form-data; name="%s"\r\n\r\n' % name).encode())
+        chunks.append(value.encode() + b"\r\n")
+    chunks.append(("--%s\r\n" % boundary).encode())
+    chunks.append(('Content-Disposition: form-data; name="file"; filename="%s-%02d.log.gz"'
+                   '\r\n' % (run_id, seg)).encode())
+    chunks.append(b"Content-Type: application/gzip\r\n\r\n" + blob + b"\r\n")
+    chunks.append(("--%s--\r\n" % boundary).encode())
+    return b"".join(chunks), "multipart/form-data; boundary=" + boundary
+
+
 def main():
     global PORT, TOKEN, BASE
     PORT = pick_port()
     TOKEN = "selftest-%d" % PORT  # unique per run: a stray server answers 401
     BASE = "http://127.0.0.1:%d" % PORT
     tmp = Path(tempfile.mkdtemp(prefix="perfbox-selftest-"))
+    testapi.LOG_DIR = tmp / "logs"  # module-level default was server/logs
     db = tmp / "test.db"
     spool = tmp / "spool.jsonl"
     cfg = tmp / "agent.json"
@@ -142,10 +174,12 @@ def main():
     def start_server():
         proc = subprocess.Popen(
             [sys.executable, str(ROOT / "server" / "app.py"),
-             "--host", "127.0.0.1", "--port", str(PORT), "--token", TOKEN, "--db", str(db)],
+             "--host", "127.0.0.1", "--port", str(PORT), "--token", TOKEN, "--db", str(db),
+             "--run-logcat-devices", "MOCK-LOG", "--log-days", "14", "--log-gb", "1"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             env=dict(os.environ, PERFBOX_ARTIFACTS=str(tmp / "artifacts"),
-                     PERFBOX_APKS=str(tmp / "apks")))
+                     PERFBOX_APKS=str(tmp / "apks"),
+                     PERFBOX_LOGS=str(tmp / "logs")))
         pump(proc, server_log)
         return proc
 
@@ -361,6 +395,17 @@ def main():
               and st_upd == 200 and json.loads(upd_body)["case"]["title"].startswith("改名")
               and st_del == 200 and json.loads(gone_body)["total"] == 0,
               "create=%s list=%s update=%s delete=%s" % (st, st_list, st_upd, st_del))
+
+        st_view, _, view_body = api("GET", "/api/test/cases/%s" % cid)
+        view = json.loads(view_body).get("case") or {}
+        st_view_bad, _, _ = api("GET", "/api/test/cases/99999999")
+        check("case detail returns every field for the result page",
+              st_view == 200 and view.get("id") == cid
+              and view.get("precondition") == "已登录"
+              and view.get("steps") == ["启动", "滑动"]
+              and view.get("priority") == 1
+              and st_view_bad == 404,
+              "status=%s bad=%s keys=%s" % (st_view, st_view_bad, len(view)))
 
         _, _, scoped_body = api("GET", "/api/test/cases?q=%s&version_id=%s" %
                                 (tag, base_ver.get("id")))
@@ -676,6 +721,8 @@ def main():
               "tree=%s types=%s import_node=%s" %
               (p3_tree.get("total"), p3_types.get("total"), import_node.get("count")))
 
+        ua_path = "/api/test/cases?version_id=%s&unassigned=1&page_size=200" % avid
+        ua_before_ids = [c["id"] for c in json.loads(api("GET", ua_path)[2]).get("cases") or []]
         st2, _, body2 = api("POST", "/api/test/assignments",
                             {"person_id": pid, "case_ids": [cid], "version_id": avid})
         first = json.loads(body2)
@@ -687,6 +734,28 @@ def main():
               and st3 == 201 and second.get("skipped") == first.get("ids"),
               "person=%s ids=%s skipped=%s" % (pid, first.get("ids"), second.get("skipped")))
         aid = (first.get("ids") or [None])[0]
+
+        # 分配页只列"当前无人待办"的用例：分配后 cid 从列表消失，树与类型计数同步。
+        ua_after = json.loads(api("GET", ua_path)[2])
+        ua_after_ids = [c["id"] for c in ua_after.get("cases") or []]
+        ua_tree = json.loads(api(
+            "GET", "/api/test/cases/tree?version_id=%s&enabled=1&unassigned=1"
+            % avid)[2])
+        ua_types = json.loads(api(
+            "GET", "/api/test/cases/types?version_id=%s&enabled=1&unassigned=1"
+            % avid)[2])
+        ua_ids = json.loads(api(
+            "GET", "/api/test/cases/ids?version_id=%s&enabled=1&unassigned=1"
+            % avid)[2]).get("ids") or []
+        check("assignment page lists only unassigned cases",
+              cid in ua_before_ids and cid not in ua_after_ids
+              and ua_after.get("total") == len(ua_after_ids)
+              and ua_tree.get("total") == ua_after.get("total")
+              and ua_types.get("total") == ua_after.get("total")
+              and cid not in ua_ids,
+              "before=%s after=%s tree=%s types=%s ids_has_cid=%s" %
+              (len(ua_before_ids), ua_after.get("total"),
+               ua_tree.get("total"), ua_types.get("total"), cid in ua_ids))
 
         with urllib.request.urlopen(BASE + "/api/devices", timeout=3) as resp:
             dev0 = json.load(resp)["devices"][0]["device"]
@@ -780,10 +849,21 @@ def main():
               "suffix=%s head=%s len=%s" %
               (st_suffix, st_head, hdr_head.get("Content-Length")))
 
+        # 结果接口需带上用例编号与三级模块；改在模块树断言之后，避免影响树计数。
+        api("PUT", "/api/test/cases/%s" % cid, {
+            "case_no": "ST-" + tag, "module_l1": "冷启动",
+            "module_l2": "登录", "module_l3": "表单"})
         st_rows, _, body_rows = api("GET", "/api/test/results?case_id=%s" % cid)
         row = (json.loads(body_rows).get("results") or [{}])[0]
         perf = row.get("perf") or {}
         run_session = started.get("session_id") or ""
+        case_info = row.get("case") or {}
+        check("test results expose case_no and module fields",
+              case_info.get("case_no") == "ST-" + tag
+              and case_info.get("module_l1") == "冷启动"
+              and case_info.get("module_l2") == "登录"
+              and case_info.get("module_l3") == "表单",
+              str(case_info))
         check("test results expose video and perf fields",
               st_rows == 200 and row.get("run_id") == rid
               and str(row.get("video", "")).endswith(rid + ".mp4")
@@ -798,6 +878,28 @@ def main():
               (row.get("video"), row.get("uploaded_bytes"),
                row.get("executor_version"), row.get("executor_code"),
                perf.get("samples")))
+
+        st_vdel, _, body_vdel = api("DELETE", "/api/test/runs/%s/video" % rid)
+        vdel = json.loads(body_vdel)
+        st_vdel_again, _, body_vdel_again = api(
+            "DELETE", "/api/test/runs/%s/video" % rid)
+        _, _, after_body = api("GET", "/api/test/results?case_id=%s" % cid)
+        after_row = (json.loads(after_body).get("results") or [{}])[0]
+        st_vgone, _, _ = api("GET", "/api/test/video/%s.mp4" % rid)
+        check("test video delete removes the whole run group",
+              st_vdel == 200 and vdel.get("files") == 2
+              and vdel.get("bytes") == 2 * len(blob)
+              and not (art_dir / (rid + ".mp4")).exists()
+              and not (art_dir / (rid + "-01.mp4")).exists()
+              and st_vdel_again == 404
+              and json.loads(body_vdel_again).get("error") == "video_not_found"
+              and after_row.get("video") == ""
+              and after_row.get("video_state") == "deleted"
+              and after_row.get("uploaded_bytes") == 0
+              and st_vgone == 404,
+              "del=%s files=%s again=%s state=%s gone=%s" %
+              (st_vdel, vdel.get("files"), st_vdel_again,
+               after_row.get("video_state"), st_vgone))
 
         # ---- rerun (复测): a finished assignment can start again, old runs stay --
         st_rr, _, body_rr = api("POST", "/api/test/assignments/%s/rerun" % aid, {})
@@ -904,9 +1006,23 @@ def main():
 
         _, _, body_p3 = api("POST", "/api/test/persons", {"name": "自测未跑员-" + tag})
         pid3 = json.loads(body_p3).get("id")
-        _, _, body_a6 = api("POST", "/api/test/assignments",
-                            {"case_ids": [cid], "person_id": pid3, "version_id": avid})
+        st_a6, _, body_a6 = api("POST", "/api/test/assignments",
+                                {"case_ids": [cid], "person_id": pid3, "version_id": avid})
         aid6 = (json.loads(body_a6).get("ids") or [None])[0]
+        # v1.1: 同版本一条用例只归一个人；别人还持待办时，再分给第二个人必须被拒。
+        st_x, _, body_x = api("POST", "/api/test/assignments",
+                              {"case_ids": [cid], "person_id": pid, "version_id": avid})
+        xbody = json.loads(body_x)
+        st_xp, _, body_xp = api("POST", "/api/test/assignments/preview",
+                                {"case_ids": [cid], "person_id": pid, "version_id": avid})
+        xp = json.loads(body_xp)
+        check("test one case belongs to one person per version",
+              st_x == 201 and not xbody.get("ids")
+              and len(xbody.get("conflicts") or []) == 1
+              and (xbody.get("conflicts") or [{}])[0].get("person_id") == pid3
+              and xp.get("taken") == 1 and xp.get("will_assign") == 0,
+              "create=%s conflicts=%s preview=%s" %
+              (st_x, xbody.get("conflicts"), xp))
         st_rr2, _, body_rr2 = api("POST", "/api/test/assignments/%s/rerun" % aid6, {})
         st_rr3, _, body_rr3 = api("POST", "/api/test/assignments/999999/rerun", {})
         check("test rerun validates readiness and existence",
@@ -914,6 +1030,205 @@ def main():
               and st_rr3 == 404
               and json.loads(body_rr3).get("error") == "assignment_not_found",
               "not_ready=%s missing=%s" % (st_rr2, st_rr3))
+
+        # ---- 分配页双视图：未分配 / 已分配 -------------------------------
+        # 口径：本版只要留下过分配记录（含已完成/已取消），就永久归入已分配。
+        # 两个视图互斥，且用例数之和等于本版启用用例总数；summary 与列表一致。
+        def _scope_ids(scope):
+            path = "/api/test/cases/ids?version_id=%s&enabled=1&%s=1" % (avid, scope)
+            return json.loads(api("GET", path)[2]).get("ids") or []
+
+        def _scope_total(scope):
+            path = ("/api/test/cases?version_id=%s&enabled=1&%s=1&page_size=1"
+                    % (avid, scope))
+            return json.loads(api("GET", path)[2]).get("total")
+
+        all_total = json.loads(api(
+            "GET", "/api/test/cases?version_id=%s&enabled=1&page_size=1"
+            % avid)[2]).get("total")
+        un_ids, as_ids = _scope_ids("unassigned"), _scope_ids("assigned")
+        sum_body = json.loads(api(
+            "GET", "/api/test/assignments/summary?version_id=%s" % avid)[2])
+        check("assignment board splits unassigned/assigned view exactly",
+              st_a6 == 201 and bool(aid6)
+              and _scope_total("unassigned") == len(un_ids)
+              and _scope_total("assigned") == len(as_ids)
+              and not (set(un_ids) & set(as_ids))
+              and len(un_ids) + len(as_ids) == all_total
+              and cid in as_ids and cid not in un_ids
+              and sum_body.get("total") == all_total
+              and sum_body.get("assigned") == len(as_ids)
+              and sum_body.get("unassigned") == len(un_ids)
+              and sum_body.get("assigned") + sum_body.get("unassigned")
+              == sum_body.get("total"),
+              "all=%s unassigned=%s assigned=%s summary=%s" %
+              (all_total, len(un_ids), len(as_ids),
+               {k: sum_body.get(k) for k in ("total", "assigned", "unassigned")}))
+
+        check("assignment conflicts name the holder and station",
+              (xbody.get("conflicts") or [{}])[0].get("person_name")
+              and "station_name" in (xbody.get("conflicts") or [{}])[0]
+              and any("station_name" in t and "person_name" in t
+                      for t in xp.get("taken_by") or []),
+              "conflicts=%s taken_by=%s" %
+              (xbody.get("conflicts"), xp.get("taken_by")))
+
+        # 分配记录接口：limit 可调（默认 1000 / 硬上限 5000），并返回同条件总数。
+        page = json.loads(api(
+            "GET", "/api/test/assignments?version_id=%s&limit=2" % avid)[2])
+        all_rows = json.loads(api(
+            "GET", "/api/test/assignments?version_id=%s" % avid)[2])
+        st_over, _, _ = api("GET", "/api/test/assignments?limit=5001")
+        check("assignment list reports total and honours limit",
+              page.get("limit") == 2 and len(page.get("assignments") or []) <= 2
+              and page.get("total") == all_rows.get("total")
+              and all_rows.get("total") == len(all_rows.get("assignments") or [])
+              and st_over == 400,
+              "limit=%s rows=%s total=%s default_total=%s over=%s" %
+              (page.get("limit"), len(page.get("assignments") or []),
+               page.get("total"), all_rows.get("total"), st_over))
+
+        # 停用用例的历史分配记录不能再计入看板：总数和已分配同步减 1。
+        _, _, dirty_body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "停用脏记录 " + tag,
+            "case_type": "功能", "module_l1": "导入模块",
+            "steps": ["打开"], "priority": 2, "version_id": avid})
+        dirty_id = json.loads(dirty_body).get("id")
+        _, _, dirty_a = api("POST", "/api/test/assignments",
+                            {"case_ids": [dirty_id], "person_id": pid2,
+                             "version_id": avid})
+        dirty_aid = (json.loads(dirty_a).get("ids") or [None])[0]
+        sum_before = json.loads(api(
+            "GET", "/api/test/assignments/summary?version_id=%s" % avid)[2])
+        st_off, _, _ = api("PUT", "/api/test/cases/%s" % dirty_id,
+                           {"version_id": avid, "enabled": 0})
+        sum_after = json.loads(api(
+            "GET", "/api/test/assignments/summary?version_id=%s" % avid)[2])
+        as_after_ids = _scope_ids("assigned")
+        check("disabled cases' assignment rows drop out of board counts",
+              bool(dirty_id) and bool(dirty_aid) and st_off == 200
+              and sum_before.get("total") == sum_after.get("total") + 1
+              and sum_before.get("assigned") == sum_after.get("assigned") + 1
+              and sum_after.get("assigned") + sum_after.get("unassigned")
+              == sum_after.get("total")
+              and dirty_id not in as_after_ids,
+              "before=%s after=%s dirty_in_assigned=%s" %
+              ({k: sum_before.get(k) for k in ("total", "assigned", "unassigned")},
+               {k: sum_after.get(k) for k in ("total", "assigned", "unassigned")},
+               dirty_id in as_after_ids))
+
+        # 口径兜底：有 run 但分配记录被物理删除的用例，仍必须算「已分配」。
+        _, _, orphan_body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "跑过但分配被删 " + tag,
+            "case_type": "功能", "module_l1": "导入模块",
+            "steps": ["打开"], "priority": 2, "version_id": avid})
+        orphan_id = json.loads(orphan_body).get("id")
+        _, _, orphan_a = api("POST", "/api/test/assignments",
+                              {"case_ids": [orphan_id], "person_id": pid2,
+                               "version_id": avid})
+        orphan_aid = (json.loads(orphan_a).get("ids") or [None])[0]
+        st_or, _, or_body = api("POST", "/api/test/runs", {
+            "case_id": orphan_id, "person_id": pid2, "station_id": sid,
+            "assignment_id": orphan_aid, "version_id": avid})
+        orphan_rid = json.loads(or_body).get("run_id")
+        st_of, _, _ = api("POST", "/api/test/runs/%s/result" % orphan_rid,
+                          {"status": "pass"})
+        conn = sqlite3.connect(str(db))
+        conn.execute("DELETE FROM assignments WHERE id=?", (orphan_aid,))
+        conn.commit()
+        conn.close()
+        sum_orphan = json.loads(api(
+            "GET", "/api/test/assignments/summary?version_id=%s" % avid)[2])
+        as_ids2, un_ids2 = _scope_ids("assigned"), _scope_ids("unassigned")
+        check("run without assignment row still counts as assigned",
+              st_or == 201 and st_of == 200 and orphan_id in as_ids2
+              and orphan_id not in un_ids2
+              and sum_orphan.get("assigned") == len(as_ids2)
+              and sum_orphan.get("unassigned") == len(un_ids2)
+              and sum_orphan.get("assigned") + sum_orphan.get("unassigned")
+              == sum_orphan.get("total"),
+              "run=%s assigned_view=%s unassigned_view=%s summary=%s" %
+              (orphan_rid, orphan_id in as_ids2, orphan_id in un_ids2,
+               {k: sum_orphan.get(k) for k in ("total", "assigned", "unassigned")}))
+
+        # 取消分配（state=2）不再占用已分配：只剩取消记录且没跑过的用例回到未分配。
+        _, _, rev_body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "取消后回未分配 " + tag,
+            "case_type": "功能", "module_l1": "导入模块",
+            "steps": ["打开"], "priority": 2, "version_id": avid})
+        rev_id = json.loads(rev_body).get("id")
+        _, _, rev_a = api("POST", "/api/test/assignments",
+                          {"case_ids": [rev_id], "person_id": pid2,
+                           "version_id": avid, "station_id": sid})
+        rev_aid = (json.loads(rev_a).get("ids") or [None])[0]
+        st_rev_del, _, _ = api("DELETE", "/api/test/assignments/%s" % rev_aid)
+        rev_un_ids = _scope_ids("unassigned")
+        rev_as_ids = _scope_ids("assigned")
+        _, _, rev_a2 = api("POST", "/api/test/assignments",
+                           {"case_ids": [rev_id], "person_id": pid3,
+                            "version_id": avid, "station_id": 0})
+        rev_aid2 = (json.loads(rev_a2).get("ids") or [None])[0]
+        sum_rev = json.loads(api(
+            "GET", "/api/test/assignments/summary?version_id=%s" % avid)[2])
+        check("cancelling an assignment returns the case to unassigned",
+              st_rev_del == 200 and rev_id in rev_un_ids
+              and rev_id not in rev_as_ids
+              and bool(rev_aid2) and rev_id in _scope_ids("assigned")
+              and sum_rev.get("assigned") == len(_scope_ids("assigned"))
+              and sum_rev.get("assigned") + sum_rev.get("unassigned")
+              == sum_rev.get("total"),
+              "cancel=%s back_to_unassigned=%s reassign=%s summary=%s" %
+              (st_rev_del, rev_id in rev_un_ids, rev_aid2,
+               {k: sum_rev.get(k) for k in ("assigned", "unassigned", "total")}))
+
+        # 取消后只要别人还有已执行记录，仍留在已分配。
+        _, _, keep_body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "取消但别人已跑 " + tag,
+            "case_type": "功能", "module_l1": "导入模块",
+            "steps": ["打开"], "priority": 2, "version_id": avid})
+        keep_id = json.loads(keep_body).get("id")
+        _, _, keep_a = api("POST", "/api/test/assignments",
+                           {"case_ids": [keep_id], "person_id": pid2,
+                            "version_id": avid, "station_id": sid})
+        keep_aid = (json.loads(keep_a).get("ids") or [None])[0]
+        _, _, keep_run = api("POST", "/api/test/runs", {
+            "case_id": keep_id, "person_id": pid2, "station_id": sid,
+            "assignment_id": keep_aid, "version_id": avid})
+        keep_rid = json.loads(keep_run).get("run_id")
+        api("POST", "/api/test/runs/%s/result" % keep_rid, {"status": "pass"})
+        _, _, keep_a3 = api("POST", "/api/test/assignments",
+                            {"case_ids": [keep_id], "person_id": pid3,
+                             "version_id": avid, "station_id": sid})
+        keep_a3_id = (json.loads(keep_a3).get("ids") or [None])[0]
+        st_keep_del, _, _ = api("DELETE", "/api/test/assignments/%s" % keep_a3_id)
+        keep_as = _scope_ids("assigned")
+        check("cancelled case stays assigned while another person has run it",
+              st_keep_del == 200 and keep_id in keep_as
+              and keep_id not in _scope_ids("unassigned"),
+              "cancel=%s stay_assigned=%s" % (st_keep_del, keep_id in keep_as))
+
+        # 取消后只要别人还有待办，也仍留在已分配（构造双待办后取消其中一条）。
+        _, _, keep2_body = api("POST", "/api/test/cases", {
+            "suite": "自测套件", "title": "取消但别人有待办 " + tag,
+            "case_type": "功能", "module_l1": "导入模块",
+            "steps": ["打开"], "priority": 2, "version_id": avid})
+        keep2_id = json.loads(keep2_body).get("id")
+        conn = sqlite3.connect(str(db))
+        keep2_a1 = conn.execute(
+            "INSERT INTO assignments(case_id,person_id,assigned_at,due_at,state,"
+            "version_id,station_id) VALUES(?,?,?,?,0,?,?)",
+            (keep2_id, pid2, time.time(), None, avid, sid)).lastrowid
+        keep2_a2 = conn.execute(
+            "INSERT INTO assignments(case_id,person_id,assigned_at,due_at,state,"
+            "version_id,station_id) VALUES(?,?,?,?,0,?,?)",
+            (keep2_id, pid3, time.time(), None, avid, sid)).lastrowid
+        conn.commit()
+        conn.close()
+        st_k2_del, _, _ = api("DELETE", "/api/test/assignments/%s" % keep2_a2)
+        check("cancelled case stays assigned while another person still has a todo",
+              st_k2_del == 200 and keep2_id in _scope_ids("assigned")
+              and keep2_id not in _scope_ids("unassigned"),
+              "cancel=%s keep_row=%s" % (st_k2_del, keep2_a1))
 
         conn = sqlite3.connect(str(db))
         linked = conn.execute("SELECT case_run_id FROM sessions WHERE id=?",
@@ -1278,6 +1593,8 @@ def main():
         # Cancel == the run is voided ("never executed"): the row flips to
         # cancelled, the assignment goes back to todo, the perf session leaves
         # the board and the results list no longer shows the run.
+        # 释放 pid3 那条从未执行的待办，否则同一用例不能再分给 pid（v1.1 一人一条）。
+        api("DELETE", "/api/test/assignments/%s" % aid6)
         _, _, body_a4 = api("POST", "/api/test/assignments",
                             {"case_ids": [cid], "person_id": pid, "version_id": avid})
         aid4 = (json.loads(body_a4).get("ids") or [None])[0]
@@ -1570,6 +1887,32 @@ def main():
               st_miss == 200 and miss.get("results") == [] and miss.get("total") == 0,
               "status=%s total=%s" % (st_miss, miss.get("total")))
 
+        # --- 表头筛选：工位 / 视频 / 日志状态全部由服务端过滤 -----------------
+        _, _, f_st_body = api("GET", "/api/test/results?station_id=%s&page_size=200"
+                              % station_id)
+        f_st = json.loads(f_st_body)
+        _, _, f_empty_body = api("GET", "/api/test/results?station_id=%s&page_size=200"
+                                 % (station_id + 9999))
+        f_empty = json.loads(f_empty_body)
+        st_logbad, _, _ = api("GET", "/api/test/results?log_state=bogus")
+        _, _, f_vid_body = api("GET", "/api/test/results?video_state=pending&page_size=200")
+        f_vid = json.loads(f_vid_body)
+        _, _, f_log_body = api("GET", "/api/test/results?log_state=none&page_size=200")
+        f_log = json.loads(f_log_body)
+        check("records: header filters narrow by station, video and log state",
+              f_st.get("total", 0) >= 1
+              and all(r.get("station") == (station.get("station") or {}).get("name")
+                      for r in f_st.get("results") or [])
+              and f_empty.get("total") == 0
+              and st_logbad == 400
+              and all((r.get("video_state") or "none") == "pending"
+                      for r in f_vid.get("results") or [])
+              and all(((r.get("logs") or {}).get("state") or "none") == "none"
+                      for r in f_log.get("results") or []),
+              "station=%s empty=%s bad=%s video=%s log=%s" %
+              (f_st.get("total"), f_empty.get("total"), st_logbad,
+               f_vid.get("total"), f_log.get("total")))
+
         before = len(sessions)
         viewer.send_json({"type": "command", "cmd": "start", "pkg": "com.example.game"})
         time.sleep(1.2)
@@ -1842,6 +2185,226 @@ def main():
         extra.stop()
         time.sleep(1.5)
 
+        # ---- run log capture (stage 5; only MOCK-LOG is switched on) --------
+        # A) 默认关闭：开关里没有的工位，run 与结果行都必须是 none，且不落文件。
+        st_off, _, body_off = api("POST", "/api/test/runs", {
+            "case_id": cid, "person_id": pid,
+            "station_id": selftest_station.get("id")})
+        off_run = json.loads(body_off)
+        off_id = off_run.get("run_id")
+        _, _, res_off = api("GET", "/api/test/results?case_id=%s&page_size=100" % cid)
+        off_row = next((r for r in json.loads(res_off).get("results") or []
+                        if r.get("run_id") == off_id), {})
+        check("log capture stays off for stations not in the switch",
+              st_off == 201 and off_run.get("log_state") == "none"
+              and (off_row.get("logs") or {}).get("state") == "none"
+              and not (tmp / "logs").exists(),
+              "status=%s body=%s log=%s dir=%s" % (st_off, body_off[:200],
+                                                   off_run.get("log_state"),
+                                                   (tmp / "logs").exists()))
+        if off_id:
+            api("POST", "/api/test/runs/%s/result" % off_id, {"status": "pass"})
+
+        # B) 开关内工位：log_start 必须到达 Agent，状态进入 pending。
+        log_msgs = []
+        log_agent = WSClient("ws://127.0.0.1:%d/ws?role=agent&token=%s" % (PORT, TOKEN),
+                             on_message=lambda c, m: log_msgs.append(m))
+        threading.Thread(target=log_agent.run, daemon=True).start()
+        wait_agent = time.time() + 5
+        while time.time() < wait_agent and not log_agent.is_connected():
+            time.sleep(0.1)
+        log_agent.send_json({"type": "hello", "device": "MOCK-LOG",
+                             "agent_id": "selftest-log", "pkg": "com.example.game"})
+        time.sleep(0.6)
+        st_ls, _, body_ls = api("POST", "/api/test/stations",
+                                {"name": "日志工位-" + tag, "device": "MOCK-LOG"})
+        log_sid = (json.loads(body_ls) or {}).get("id")
+        st_lr, _, body_lr = api("POST", "/api/test/runs", {
+            "case_id": cid, "person_id": pid, "station_id": log_sid})
+        log_run = json.loads(body_lr)
+        log_rid = log_run.get("run_id")
+        start_msg = next((m for m in log_msgs if m.get("type") == "log_start"), {})
+        check("log_start reaches the enabled agent",
+              st_ls == 201 and st_lr == 201 and log_run.get("log_state") == "pending"
+              and start_msg.get("run_id") == log_rid
+              and start_msg.get("pkg") == "com.example.game"
+              and start_msg.get("segment_seconds") == 900,
+              "station=%s log=%s msg=%s" % (st_ls, log_run.get("log_state"), start_msg))
+
+        log_agent.send_json({"type": "log_event", "run_id": log_rid,
+                             "kind": "started", "pkg": "com.example.game", "pid": 4242})
+        gz1 = gzip.compress(b"11-16 10:00:00.000 E/AndroidRuntime( 1): boom\n")
+        gz2 = gzip.compress(b"11-16 15:00:00.000 E/Game: second segment\n")
+        body1, ctype1 = _log_multipart(log_rid, 1, "com.example.game", gz1)
+        body2, _ = _log_multipart(log_rid, 2, "com.example.game.lite", gz2)
+        up1 = _post_multipart("/api/test/log/upload?run=%s&seg=1" % log_rid, body1, ctype1)
+        up2 = _post_multipart("/api/test/log/upload?run=%s&seg=2" % log_rid, body2, ctype1)
+        _, _, res_l = api("GET", "/api/test/results?case_id=%s&page_size=100" % cid)
+        lrow = next((r for r in json.loads(res_l).get("results") or []
+                     if r.get("run_id") == log_rid), {})
+        llogs = lrow.get("logs") or {}
+        detail = llogs.get("segments_detail") or []
+        check("log upload stores per-segment pkg and bytes",
+              up1[0] == 200 and up2[0] == 200 and llogs.get("state") == "pending"
+              and llogs.get("segments") == 2
+              and llogs.get("bytes") == len(gz1) + len(gz2)
+              and [d.get("pkg") for d in detail] == ["com.example.game",
+                                                    "com.example.game.lite"]
+              and all(d.get("url") for d in detail),
+              "up=%s/%s logs=%s" % (up1[0], up2[0], llogs))
+
+        dup = _post_multipart("/api/test/log/upload?run=%s&seg=1" % log_rid, body1, ctype1)
+
+        # C) 下载必须原样返回 gzip，路径穿越必须 404。
+        got_ct, got_bytes, trav = "", b"", 0
+        if detail:
+            try:
+                with urllib.request.urlopen(BASE + detail[0]["url"] + "?token=" + TOKEN,
+                                            timeout=5) as resp:
+                    got_ct = resp.headers.get("Content-Type", "")
+                    got_bytes = resp.read()
+            except urllib.error.HTTPError as exc:
+                got_ct = "HTTP %s" % exc.code
+            try:
+                urllib.request.urlopen(BASE + "/api/test/log/..%2F..%2Fperfbox.db?token="
+                                       + TOKEN, timeout=5)
+            except urllib.error.HTTPError as exc:
+                trav = exc.code
+        check("log download serves gzip and blocks traversal",
+              got_bytes == gz1 and got_ct == "application/gzip" and trav == 404,
+              "bytes=%s ct=%s traversal=%s" % (len(got_bytes), got_ct, trav))
+
+        # D) 对账：段数相等 uploaded，少段 partial。
+        log_agent.send_json({"type": "log_event", "run_id": log_rid, "kind": "stopped",
+                             "seg_total": 2, "lines": 2, "bytes": len(gz1) + len(gz2)})
+        time.sleep(0.4)
+        _, _, res_up = api("GET", "/api/test/results?case_id=%s&page_size=100" % cid)
+        state_ok = next((r.get("logs", {}).get("state")
+                         for r in json.loads(res_up).get("results") or []
+                         if r.get("run_id") == log_rid), "")
+        log_agent.send_json({"type": "log_event", "run_id": log_rid, "kind": "stopped",
+                             "seg_total": 3, "lines": 2, "bytes": len(gz1) + len(gz2)})
+        time.sleep(0.4)
+        _, _, res_part = api("GET", "/api/test/results?case_id=%s&page_size=100" % cid)
+        state_part = next((r.get("logs", {}).get("state")
+                           for r in json.loads(res_part).get("results") or []
+                           if r.get("run_id") == log_rid), "")
+        check("log_stop reconciles uploaded vs partial",
+              state_ok == "uploaded" and state_part == "partial",
+              "uploaded=%s partial=%s" % (state_ok, state_part))
+
+        # 结束主 run（fail：日志按口径保留），释放工位后验证取消 run 拒收迟到段。
+        api("POST", "/api/test/runs/%s/result" % log_rid, {"status": "fail"})
+        st_cr, _, body_cr = api("POST", "/api/test/runs", {
+            "case_id": cid, "person_id": pid, "station_id": log_sid})
+        cancel_rid = json.loads(body_cr).get("run_id")
+        api("POST", "/api/test/runs/%s/cancel" % cancel_rid, {})
+        late_body, _ = _log_multipart(cancel_rid, 1, "com.example.game", gz1)
+        late = _post_multipart("/api/test/log/upload?run=%s&seg=1" % cancel_rid,
+                               late_body, ctype1)
+        check("log upload is idempotent and refuses cancelled runs",
+              dup[0] == 409 and json.loads(dup[2]).get("error") == "already_uploaded"
+              and late[0] == 409 and json.loads(late[2]).get("error") == "run_cancelled",
+              "dup=%s/%s late=%s/%s" % (dup[0], dup[2][:80], late[0], late[2][:80]))
+
+        # E) 手工删除必须整组消失，状态变 deleted。
+        st_del, _, _ = api("DELETE", "/api/test/logs/" + log_rid)
+        _, _, res_del = api("GET", "/api/test/results?case_id=%s&page_size=100" % cid)
+        drow = next((r for r in json.loads(res_del).get("results") or []
+                     if r.get("run_id") == log_rid), {})
+        dlogs = drow.get("logs") or {}
+        left = list((tmp / "logs").glob(log_rid + "-*.log.gz"))
+        check("log delete removes the whole run group",
+              st_del == 200 and dlogs.get("state") == "deleted"
+              and dlogs.get("segments") == 0 and not dlogs.get("segments_detail")
+              and not left,
+              "status=%s logs=%s left=%s" % (st_del, dlogs, [p.name for p in left]))
+
+        # G) pass 按口径不留：结单即整组丢弃，并向采集端下发 log_stop{discard:true}。
+        log_msgs.clear()
+        st_pv, _, body_pv = api("POST", "/api/test/runs", {
+            "case_id": cid, "person_id": pid, "station_id": log_sid,
+            "pkg": "com.example.game"})
+        pass_rid = json.loads(body_pv).get("run_id") or ""
+        pv_body, pv_ctype = _log_multipart(pass_rid, 1, "com.example.game", gz1)
+        pv_up = _post_multipart("/api/test/log/upload?run=%s&seg=1" % pass_rid,
+                                pv_body, pv_ctype)
+        api("POST", "/api/test/runs/%s/result" % pass_rid, {"status": "pass"})
+        time.sleep(0.4)
+        _, _, res_pv = api("GET", "/api/test/results?case_id=%s&page_size=100" % cid)
+        prow = next((r for r in json.loads(res_pv).get("results") or []
+                     if r.get("run_id") == pass_rid), {})
+        plogs = prow.get("logs") or {}
+        pleft = list((tmp / "logs").glob(pass_rid + "-*.log.gz"))
+        late2_body, late2_ct = _log_multipart(pass_rid, 2, "com.example.game", gz2)
+        late2 = _post_multipart("/api/test/log/upload?run=%s&seg=2" % pass_rid,
+                                late2_body, late2_ct)
+        disc_msgs = [m for m in log_msgs if m.get("type") == "log_stop"
+                     and m.get("run_id") == pass_rid]
+        check("pass runs discard their logs on submit",
+              st_pv == 201 and pv_up[0] == 200
+              and plogs.get("state") == "discarded" and plogs.get("segments") == 0
+              and not plogs.get("segments_detail") and not pleft
+              and late2[0] == 409
+              and json.loads(late2[2]).get("error") == "log_discarded"
+              and bool(disc_msgs) and disc_msgs[-1].get("discard") is True,
+              "run=%s up=%s logs=%s left=%s late=%s/%s stop=%s" %
+              (pass_rid, pv_up[0], plogs, [p.name for p in pleft],
+               late2[0], late2[2][:80], disc_msgs[-1:]))
+        log_agent.stop()
+
+        # H) 采集端生成的 gzip 段 + multipart 必须能被服务端解析器原样接收。
+        seg_text = b"11-17 16:29:59.123 E/GameEngine( 4242): boom\n"
+        seg_path = tmp / "agentlog-01.log.gz"
+        seg_path.write_bytes(gzip.compress(seg_text))
+        mbody, mb = build_multipart(
+            [("pkg", "com.example.game"), ("lines", "1"),
+             ("started_at", "2026-11-17 16:14:59"),
+             ("ended_at", "2026-11-17 16:29:59")], seg_path)
+        parsed = {}
+
+        def _sink(name, filename):
+            buf = bytearray()
+            parsed[name] = (filename, buf)
+            return lambda chunk: buf.extend(chunk)
+        testapi.parse_multipart(io.BytesIO(mbody),
+                                "multipart/form-data; boundary=" + mb,
+                                len(mbody), _sink)
+        check("agent log segment multipart is accepted by the server",
+              gzip.decompress(bytes(parsed.get("file", ("", b""))[1])) == seg_text
+              and bytes(parsed.get("pkg", ("", b""))[1]) == b"com.example.game"
+              and bytes(parsed.get("lines", ("", b""))[1]) == b"1"
+              and parsed.get("file", ("",))[0] == "agentlog-01.log.gz",
+              "parts=%s" % {k: (v[0], bytes(v[1])[:40]) for k, v in parsed.items()})
+
+        # F) 保留策略：年龄与总量两条规则都按 run 整组删。
+        rdb = Store(str(tmp / "logret.db"))
+        ret_case = rdb.create_case("日志保留", "日志保留", "", json.dumps(["步骤"]), "结果", 2)
+        ret_person = rdb.create_person("日志保留人员", "")
+        old_id, new_id = "20260101-000001-aaaa", "20260101-000002-bbbb"
+        rdb.create_run(old_id, ret_case, ret_person, 0)
+        rdb.create_run(new_id, ret_case, ret_person, 0)
+        for rid_ in (old_id, new_id):
+            rdb.set_run_log_state(rid_, "pending")
+            rdb.upsert_log_segment(rid_, 1, "com.x", 100, 1)
+        rdir = tmp / "logret"
+        rdir.mkdir()
+        old_file = rdir / (old_id + "-01.log.gz")
+        new_file = rdir / (new_id + "-01.log.gz")
+        old_file.write_bytes(b"x" * 100)
+        new_file.write_bytes(b"y" * 100)
+        stamp = time.time()
+        os.utime(old_file, (stamp - 40 * 86400,) * 2)
+        os.utime(new_file, (stamp - 60,) * 2)
+        age = testapi.purge_logs(rdb, 14, 0, logs_dir=rdir, now=stamp)
+        size = testapi.purge_logs(rdb, 0, 1e-9, logs_dir=rdir, now=stamp)
+        check("log retention expires a whole group",
+              age["groups_removed"] == 1 and not old_file.exists()
+              and new_file.exists() is False and size["groups_removed"] == 1
+              and rdb.get_run(old_id)["log_state"] == "expired"
+              and not rdb.get_log_segments(old_id),
+              "age=%s size=%s" % (age, size))
+
         # ---- P1 cleanup tool: cases/assignments/runs only -------------------
         rdb = Store(str(tmp / "reset.db"))
         try:
@@ -1877,6 +2440,13 @@ def main():
               and left["sessions"] == 1 and left["samples"] == 1
               and unlinked == "" and bool(backups) and keep_file.exists(),
               "left=%s backups=%d" % (left, len(backups)))
+
+        st_status, _, st_raw = api("GET", "/api/test/storage")
+        st = json.loads(st_raw.decode("utf-8")) if st_status == 200 else {}
+        keys = [i.get("key") for i in st.get("items", [])]
+        check("storage report is warning-only (auto_delete=false, 3 lines)",
+              st.get("auto_delete") is False and keys == ["videos", "logs", "disk_free"],
+              "keys=%s warn=%s" % (keys, st.get("warn")))
 
         return 0 if all(ok for _, ok, _ in checks) else 1
     finally:

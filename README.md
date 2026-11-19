@@ -21,7 +21,7 @@ Android 设备 --(adb / WiFi)--> Windows 执行机 Agent --(WebSocket / LAN)--> 
 - 断网不丢数据：本地 JSONL spool + `seq` 去重 + ack 清除 + 重连补传（样本与错误共用同一通道，崩溃记录也不丢）
 - 应用名映射：从 APK 的 `application label` 读中文游戏名，看板与会话列表显示「脑力训练营」而不是 `com.youdoo.yd1072`
 - `--mock` 模式：没有真机也能先把整条链路跑起来（mock 下同样合成崩溃 / ANR / 错误日志，可离线验证错误链路）
-- **测试用例管理与执行**（`/test.html`）：项目 / 版本 / 基线三层口径（基线唯一，版本＝基线＋差异）；用例库 CRUD 与版本内新增/修改/「本版不要」；批量分配给人员与工位（**只从发布版本分配**，先预览「共 N 条，其中 M 条已分配」）；分配页左侧三级模块树 + 类型（功能/性能/其他）筛选，两者「并且」，带条数与分页，支持跨页勾选；按工位开工 / 结单（工位同时只允许 1 条 run，占用返回 409）、执行结果与**真实性能摘要**（FPS / P95 / 内存 / 错误数，来自该 run 的性能会话）、工位与人员维护；执行端录制的视频按段上传（单文件 500 MB 上限）并可 Range 点播
+- **测试用例管理与执行**（`/test.html`）：项目 / 版本 / 基线三层口径（基线唯一，版本＝基线＋差异）；用例库 CRUD 与版本内新增/修改/「本版不要」；批量分配给人员与工位（**只从发布版本分配**，先预览「共 N 条，其中 M 条已分配 / K 条已被他人待办」；**同一版本内一条用例只归一个人**，跨执行人自动互斥，换工位重分时同人同用例的旧待办自动取消）；分配页左侧三级模块树 + 类型（功能/性能/其他）筛选，两者「并且」，带条数与分页，支持跨页勾选；按工位开工 / 结单（工位同时只允许 1 条 run，占用返回 409）、执行结果与**真实性能摘要**（FPS / P95 / 内存 / 错误数，来自该 run 的性能会话）、工位与人员维护；执行端录制的视频按段上传（单文件 500 MB 上限）并可 Range 点播
 - **run ↔ 会话 ↔ 录制端联动**：开工时 Server 用现有 `session` 帧新建性能会话并写入 `sessions.case_run_id`（Agent 端零改动），结单关闭会话；录制端 APK 连 `/ws?role=recorder` 后，开工/结单/取消分别下发 `rec_start`/`rec_stop`/`rec_cancel`，录制端回 `rec_event` 落库；离线不阻塞流程，重连后补发未确认指令，已确认的 stop 不重复
 - **单端口防重复绑定**：启动时先探活端口，已有实例监听就打印原因并以退出码 2 退出，避免两个 Server 在 Windows 上同时绑同一端口、请求被随机分走
 - **App 自动更新（执行端 / 录制端各自独立）**：服务端 `server/apks/<app>/index.json` 下发 `x.y.z` 版本码、大小、SHA-256、更新说明与强制策略；`GET /api/test/app/version` 返回明确结论（清单缺失/损坏时返回 `policy=no_release|degraded` + `update=false`，App 可直接放行），`/app/download` 支持 Range 续传，`POST /app/report` 收集下载/校验/安装失败；发布用 `python tools/publish_apk.py`
@@ -41,11 +41,12 @@ perfbox/
 ├── common/version.py        agent/common 代码内容哈希（自升级比对，两端共用）
 ├── server/
 │   ├── app.py               HTTP + WebSocket Hub + 会话管理 + 升级下发（仅做路由分发）
-│   ├── testapi.py           测试平台接口：用例 / 分配 / 结果 / 工位人员、run 生命周期、视频上传与点播
+│   ├── testapi.py           测试平台接口：用例 / 分配 / 结果 / 工位人员、run 生命周期、视频上传与点播、run 日志段
 │   ├── caseimport.py        Excel/CSV 解析、表头映射、逐行校验与导入预览（标准库，无第三方依赖）
 │   ├── storage.py           SQLite（sessions / samples / events / errors + 测试平台表 + 项目/版本四表）
 │   ├── labels.json          应用名映射（运行时生成，重启不丢）
 │   ├── artifacts/           录制视频分段（运行时生成，gitignore）
+│   ├── logs/                run 日志段 <run_id>-NN.log.gz（可选功能，运行时生成，gitignore）
 │   ├── apks/<app>/          执行端 / 录制端安装包 + index.json（publish_apk.py 生成，gitignore）
 │   ├── static/              看板 index.html + style.css + app.js、测试管理 test.html + test.js
 │   └── start.bat            本机双击启动
@@ -95,24 +96,27 @@ agent url : ws://192.168.1.20:8765/ws?role=agent&token=perfbox
 
 浏览器打开 dashboard。**Windows 防火墙首次运行要允许 Python 访问专用网络**；若执行机连不上，手动放行 TCP 8765。改了 `--token`，页面 URL 也要带 `?token=你的token`。
 
-### 数据保留（磁盘不会无限涨）
+### 数据保留（默认不删，到线只提示）
 
-`perfbox.db` 默认只保留 **30 天**的样本 / 错误 / 事件：
+服务端**默认不删除任何数据**：样本/错误/事件、测试视频、run 日志全部永久保留。自动清理必须显式传参，默认值均为 0（关闭）：
 
 ```bash
-python server/app.py --port 8765 --token perfbox --keep-days 30   # 默认值，可省略
-python server/app.py --port 8765 --token perfbox --keep-days 0    # 关闭清理，永久保留
+python server/app.py --port 8765 --token perfbox                 # 默认：全不删
+python server/app.py ... --keep-days 30                          # 可选：样本/错误/事件超 30 天删
+python server/app.py ... --artifact-days 14 --artifact-gb 300    # 可选：视频按天/按容量删
+python server/app.py ... --log-days 14 --log-gb 30               # 可选：run 日志按天/按容量删
 ```
 
-- **启动时**先删一次过期数据，随后 `VACUUM` 把文件真正缩回去（控制台会打印 `retention : keep 30 days (startup purge removed N rows)`）
-- **运行中**每 6 小时再清一次，但**不做 VACUUM**：SQLite 删行只把页放回空闲表，后续写入复用这些页，文件大小会稳定在峰值附近，不会随运行时间继续涨
-- 只删 `samples` / `errors` / `events`；`sessions` 元数据（设备、包名、起止时间）保留，所以过期会话仍出现在历史列表里，只是打开后提示「该会话数据已超出 N 天保留期，仅保留会话记录」
+- 显式开启后：启动时先清一次，之后每 6 小时再清一次；`sessions` 元数据始终保留（历史列表仍能看到会话）
+- 不开启时启动日志会打印 `retention : auto-delete OFF`、`artifacts ... auto-delete OFF`、`run logs ... auto-delete OFF`
+- **达到预警线只提示、不删文件**：默认视频 300 GB、run 日志 30 GB、磁盘剩余 10 GB（`--warn-video-gb` / `--warn-log-gb` / `--warn-disk-free-gb` 可改）。测试页顶部会显示当前占用、剩余空间和「先导出再手动删除」的建议
+- 手动删除入口不变：结果页删除视频、日志弹层整组删除、清空测试数据
 
-容量参考：单设备约 1200 条样本/小时 ≈ 0.3 MB/小时 ≈ 7 MB/天，两台设备按 30 天保留约 **400 MB** 量级；执行机侧文件都是硬上限（spool 2 万条、`errors_raw.log` 2 MB×2、`agent.log` 2 MB、`crashlogs/` 20 个 zip）。
+容量参考：单设备约 1200 条样本/小时 ≈ 0.3 MB/小时 ≈ 7 MB/天。执行端本地文件也不再滚动覆盖（spool、`errors_raw.log`、`agent.log`、`crashlogs/` 都只增不减），GUI 里会显示本地占用与磁盘剩余并提示导出后手动清理。
 
 ### 视频文件保留（录制分段）
 
-执行端录制的视频落在 `server/artifacts/`，按 run 分段命名（`<run_id>.mp4`、`<run_id>-NN.mp4`），默认 **14 天 / 300 GB 双上限**：
+执行端录制的视频落在 `server/artifacts/`，按 run 分段命名（`<run_id>.mp4`、`<run_id>-NN.mp4`）。**默认永久保留**；只有显式传 `--artifact-days` / `--artifact-gb` 才会自动清理：
 
 ```bash
 python server/app.py --port 8765 --token perfbox --artifact-days 14 --artifact-gb 300
@@ -120,11 +124,30 @@ python server/app.py --port 8765 --token perfbox --artifact-days 14 --artifact-g
 
 - 年龄按「run 组内最新一段的 mtime」判定，容量超限按组最旧优先，**按 run 整组删除**，不会只删前几段留下后几段
 - 清理在启动时与每 6 小时周期任务里执行；删掉的 run 标记 `video_state='expired'`，结果页显示「已过期」
-- 上传中断留下的 `.part` 超过 24 小时自动清理
+- 上传中断留下的 `.part` 也只在开启上述任一上限后才会按 24 小时清理
+
+### run 日志采集（可选，默认关闭）
+
+给指定工位开启「一次 run 采一份 logcat 日志」：Agent 按 15 分钟切段、gzip 压缩后上传，服务端落在 `server/logs/<run_id>-NN.log.gz`，结果页可分段查看、下载或整组删除。
+
+```bash
+python server/app.py --port 8765 --token perfbox \
+  --run-logcat-devices 192.168.20.170:5555 \
+  --log-days 14 --log-gb 30 --log-max-mb 50
+```
+
+- **默认关闭**：`--run-logcat-devices` 为空时，创建/结单/取消 run 不下发任何 `log_*` 消息，不写日志目录，结果页只显示「无日志」
+- 只有列出的设备且 Agent 在线、run 有包名时才下发 `log_start`；按设备逐个灰度，回滚只需从参数移除并重启
+- 采集端实现在 `agent/logrun.py`（主通道 W+ 与 events ANR 双流、15 分钟/50 MB 切段、gzip 分段上传、30 s×10 退避、discard 清本地 spool）；执行机 Agent 启动时自动升级，**已在运行的 Agent 需重启一次**才会加载采集逻辑
+- 日志默认**永久保留**：`--log-days` / `--log-gb` 默认 0（不自动删），显式开启后按 run 整组删除并标记 `log_state='expired'`；`--log-max-mb` 单段上限默认 50 MB（上传时拒绝超大段，不删已有数据）
+- 占用达到 `--warn-log-gb`（默认 30 GB）时只在测试页顶部提示导出后手动删，不会自动清理
+- **只保留 fail 的日志**：执行中照常采集；提交 **pass** 时服务端在同一请求内下发 `log_stop{discard:true}` 并整组删除该 run 的日志（`log_state='discarded'`），不等采集端确认；pass 之后的迟到段一律 409 `log_discarded`，已落盘也会删掉。`fail` 保留可下载，`blocked/skip` 也保留；断网/超时/未结单不预删，补传后按最终结果处理
+- 取消的 run 下发 `log_stop{discard:true}` 并整组删除，不给作废记录留日志
+- 协议字段见 `protocol.md` v1.2「日志口径（只保留 fail）」；结果行 `logs` 含状态、段数、字节与各段包名，`discarded` 在页面上显示「不保留」
 
 ### 测试管理页
 
-浏览器打开 `http://127.0.0.1:8765/test.html?token=perfbox`（看板页脚也有入口），四个 Tab：**用例**（项目/版本下拉 + 「版本管理」弹层：本版用例数 / 差异合计 / 未纳入数 / 基线总数四个计数、未纳入清单与「从基线追加」、差异三栏；基线可直接增改，改基线前提示影响多少个版本，版本内编辑会生成本版独立行，删除＝「本版不要」且可撤销；工具栏「导入 Excel / CSV」可先下载 16 列模板，上传后先预览新增/修改/跳过/无变化与逐行错误，确认才写库，且只写基线）、**分配**（选项目/版本后按三级模块树 + 类型筛选，带条数与分页，支持全选本页/反选/按筛选全选与跨页勾选；指定人员/工位后先预览再提交）、**结果**（按日期/人员/状态筛选，行内显示**该 run 会话的真实** FPS / P95 / 内存 / 错误数，带「看板回放」深链与视频播放）、**工位人员**（人员与工位维护，工位绑定设备并分别显示 Agent 与录制端在线状态）。基线视图不提供分配入口，请切到具体版本。接口全部要求 `?token=`，与看板同一个 token。
+浏览器打开 `http://127.0.0.1:8765/test.html?token=perfbox`（看板页脚也有入口），四个 Tab：**用例**（项目/版本下拉 + 「版本管理」弹层：本版用例数 / 差异合计 / 未纳入数 / 基线总数四个计数、未纳入清单与「从基线追加」、差异三栏；基线可直接增改，改基线前提示影响多少个版本，版本内编辑会生成本版独立行，删除＝「本版不要」且可撤销；工具栏「导入 Excel / CSV」可先下载 16 列模板，上传后先预览新增/修改/跳过/无变化与逐行错误，确认才写库，且只写基线）、**分配**（选项目/版本后按三级模块树 + 类型筛选，带条数与分页，支持全选本页/反选/按筛选全选与跨页勾选；指定人员/工位后先预览再提交）、**结果**（按日期/人员/状态筛选，行内显示**该 run 会话的真实** FPS / P95 / 内存 / 错误数，带「看板回放」深链、视频播放与日志入口）、**工位人员**（人员与工位维护，工位绑定设备并分别显示 Agent 与录制端在线状态）。基线视图不提供分配入口，请切到具体版本。接口全部要求 `?token=`，与看板同一个 token。
 
 结果行的「看板回放」会打开 `/?token=...#session=<id>`，看板启动后自动载入该会话的历史曲线与错误。
 
@@ -408,4 +431,4 @@ Server（WLAN `192.168.20.192`）+ Agent 连同一 WiFi 的盒子，`tools/make_
 | 录制端一直是「离线」 | 检查 APK 里的 WS 地址是否为 `ws://<ServerIP>:8765/ws?role=recorder&token=...`，以及 `hello` 是否带 `recorder_id`（旧 APK 可只带 `station_id`/`device`，服务端会标 `legacy`）；未绑工位时 `station_id=0`，不会亮在任何工位上 |
 | Windows 终端中文乱码 | 先执行 `chcp 65001` |
 | 想清空历史 | 删掉 `server/perfbox.db` 和 `agent/spool_*.jsonl(l.seq)`，重启两端；应用名映射想重置就删 `server/labels.json` |
-| `perfbox.db` 太大 | 默认 30 天保留，启动时删旧数据并 `VACUUM`；想更短用 `--keep-days 7` 重启。运行期清理由 6 小时周期任务完成，文件大小停在峰值附近属正常（空闲页会复用） |
+| `perfbox.db` / 视频 / 日志太大 | 默认不自动删（`--keep-days`/`--artifact-days`/`--artifact-gb`/`--log-days`/`--log-gb` 默认全 0）。先按测试页顶部预警提示导出，再手动删 `server/artifacts`、`server/logs` 里的旧文件；确需自动清理再加参数重启 |

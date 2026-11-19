@@ -6,6 +6,8 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
@@ -32,6 +34,8 @@ class CaseActivity : Activity() {
     private var noteInput: EditText? = null
     private var startButton: Button? = null
     private var resultButtons: List<Button> = emptyList()
+    private var failButton: Button? = null
+    private var blockButton: Button? = null
 
     private lateinit var caseJson: JSONObject
     private var caseId = 0
@@ -232,7 +236,7 @@ class CaseActivity : Activity() {
         card.addView(Ui.spacer(this, 4))
         card.addView(Ui.text(this, "run ${runId}", 11f, Ui.MUTED))
         card.addView(Ui.spacer(this, 12))
-        card.addView(Ui.text(this, "备注（失败原因等，可选）", 13f, Ui.MUTED))
+        card.addView(Ui.text(this, "备注（fail / Block 必填，pass / 跳过可留空）", 13f, Ui.MUTED))
         val note = Ui.editText(this, "")
         note.setSingleLine(false)
         note.minLines = 2
@@ -251,13 +255,30 @@ class CaseActivity : Activity() {
         row1.addView(fail, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         card.addView(row1)
         card.addView(Ui.spacer(this, 8))
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val skip = Ui.button(this, "skip 跳过", Ui.SKIP)
-        card.addView(skip)
+        val block = Ui.button(this, "Block 阻塞", Ui.WARN)
+        row2.addView(
+            skip,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@CaseActivity, 8) }
+        )
+        row2.addView(block, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(row2)
 
         pass.setOnClickListener { confirmSubmit("pass") }
         fail.setOnClickListener { confirmSubmit("fail") }
         skip.setOnClickListener { confirmSubmit("skip") }
-        resultButtons = listOf(pass, fail, skip)
+        block.setOnClickListener { confirmSubmit("blocked") }
+        resultButtons = listOf(pass, fail, skip, block)
+        failButton = fail
+        blockButton = block
+        note.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) = updateResultButtons()
+        })
+        updateResultButtons()
 
         card.addView(Ui.spacer(this, 10))
         card.addView(
@@ -386,7 +407,21 @@ class CaseActivity : Activity() {
         }.start()
     }
 
+    /** fail / Block 必须先写备注，没写时按钮置灰，避免误提交。 */
+    private fun updateResultButtons() {
+        val hasNote = noteInput?.text?.toString()?.trim()?.isNotEmpty() == true
+        failButton?.isEnabled = !submitting && hasNote
+        blockButton?.isEnabled = !submitting && hasNote
+    }
+
     private fun confirmSubmit(status: String) {
+        if (status == "fail" || status == "blocked") {
+            val note = noteInput?.text?.toString()?.trim().orEmpty()
+            if (note.isEmpty()) {
+                toast(if (status == "fail") "fail 需要先填写备注" else "Block 需要先填写备注")
+                return
+            }
+        }
         AlertDialog.Builder(this)
             .setTitle("标记为 ${label(status)}")
             .setMessage("提交后将停止本工位的录制并结束性能采集。\n\n确认提交「${label(status)}」？")
@@ -455,6 +490,7 @@ class CaseActivity : Activity() {
     private fun label(status: String) = when (status) {
         "pass" -> "pass 通过"
         "fail" -> "fail 失败"
+        "blocked" -> "Block 阻塞"
         else -> "skip 跳过"
     }
 

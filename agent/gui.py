@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -96,7 +97,9 @@ def load_config():
     cfg.setdefault("app_labels", True)
     cfg.setdefault("label_cache", "labels.json")
     cfg.setdefault("spool_path", "spool_{device}.jsonl")
-    cfg.setdefault("max_spool", 20000)
+    cfg.setdefault("max_spool", 0)
+    cfg.setdefault("local_warn_mb", 512)
+    cfg.setdefault("local_warn_free_mb", 2048)
     cfg.setdefault("mock", False)
     return cfg
 
@@ -252,7 +255,6 @@ class ExecutorApp:
         style.configure("Val.TLabel", font=("Microsoft YaHei UI", 10))
 
         self._build()
-        self._rotate_log()
         self._load_into_form()
         # 布局自然需要的高度通常在 1000 像素以上。窗口如果固定 780，差额会全部
         # 从「采集日志」那一行扣掉，日志框被压成 1 像素高，报错等于看不见。
@@ -271,6 +273,7 @@ class ExecutorApp:
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(120, self._pump)
         root.after(300, self._refresh_version)
+        root.after(600, self._refresh_local)
 
     # ---- layout ---------------------------------------------------------
     def _build(self):
@@ -380,6 +383,13 @@ class ExecutorApp:
                      pady=(0, 6 if r == 0 else 0))
             self.val_labels[key] = lbl
 
+        # 本地数据不再自动滚动覆盖：越过预警线只提示，由操作员导出后手动删。
+        self.lbl_local = ttk.Label(info, text="本地数据：计算中…", style="Hint.TLabel")
+        self.lbl_local.grid(row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Button(info, text="打开数据目录", width=13,
+                   command=self.open_data_dir).grid(row=4, column=5, sticky="e",
+                                                    pady=(8, 0))
+
         logf = ttk.LabelFrame(root, text="采集日志", style="Card.TLabelframe")
         logf.grid(row=4, column=0, sticky="nsew", padx=14, pady=(6, 12))
         root.rowconfigure(4, weight=1)
@@ -391,8 +401,8 @@ class ExecutorApp:
         self.var_follow = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text="自动滚动", variable=self.var_follow).pack(
             side="left", padx=(10, 0))
-        ttk.Label(bar, text="同步写入 agent.log", style="Hint.TLabel").pack(
-            side="right")
+        ttk.Label(bar, text="同步写入 agent.log（不自动覆盖删除）",
+                  style="Hint.TLabel").pack(side="right")
         wrap = ttk.Frame(logf)
         wrap.grid(row=1, column=0, sticky="nsew")
         wrap.columnconfigure(0, weight=1)
@@ -628,12 +638,37 @@ class ExecutorApp:
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
 
-    def _rotate_log(self):
+    def open_data_dir(self):
+        """打开 agent 目录，方便把 spool / errors_raw.log / agent.log 拷出去。"""
         try:
-            if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2 * 1024 * 1024:
-                LOG_PATH.replace(LOG_PATH.with_suffix(".log.1"))
+            os.startfile(str(HERE))  # noqa: S606 - Windows shell open
+        except (AttributeError, OSError) as exc:
+            self._log("[sys] 打不开目录 %s：%s" % (HERE, exc))
+
+    def _refresh_local(self):
+        """本地占用与磁盘剩余：只提示，不删除任何文件。"""
+        total = 0
+        for path in HERE.rglob("*"):
+            try:
+                if path.is_file():
+                    total += path.stat().st_size
+            except OSError:
+                continue
+        try:
+            free = shutil.disk_usage(str(HERE)).free
         except OSError:
-            pass
+            free = 0
+        warn_mb = float(self.cfg.get("local_warn_mb") or 0)
+        warn_free = float(self.cfg.get("local_warn_free_mb") or 0) * 1024 * 1024
+        over = bool((warn_mb and total >= warn_mb * 1024 * 1024)
+                    or (warn_free and free < warn_free))
+        text = "本地数据 %.0f MB · 磁盘剩余 %.1f GB" % (
+            total / 1048576.0, free / 1073741824.0)
+        if over:
+            text += " · 已过预警线：请导出后手动删除 spool_*.jsonl / errors_raw.log / agent.log"
+        self.lbl_local.configure(text=text,
+                                 foreground="#B45309" if over else "#6B7280")
+        self.root.after(15000, self._refresh_local)
 
     def _pump(self):
         try:

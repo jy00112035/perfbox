@@ -446,9 +446,8 @@ class LogCapture(threading.Thread):
                 c["first_pending"] = wall
 
     def _write_raw(self, line):
+        # 不自动滚动覆盖：errors_raw.log 一直追加，由操作员导出后手动删除。
         try:
-            if self.raw_path.exists() and self.raw_path.stat().st_size > 2 * 1024 * 1024:
-                self.raw_path.replace(self.raw_path.with_suffix(".log.1"))
             with self.raw_path.open("a", encoding="utf-8", errors="replace") as fh:
                 fh.write("%s %s\n" % (time.strftime("%m-%d %H:%M:%S"), line))
         except OSError:

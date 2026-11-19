@@ -21,7 +21,6 @@ import zipfile
 from pathlib import Path
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
-KEEP_PACKS = 20
 _LOCK = threading.Lock()
 
 # ROM error text that means "not readable from a non-root shell"; treat as skip.
@@ -87,21 +86,12 @@ def collect(runner, pkg, kind, fp, out_dir, log=None, now=None):
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now or time.time()))
     safe_fp = re.sub(r"[^A-Za-z0-9_.-]", "_", str(fp))[:48]
     zip_name = "%s_%s_%s.zip" % (stamp, kind, safe_fp)
-    with _LOCK:  # two crashes racing must not interleave the prune
+    # 证据包不再自动清理，由操作员导出后手动删除。
+    with _LOCK:  # two crashes racing must not interleave the same zip
         with zipfile.ZipFile(out_dir / zip_name, "w", zipfile.ZIP_DEFLATED) as zf:
             for member, text in parts:
                 zf.writestr(member, text[:MAX_FILE_BYTES])
-        _prune(out_dir)
     if log:
         log("[crashkit] evidence pack: %s (%d files)" % (zip_name, len(parts)))
     return zip_name
 
-
-def _prune(out_dir, keep=KEEP_PACKS):
-    packs = sorted(Path(out_dir).glob("*.zip"),
-                   key=lambda p: p.stat().st_mtime, reverse=True)
-    for old in packs[keep:]:
-        try:
-            old.unlink()
-        except OSError:
-            pass

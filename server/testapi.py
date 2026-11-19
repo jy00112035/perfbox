@@ -12,6 +12,7 @@ only leaves the fields (runs.session_id / runs.pkg) for stage 3 to fill.
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
@@ -31,6 +32,16 @@ ARTIFACTS = Path(os.environ.get("PERFBOX_ARTIFACTS") or (ROOT / "artifacts"))
 # library, an install package must never be swept by retention. `--apk-dir`
 # in app.py overrides this after import; the env var keeps selftest isolated.
 APK_DIR = Path(os.environ.get("PERFBOX_APKS") or (ROOT / "apks"))
+# Run logs (stage 5, optional) live outside SQLite in their own directory with
+# their own quota; PERFBOX_LOGS keeps the selftest away from the real library.
+LOG_DIR = Path(os.environ.get("PERFBOX_LOGS") or (ROOT / "logs"))
+LOG_MAX_UPLOAD = 50 * 1024 * 1024   # --log-max-mb
+LOG_SEGMENT_SECONDS = 900           # 15-minute slices, agent-timed from log_start
+LOG_PART_TTL = 24 * 3600            # leftover *.part is a failed upload
+LOG_FILE_RE = re.compile(
+    r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}(?:-[0-9]{2})?\.log\.gz$")
+LOG_FAIL_REASONS = ("app_not_running", "logcat_unavailable", "pkg_unknown",
+                    "agent_offline", "upload_lost", "segment_too_large")
 APP_NAMES = ("executor", "recorder")
 APK_FILE_RE = re.compile(r"^[a-z]+-\d+-\d+\.\d+\.\d+\.apk$")
 APK_TYPE = "application/vnd.android.package-archive"
@@ -40,6 +51,9 @@ PART_TTL = 24 * 3600                # leftover *.part is a failed upload
 VIDEO_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}(?:-[0-9]{2})?\.mp4$")
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
 RESULT_STATUSES = ("pass", "fail", "skip", "blocked")
+LOG_STATES = ("none", "pending", "uploaded", "partial", "failed",
+              "expired", "deleted", "discarded")
+VIDEO_STATES = ("none", "pending", "uploaded", "expired", "deleted")
 MAX_JSON_BODY = 1024 * 1024
 MAX_IMPORT = 5 * 1024 * 1024          # Excel/CSV import cap (design §7)
 
@@ -1047,7 +1061,9 @@ def _list_cases(handler, hub, query):
         _q(query, "suite"), _q(query, "q"), enabled, limit, offset,
         project_id=project_id, version_id=version_id, case_no=_q(query, "case_no"),
         case_type=_q(query, "case_type"), nodes=_nodes_arg(query),
-        include_dropped=include_dropped)
+        include_dropped=include_dropped,
+        unassigned=_q(query, "unassigned", "") in ("1", "true"),
+        assigned=_q(query, "assigned", "") in ("1", "true"))
     handler._json({"cases": [_case_out(r) for r in rows], "total": total,
                    "page": page, "page_size": limit if page_size else 0})
 
@@ -1058,7 +1074,9 @@ def _case_tree(handler, hub, query):
         raise ApiError(400, "version_id_required")
     handler._json(hub.store.case_tree(
         version_id, case_type=_q(query, "case_type"), q=_q(query, "q"),
-        enabled=_enabled_arg(query)))
+        enabled=_enabled_arg(query),
+        unassigned=_q(query, "unassigned", "") in ("1", "true"),
+        assigned=_q(query, "assigned", "") in ("1", "true")))
 
 
 def _case_types(handler, hub, query):
@@ -1067,7 +1085,9 @@ def _case_types(handler, hub, query):
         raise ApiError(400, "version_id_required")
     handler._json(hub.store.case_type_counts(
         version_id, nodes=_nodes_arg(query), q=_q(query, "q"),
-        enabled=_enabled_arg(query), suite=_q(query, "suite")))
+        enabled=_enabled_arg(query), suite=_q(query, "suite"),
+        unassigned=_q(query, "unassigned", "") in ("1", "true"),
+        assigned=_q(query, "assigned", "") in ("1", "true")))
 
 
 def _case_ids(handler, hub, query):
@@ -1077,7 +1097,9 @@ def _case_ids(handler, hub, query):
     handler._json({"ids": hub.store.case_ids_filtered(
         version_id, suite=_q(query, "suite"), q=_q(query, "q"),
         enabled=_enabled_arg(query), case_type=_q(query, "case_type"),
-        nodes=_nodes_arg(query))})
+        nodes=_nodes_arg(query),
+        unassigned=_q(query, "unassigned", "") in ("1", "true"),
+        assigned=_q(query, "assigned", "") in ("1", "true"))})
 
 
 def _case_impact(handler, hub, cid):
@@ -1349,8 +1371,15 @@ def _list_assignments(handler, hub, query):
     state = _int_field(state, "state", 0, 2) if state != "" else None
     version_id = _q(query, "version_id", "")
     version_id = _int_field(version_id, "version_id", 0) if version_id else 0
-    handler._json({"assignments": hub.store.list_assignments(
-        person_id, state, version_id=version_id)})
+    limit = _q(query, "limit", "")
+    limit = _int_field(limit, "limit", 1, 5000) if limit != "" else 1000
+    total = hub.store.count_assignments(person_id, state, version_id=version_id)
+    handler._json({
+        "assignments": hub.store.list_assignments(
+            person_id, state, limit=limit, version_id=version_id),
+        "total": total,
+        "limit": limit,
+    })
 
 
 def _assignment_targets(handler, hub):
@@ -1394,11 +1423,12 @@ def _create_assignments(handler, hub):
         except ApiError:
             raise ApiError(400, "due_at_invalid", "due_at must be epoch or YYYY-MM-DD")
     try:
-        created, skipped, invalid = hub.store.create_assignments(
+        created, skipped, invalid, conflicts, moved = hub.store.create_assignments(
             case_ids, person_id, due_at, version_id=version_id, station_id=station_id)
     except ValueError as exc:
         raise ApiError(400, str(exc))
     handler._json({"ids": created, "skipped": skipped, "invalid": invalid,
+                   "conflicts": conflicts, "moved": moved,
                    "assignments": hub.store.list_assignments(
                        person_id, 0, version_id=version_id)}, 201)
 
@@ -1407,6 +1437,160 @@ def _create_assignments(handler, hub):
 def _run_case(hub, case_id):
     row = hub.store.get_case(case_id)
     return _case_out(row) if row else None
+
+
+# ---- run logs (stage 5, optional; --run-logcat-devices defaults to empty) --
+# 口径：只保留 fail 的日志。pass 在结单瞬间丢弃（服务端删段 + 通知采集端删本地）；
+# 取消/删除/过期同样不再接收迟到段。
+LOG_DISCARD_STATUSES = ("pass",)
+
+
+def _log_enabled(hub, device):
+    return bool(device) and device in getattr(hub, "log_devices", ())
+
+
+def log_start_message(run):
+    return {
+        "type": "log_start",
+        "run_id": run["id"],
+        "device": run.get("device") or "",
+        "pkg": run.get("pkg") or "",
+        "segment_seconds": LOG_SEGMENT_SECONDS,
+        "max_segment_bytes": LOG_MAX_UPLOAD,
+        "server_time": time.time(),
+    }
+
+
+def log_stop_message(run, discard=False):
+    return {"type": "log_stop", "run_id": run["id"],
+            "discard": bool(discard), "server_time": time.time()}
+
+
+def maybe_start_log(hub, run):
+    """Decide and, when allowed, send log_start. Never raises: a log problem
+    must not block or fail the run itself."""
+    if not _log_enabled(hub, run.get("device") or ""):
+        return "none"
+    if not run.get("pkg"):
+        hub.store.set_run_log_state(run["id"], "none")
+        return "none"
+    st = hub.device_state(run.get("device") or "")
+    if not st or not st.online or not st.conn:
+        hub.store.set_run_log_state(run["id"], "failed", "agent_offline")
+        return "failed"
+    hub.store.set_run_log_state(run["id"], "pending")
+    try:
+        sent = hub.send_agent(run.get("device") or "", log_start_message(run))
+    except Exception:  # noqa: BLE001 - log capture is best effort
+        sent = False
+    if not sent:
+        hub.store.set_run_log_state(run["id"], "failed", "agent_offline")
+        return "failed"
+    return "pending"
+
+
+def stop_run_log(hub, run, discard=False):
+    """Send log_stop only when the run actually started collecting."""
+    if (run.get("log_state") or "none") != "pending":
+        return False
+    try:
+        return hub.send_agent(run.get("device") or "",
+                              log_stop_message(run, discard))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def handle_log_event(hub, msg):
+    """Lifecycle reports from the agent. Unknown/invalid data is ignored."""
+    run_id = str(msg.get("run_id") or "")
+    if not RUN_RE.match(run_id):
+        return
+    run = hub.store.get_run(run_id)
+    if not run:
+        return
+    # 已按口径丢弃（pass）/手动删除/过期的 run 不再接受任何日志事件，
+    # 否则一次迟到的 stopped 会把状态改回 uploaded。
+    if (run.get("log_state") or "none") in ("discarded", "deleted", "expired"):
+        return
+    kind = str(msg.get("kind") or "")
+    if kind == "started":
+        pkg = str(msg.get("pkg") or "")
+        if pkg:
+            hub.store.set_run_log_pkg(run_id, pkg)
+    elif kind == "failed":
+        reason = str(msg.get("reason") or "")
+        if reason not in LOG_FAIL_REASONS:
+            reason = "app_not_running"
+        if (run.get("log_state") or "none") in ("none", "pending", "failed"):
+            hub.store.set_run_log_state(run_id, "failed", reason)
+    elif kind == "stopped":
+        try:
+            total = int(msg.get("seg_total") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        hub.store.finish_log(run_id, total, str(msg.get("error") or ""))
+
+
+def _log_files(run_id):
+    """Existing segment files of one run, ordered by segment number."""
+    files = []
+    if not LOG_DIR.is_dir():
+        return files
+    pattern = re.compile(r"^%s-(\d{2})\.log\.gz$" % re.escape(run_id))
+    for path in LOG_DIR.glob(run_id + "-*.log.gz"):
+        m = pattern.match(path.name)
+        if not m:
+            continue
+        try:
+            files.append((int(m.group(1)), path, path.stat()))
+        except OSError:
+            pass
+    files.sort(key=lambda item: item[0])
+    return files
+
+
+def _purge_log_group(hub, run_id, state="deleted"):
+    removed = 0
+    for _, path, _ in _log_files(run_id):
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    if state == "deleted":
+        hub.store.delete_log_group(run_id)
+    elif state == "discarded":
+        hub.store.discard_log_group(run_id)
+    else:
+        hub.store.expire_log_group(run_id)
+    return removed
+
+
+def _log_part(hub, row):
+    """logs{} for one result row; urls only point at files that exist."""
+    state = row.get("log_state") or "none"
+    detail = []
+    if state == "none":
+        # Default-off path: no per-row DB query, no directory scan.
+        return {"state": state, "segments": 0, "bytes": 0, "error": "",
+                "segments_detail": detail}
+    metas = {int(r["seg"]): r for r in hub.store.get_log_segments(row["id"])}
+    for seg, path, st in _log_files(row["id"]):
+        meta = metas.get(seg, {})
+        detail.append({
+            "seg": seg,
+            "pkg": meta.get("pkg") or "",
+            "bytes": st.st_size,
+            "lines": int(meta.get("lines") or 0),
+            "started_at": meta.get("started_at") or "",
+            "ended_at": meta.get("ended_at") or "",
+            "url": "/api/test/log/" + path.name,
+        })
+    return {"state": state,
+            "segments": int(row.get("log_segments") or 0),
+            "bytes": int(row.get("log_bytes") or 0),
+            "error": row.get("log_error") or "",
+            "segments_detail": detail}
 
 
 def _start_run(hub, case, person, station, assignment_id, version_id, pkg,
@@ -1438,6 +1622,9 @@ def _start_run(hub, case, person, station, assignment_id, version_id, pkg,
     run = hub.store.get_run(rid)
     # 只有真的选到录制机才发命令；"本次不录" 不能回退到工位上的任意录制机。
     recorder_online = recorder_command(hub, run, "start") if recorder_uid else False
+    # Stage 5: optional log capture. Empty --run-logcat-devices means this is a
+    # no-op and exactly zero log_* frames are sent.
+    log_state = maybe_start_log(hub, hub.store.get_run(rid) or run)
     stat = hub.store.run_stats([case["id"]]).get(rid) or {}
     return {
         "run_id": rid,
@@ -1453,6 +1640,7 @@ def _start_run(hub, case, person, station, assignment_id, version_id, pkg,
         "recorder_online": recorder_online,
         "rec_reason": rec_reason or "",
         "rec_state": hub.store.get_run(rid)["rec_state"],
+        "log_state": log_state,
         "pkg": pkg,
         "started_at": run["started_at"],
         "assignment_id": assignment_id or 0,
@@ -1612,6 +1800,13 @@ def _run_result(handler, hub, run_id):
         hub.stop_session(st)
     finished = hub.store.get_run(run_id)
     recorder_online = recorder_command(hub, finished, "stop")
+    discard = (status in LOG_DISCARD_STATUSES
+               and (finished.get("log_state") or "none") != "none")
+    stop_run_log(hub, finished, discard=discard)
+    if discard:
+        # pass 不留日志：结单即整组删除，并把状态钉在 discarded；
+        # 之后迟到的段由 _log_upload / upsert_log_segment 拒收。
+        _purge_log_group(hub, run_id, "discarded")
     handler._json({"ok": True, "duplicate": False, "run_id": run_id,
                    "status": status, "expect_video": video_state == "pending",
                    "recorder_online": recorder_online,
@@ -1642,6 +1837,10 @@ def _void_run(hub, run, reason="cancelled"):
             and st.session_id == run["session_id"]:
         hub.stop_session(st)
     _purge_run_artifacts(run["id"])
+    # A voided run keeps no logs: tell the agent to discard what it has, then
+    # drop the whole group so late retries cannot resurrect it.
+    stop_run_log(hub, run, discard=True)
+    _purge_log_group(hub, run["id"])
     return True
 
 
@@ -1741,6 +1940,9 @@ def _result_row(hub, row, stats=None):
         "case": {"id": row["case_id"], "case_no": row.get("case_no") or "",
                  "title": row.get("case_title") or "",
                  "suite": row.get("case_suite") or "",
+                 "module_l1": row.get("module_l1") or "",
+                 "module_l2": row.get("module_l2") or "",
+                 "module_l3": row.get("module_l3") or "",
                  "priority": row.get("case_priority")},
         "person": row.get("person_name") or "",
         "person_id": row["person_id"],
@@ -1775,6 +1977,50 @@ def _result_row(hub, row, stats=None):
     if rec is not None:
         out["recorder"] = rec
     out["rec_reason"] = row.get("rec_reason") or ""
+    out["logs"] = _log_part(hub, row)
+    return out
+
+
+def session_video(store, session_id):
+    """Video metadata for one replay session, used by the dashboard.
+
+    `anchor_ts` is the wall-clock time (same axis as samples.ts) that video
+    t=0 maps to. It is exact for runs recorded after video_started_at existed;
+    older runs fall back to run start and are flagged `estimated`.
+    Segments are read from disk so deleted/expired runs simply show none."""
+    run = store.run_for_session(session_id)
+    if not run:
+        return {"state": "none", "reason": "no_run", "segments": []}
+    rid = run["id"]
+    state = (run.get("video_state") or "none")
+    anchor = float(run.get("video_started_at") or 0)
+    estimated = False
+    if anchor <= 0:
+        anchor = float(run.get("started_at") or 0)
+        estimated = anchor > 0
+    segments = []
+    try:
+        for seg in range(100):
+            name = rid + (".mp4" if seg == 0 else "-%02d.mp4" % seg)
+            path = ARTIFACTS / name
+            if path.is_file():
+                segments.append({"seg": seg, "file": name,
+                                 "bytes": path.stat().st_size,
+                                 "url": "/api/test/video/" + name})
+    except OSError:
+        segments = []
+    out = {
+        "state": "ready" if segments else state,
+        "run_id": rid,
+        "session_id": session_id,
+        "anchor_ts": anchor,
+        "estimated": estimated,
+        "segments": segments,
+        "started_at": run.get("started_at"),
+        "ended_at": run.get("ended_at"),
+    }
+    if not segments and state in ("none", ""):
+        out["state"] = "none"
     return out
 
 
@@ -1784,9 +2030,16 @@ def _results(handler, hub, query):
     version_id = _q(query, "version_id", "")
     project_id = _q(query, "project_id", "")
     status = _q(query, "status", "")
+    station_id = _q(query, "station_id", "")
+    log_state = _q(query, "log_state", "")
+    video_state = _q(query, "video_state", "")
     q = _q(query, "q", "").strip()[:100]
     if status and status not in RESULT_STATUSES + ("running", "error", "cancelled"):
         raise ApiError(400, "status_invalid")
+    if log_state and log_state not in LOG_STATES:
+        raise ApiError(400, "log_state_invalid")
+    if video_state and video_state not in VIDEO_STATES:
+        raise ApiError(400, "video_state_invalid")
     # latest 默认 1：同一用例 + 同一执行人只显示最新一次（不同人各一行）。
     latest = _q(query, "latest", "1") not in ("0", "false", "no")
     page = _int_field(_q(query, "page", "1"), "page", 1)
@@ -1807,6 +2060,8 @@ def _results(handler, hub, query):
         limit=size, offset=(page - 1) * size,
         version_id=_int_field(version_id, "version_id", 0) if version_id else 0,
         project_id=_int_field(project_id, "project_id", 0) if project_id else 0,
+        station_id=_int_field(station_id, "station_id", 1) if station_id else 0,
+        log_state=log_state or "", video_state=video_state or "",
         latest=latest, q=q)
     stats = hub.store.run_stats([r["case_id"] for r in rows])
     handler._json({"results": _attach_match([_result_row(hub, r, stats) for r in rows], q),
@@ -1873,6 +2128,7 @@ def _completed_row(hub, row, stats):
     if rec is not None:
         out["recorder"] = rec
     out["rec_reason"] = row.get("rec_reason") or ""
+    out["logs"] = _log_part(hub, row)
     return out
 
 
@@ -1910,12 +2166,18 @@ def _runs_completed(handler, hub, query):
 def _tasks(handler, hub, query):
     person_id = _int_field(_q(query, "person_id", ""), "person_id", 1)
     station_id = _q(query, "station_id", "")
+    station_id = _int_field(station_id, "station_id", 1) if station_id else 0
     if not hub.store.get_person(person_id):
         raise ApiError(404, "person_not_found")
-    todo = []
-    for a in hub.store.list_assignments(person_id, 0):
-        case = _run_case(hub, a["case_id"])
-        a["case"] = case
+    # 执行端只拿本工位的待办；同一用例只出现一次（新分配优先），
+    # 这样换工位后残留的旧待办不会在列表里重复出现。
+    todo, seen = [], set()
+    for a in hub.store.list_assignments(
+            person_id, 0, station_id=station_id if station_id else None):
+        if a["case_id"] in seen:
+            continue
+        seen.add(a["case_id"])
+        a["case"] = _run_case(hub, a["case_id"])
         todo.append(a)
     running, _ = hub.store.list_results(person_id=person_id, status="running", limit=20)
     running_out = []
@@ -1934,7 +2196,7 @@ def _tasks(handler, hub, query):
         "running": running_out,
         "done_today": hub.store.count_finished_runs(person_id, start, end),
         "server_time": time.time(),
-        "station_id": _int_field(station_id, "station_id", 1) if station_id else None,
+        "station_id": station_id or None,
     })
 
 
@@ -2062,19 +2324,275 @@ def _cleanup_part(part, state):
         pass
 
 
+# ---- run log segments (stage 5) --------------------------------------------
+def _log_upload(handler, hub, query):
+    run_id = _q(query, "run", "")
+    if not run_id or not RUN_RE.match(run_id):
+        raise ApiError(400, "run_required", "run id is invalid")
+    run = hub.store.get_run(run_id)
+    if not run:
+        raise ApiError(404, "run_not_found")
+    if run["status"] == "cancelled":
+        raise ApiError(409, "run_cancelled", "run was cancelled; logs are discarded")
+    if run["status"] in LOG_DISCARD_STATUSES:
+        raise ApiError(409, "log_discarded", "pass runs keep no logs")
+    log_state = run.get("log_state") or "none"
+    if log_state == "discarded":
+        raise ApiError(409, "log_discarded", "pass runs keep no logs")
+    if log_state in ("deleted", "expired"):
+        raise ApiError(409, "log_closed", "logs of this run were already removed")
+    seg = _int_field(_q(query, "seg", "0"), "seg", 0, 99)
+    if seg < 1:
+        raise ApiError(400, "seg_invalid", "log segments start at 1")
+    name = "%s-%02d.log.gz" % (run_id, seg)
+    final = LOG_DIR / name
+    if final.exists():
+        raise ApiError(409, "already_uploaded", "this segment was already uploaded")
+    ctype = handler.headers.get("Content-Type", "")
+    if not ctype.lower().startswith("multipart/form-data"):
+        raise ApiError(415, "expected_multipart")
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        raise ApiError(411, "content_length_required")
+    if length <= 0:
+        raise ApiError(411, "content_length_required")
+    if length > LOG_MAX_UPLOAD + 1024 * 1024:
+        raise ApiError(413, "file_too_large",
+                       "single log segment is capped at %d MB"
+                       % (LOG_MAX_UPLOAD // (1024 * 1024)))
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    part = LOG_DIR / (name + ".part")
+    state = {"written": 0, "files": 0, "handles": [], "fields": {}}
+
+    def on_part_start(field, filename):
+        if field != "file" or not filename:
+            buf = bytearray()
+
+            def collect(chunk):
+                if len(buf) < 4096:
+                    buf.extend(chunk[:4096 - len(buf)])
+            state["fields"][field] = buf
+            return collect
+        if state["files"]:
+            raise MultipartError("only one file part is accepted")
+        state["files"] = 1
+        fh = open(part, "wb")
+        state["handles"].append(fh)
+
+        def sink(chunk):
+            state["written"] += len(chunk)
+            if state["written"] > LOG_MAX_UPLOAD:
+                raise UploadTooLarge("file exceeds %d MB"
+                                     % (LOG_MAX_UPLOAD // (1024 * 1024)))
+            fh.write(chunk)
+        return sink
+
+    def field(name_, default=""):
+        raw = state["fields"].get(name_)
+        if not raw:
+            return default
+        return raw.decode("utf-8", "replace").strip()[:120]
+
+    try:
+        parse_multipart(handler.rfile, ctype, length, on_part_start)
+        handler._testapi_body_read = True
+        if not state["files"] or not state["written"]:
+            raise MultipartError("missing file field")
+        _close_handles(state)
+        if final.exists():
+            raise ApiError(409, "already_uploaded")
+        os.replace(str(part), str(final))
+    except UploadTooLarge as exc:
+        _cleanup_part(part, state)
+        raise ApiError(413, "file_too_large", str(exc))
+    except ApiError:
+        _cleanup_part(part, state)
+        raise
+    except (MultipartError, OSError) as exc:
+        _cleanup_part(part, state)
+        raise ApiError(400, "upload_failed", str(exc))
+    try:
+        lines = int(field("lines", "0") or 0)
+    except ValueError:
+        lines = 0
+    kept = hub.store.upsert_log_segment(
+        run_id, seg, field("pkg", run.get("pkg") or ""), state["written"],
+        lines, field("started_at"), field("ended_at"))
+    if not kept:
+        # 与结单竞速：文件落盘时 run 已转为 pass/discarded，立刻删掉。
+        try:
+            final.unlink()
+        except OSError:
+            pass
+        raise ApiError(409, "log_discarded", "pass runs keep no logs")
+    handler._json({"ok": True, "file": name, "seg": seg,
+                   "bytes": state["written"], "lines": lines}, 200)
+
+
+def _serve_log(handler, name):
+    if not LOG_FILE_RE.match(name):
+        return _error(handler, 404, "log_not_found")
+    path = LOG_DIR / name
+    try:
+        if path.resolve().parent != LOG_DIR.resolve():
+            return _error(handler, 404, "log_not_found")
+        data = path.read_bytes()
+    except OSError:
+        return _error(handler, 404, "log_not_found")
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/gzip")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    if handler.command == "HEAD":
+        return
+    try:
+        handler.wfile.write(data)
+    except OSError:
+        handler.close_connection = True
+
+
+def _delete_logs(handler, hub, run_id):
+    if not RUN_RE.match(run_id):
+        raise ApiError(400, "run_required", "run id is invalid")
+    run = hub.store.get_run(run_id)
+    if not run:
+        raise ApiError(404, "run_not_found")
+    removed = _purge_log_group(hub, run_id)
+    handler._json({"ok": True, "run_id": run_id, "removed": removed}, 200)
+
+
+def _delete_run_video(handler, hub, run_id):
+    """Delete every segment of one run from the results page.
+
+    Manual cleanup of long-idle recordings: the whole group goes at once so
+    a single segment can never be left behind as an orphan. 409 means the
+    file is still open somewhere (usually the player modal).
+    """
+    if not RUN_RE.match(run_id):
+        raise ApiError(400, "run_required", "run id is invalid")
+    run = hub.store.get_run(run_id)
+    if not run:
+        raise ApiError(404, "run_not_found")
+    files = _run_group_files(run_id)
+    parts = list(ARTIFACTS.glob(run_id + "*.mp4.part"))
+    if not files and not parts:
+        raise ApiError(404, "video_not_found")
+    total = 0
+    removed = 0
+    for _, _, st in files:
+        total += st.st_size
+    for _, path, _ in files:
+        try:
+            path.unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise ApiError(409, "video_busy", "video is in use; close the player first")
+    for path in parts:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    hub.store.delete_video_group(run_id)
+    handler._json({"ok": True, "run_id": run_id, "files": removed,
+                   "bytes": total}, 200)
+
+
+def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None):
+    """Log files follow the video rules: age first, then total size, and a
+    run's segments are always removed as one group.
+
+    Called with 0/0 (the default) it deletes nothing at all -- not even
+    leftover *.part uploads -- because automatic cleanup is opt-in now.
+    """
+    root = Path(logs_dir) if logs_dir else LOG_DIR
+    now = time.time() if now is None else now
+    result = {"removed": [], "freed_bytes": 0, "remaining_bytes": 0,
+              "parts_removed": 0, "groups_removed": 0}
+    if not root.is_dir():
+        return result
+    if float(days or 0) <= 0 and float(limit_gb or 0) <= 0:
+        return result
+    for p in root.glob("*.part"):
+        try:
+            if now - p.stat().st_mtime > LOG_PART_TTL:
+                p.unlink()
+                result["parts_removed"] += 1
+        except OSError:
+            pass
+    groups = {}
+    pattern = re.compile(
+        r"^([0-9]{8}-[0-9]{6}-[0-9a-f]{4})(?:-\d{2})?\.log\.gz$")
+    for p in root.glob("*.log.gz"):
+        m = pattern.match(p.name)
+        if not m:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        groups.setdefault(m.group(1), []).append((p, st))
+    if not groups:
+        return result
+    newest = {k: max(st.st_mtime for _, st in v) for k, v in groups.items()}
+    total = sum(st.st_size for v in groups.values() for _, st in v)
+    order = sorted(groups, key=lambda k: newest[k])
+    for run_id in order:
+        if days and now - newest[run_id] > float(days) * 86400:
+            result["freed_bytes"] += sum(st.st_size for _, st in groups[run_id])
+            for p, _ in groups[run_id]:
+                try:
+                    p.unlink()
+                    result["removed"].append(p.name)
+                except OSError:
+                    pass
+            store.expire_log_group(run_id)
+            result["groups_removed"] += 1
+            groups[run_id] = []
+    total -= result["freed_bytes"]
+    limit = int(float(limit_gb) * 1024 ** 3)
+    for run_id in order:
+        if not limit or total <= limit:
+            break
+        if not groups[run_id]:
+            continue
+        size = sum(st.st_size for _, st in groups[run_id])
+        for p, _ in groups[run_id]:
+            try:
+                p.unlink()
+                result["removed"].append(p.name)
+            except OSError:
+                pass
+        store.expire_log_group(run_id)
+        total -= size
+        result["freed_bytes"] += size
+        result["groups_removed"] += 1
+    result["remaining_bytes"] = max(0, total)
+    return result
+
+
 # ---- artifact retention ---------------------------------------------------
-def purge_artifacts(store, days=14, limit_gb=300, artifacts=None, now=None):
+def purge_artifacts(store, days=0, limit_gb=0, artifacts=None, now=None):
     """Double cap: delete by age first, then oldest-first until under the size.
 
     Videos of one run are one group: a group is removed whole, never leaving
     later segments behind, and the run row keeps its history with
     video_state=expired.
+
+    Called with 0/0 (the default) it deletes nothing at all -- not even
+    leftover *.part uploads -- because automatic cleanup is opt-in now.
     """
     root = Path(artifacts) if artifacts else ARTIFACTS
     now = time.time() if now is None else now
     result = {"removed": [], "freed_bytes": 0, "remaining_bytes": 0,
               "parts_removed": 0, "groups_removed": 0}
     if not root.is_dir():
+        return result
+    if float(days or 0) <= 0 and float(limit_gb or 0) <= 0:
         return result
     for p in root.glob("*.part"):
         try:
@@ -2127,6 +2645,66 @@ def purge_artifacts(store, days=14, limit_gb=300, artifacts=None, now=None):
             total -= drop_group(run_id)
     result["remaining_bytes"] = max(0, total)
     return result
+
+
+# ---- storage warnings -----------------------------------------------------
+def _dir_bytes(root, pattern):
+    total = 0
+    try:
+        for p in Path(root).glob(pattern):
+            try:
+                total += p.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return total
+
+
+def storage_report(hub, now=None):
+    """Read-only sizes plus the warning state; nothing here deletes a file.
+
+    The warning lines are the old automatic-deletion quotas: crossing them
+    only tells the operator to export and delete by hand.
+    """
+    videos = _dir_bytes(ARTIFACTS, "*.mp4")
+    logs = _dir_bytes(LOG_DIR, "*.log.gz")
+    db_path = Path(getattr(hub.store, "path", "") or "")
+    try:
+        db_bytes = db_path.stat().st_size if db_path.is_file() else 0
+    except OSError:
+        db_bytes = 0
+    try:
+        usage = shutil.disk_usage(str(ARTIFACTS))
+        disk_total, disk_free = usage.total, usage.free
+    except OSError:
+        disk_total = disk_free = 0
+    video_warn = float(getattr(hub, "warn_video_bytes", 0) or 0)
+    log_warn = float(getattr(hub, "warn_log_bytes", 0) or 0)
+    free_warn = float(getattr(hub, "warn_free_bytes", 0) or 0)
+    items = [
+        {"key": "videos", "label": "测试视频", "bytes": videos,
+         "warn_bytes": video_warn, "warn": bool(video_warn and videos >= video_warn),
+         "action": "在「结果」页逐条下载视频，导出后手动删除"},
+        {"key": "logs", "label": "性能日志", "bytes": logs,
+         "warn_bytes": log_warn, "warn": bool(log_warn and logs >= log_warn),
+         "action": "在「结果」页打开日志弹层下载，导出后整组删除"},
+        {"key": "disk_free", "label": "磁盘剩余", "bytes": disk_free,
+         "warn_bytes": free_warn, "lower_better": True,
+         "warn": bool(free_warn and disk_total and disk_free < free_warn),
+         "action": "导出后在本机手动删除 server/artifacts 与 server/logs 里的旧文件"},
+    ]
+    return {
+        "ok": True,
+        "warn": any(i["warn"] for i in items),
+        "items": items,
+        "database_bytes": db_bytes,
+        "disk_total": disk_total,
+        "paths": {"videos": str(ARTIFACTS), "logs": str(LOG_DIR),
+                  "database": str(db_path)},
+        "auto_delete": False,
+        "hint": "自动清理已关闭：达到预警线不会删除任何文件，请导出后手动删除。",
+    }
 
 
 # ---- dispatch -------------------------------------------------------------
@@ -2222,6 +2800,12 @@ def handle(handler, method, path, query):
                 return _case_ids(handler, hub, query)
             if route == "cases/import/template":
                 return _import_template(handler)
+            m = re.fullmatch(r"cases/(\d+)", route)
+            if m:
+                row = store.get_case(int(m.group(1)))
+                if not row:
+                    return _error(handler, 404, "case_not_found")
+                return handler._json({"case": _case_out(row)})
             m = re.fullmatch(r"cases/(\d+)/impact", route)
             if m:
                 return _case_impact(handler, hub, int(m.group(1)))
@@ -2239,6 +2823,14 @@ def handle(handler, method, path, query):
                 return _list_versions(handler, hub, query)
             if route == "assignments":
                 return _list_assignments(handler, hub, query)
+            if route == "assignments/summary":
+                _, version_id = _scope_args(query)
+                if not version_id:
+                    raise ApiError(400, "version_id_required")
+                try:
+                    return handler._json(hub.store.assignment_summary(version_id))
+                except ValueError as exc:
+                    raise ApiError(400, str(exc))
             if route == "tasks":
                 return _tasks(handler, hub, query)
             if route == "results":
@@ -2257,6 +2849,8 @@ def handle(handler, method, path, query):
                 return _list_recorders(handler, hub, query)
             if route == "home":
                 return _home(handler, hub)
+            if route == "storage":
+                return handler._json(storage_report(hub))
             if route == "app/version":
                 return _app_version(handler, query)
             m = re.fullmatch(r"app/download/([^/]+)/(.+)", route)
@@ -2265,6 +2859,9 @@ def handle(handler, method, path, query):
             m = re.fullmatch(r"video/(.+)", route)
             if m:
                 return _serve_video(handler, unquote(m.group(1)))
+            m = re.fullmatch(r"log/(.+)", route)
+            if m:
+                return _serve_log(handler, unquote(m.group(1)))
             return _error(handler, 404, "not_found")
 
         if method == "POST":
@@ -2307,6 +2904,8 @@ def handle(handler, method, path, query):
                 return _station_heartbeat(handler, hub, query)
             if route == "upload":
                 return _upload(handler, hub, query)
+            if route == "log/upload":
+                return _log_upload(handler, hub, query)
             m = re.fullmatch(r"runs/([^/]+)/result", route)
             if m:
                 return _run_result(handler, hub, m.group(1))
@@ -2319,6 +2918,12 @@ def handle(handler, method, path, query):
             return _error(handler, 404, "not_found")
 
         if method in ("PUT", "DELETE"):
+            m = re.fullmatch(r"logs/([^/]+)", route)
+            if m and method == "DELETE":
+                return _delete_logs(handler, hub, unquote(m.group(1)))
+            m = re.fullmatch(r"runs/([^/]+)/video", route)
+            if m and method == "DELETE":
+                return _delete_run_video(handler, hub, unquote(m.group(1)))
             m = re.fullmatch(r"recorders/([^/]+)", route)
             if m and method == "PUT":
                 return _rename_recorder(handler, hub, unquote(m.group(1)))
