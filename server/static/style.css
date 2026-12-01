@@ -15,7 +15,7 @@ body {
   width: 240px; flex: none; position: sticky; top: 0;
   height: 100vh; height: 100svh;
   display: flex; flex-direction: column; gap: 22px;
-  padding: 20px 14px;
+  padding: 20px 14px; overflow-y: auto;
   background: #fff; border-right: 1px solid #e2e8f0;
 }
 .main { flex: 1; min-width: 0; }
