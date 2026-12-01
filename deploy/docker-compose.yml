@@ -1,0 +1,23 @@
+services:
+  perfbox:
+    image: docker.1ms.run/library/python:3.12-slim
+    container_name: perfbox
+    restart: unless-stopped
+    working_dir: /app
+    command:
+      - python
+      - supervisor.py
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: "1"
+      PERFBOX_TOKEN: ${PERFBOX_TOKEN}
+      PERFBOX_PORT: "8765"
+      PERFBOX_DB: /data/perfbox.db
+      PERFBOX_ARTIFACTS: /data/artifacts
+      PERFBOX_LOGS: /data/logs
+      PERFBOX_APKS: /data/apks
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./app:/app
+      - ./data:/data
