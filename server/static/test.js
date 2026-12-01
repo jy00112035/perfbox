@@ -1,9 +1,20 @@
 /* PerfBox test platform UI -- vanilla JS, no third-party code.
-   All API calls carry ?token= because /api/test/* is token-checked. */
+   Links that still carry ?token= keep working during the compatibility window;
+   everyone else signs in on /login.html and the token lives in sessionStorage. */
 (() => {
   'use strict';
 
-  const TOKEN = new URLSearchParams(location.search).get('token') || 'perfbox';
+  const SESSION_KEY = 'perfbox_session';
+  const LEGACY_TOKEN = new URLSearchParams(location.search).get('token') || '';
+  const TOKEN = LEGACY_TOKEN;
+  let SESSION = null;
+  try { SESSION = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); }
+  catch (err) { SESSION = null; }
+  if (!SESSION && !LEGACY_TOKEN) {
+    location.replace('/login.html?next=' +
+      encodeURIComponent(location.pathname + location.search + location.hash));
+    return;
+  }
   const $ = (id) => document.getElementById(id);
   const TYPE_TEXT = { func: '功能', perf: '性能', other: '其他', all: '全部' };
   const SEP = '\u0001';
@@ -18,6 +29,14 @@
     historyResults: [], logCaseId: 0,
     resultPage: 1, resultPageSize: 50, resultTotal: 0,
     resultFilters: { station: '', video: '', log: '' },
+    packaging: new Set(), packages: {},
+    me: null, role: (SESSION && SESSION.role) || 'tester',
+    permissions: (SESSION && SESSION.permissions) || null,
+    bugs: [], bugPage: 1, bugTotal: 0, bugFilters: {}, bugFocus: null,
+    bugNewRunId: '', bugRegression: {},
+    regressions: [], regPage: 1, regTotal: 0,
+    accounts: [], accountRoles: [],
+    stats: null,
     assign: {
       projectId: 0, versionId: 0, nodes: new Set(), type: '', scope: 'unassigned',
       page: 1, pageSize: 50, total: 0, rows: [], ids: [],
@@ -39,13 +58,48 @@
     toastTimer = setTimeout(() => { box.className = 'toast'; }, 2600);
   }
 
+  function authHeaders(extra) {
+    const headers = Object.assign({ 'Content-Type': 'application/json' }, extra || {});
+    if (SESSION && SESSION.token) headers.Authorization = 'Bearer ' + SESSION.token;
+    return headers;
+  }
+
+  function logout() {
+    const current = SESSION;
+    sessionStorage.removeItem(SESSION_KEY);
+    if (current && current.token) {
+      fetch('/api/auth/logout', { method: 'POST', headers: authHeaders() })
+        .catch(() => {});
+    }
+    location.replace('/login.html?next=' + encodeURIComponent(location.pathname));
+  }
+
   async function api(path, options) {
-    const url = path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
-    const resp = await fetch(url, Object.assign({ headers: { 'Content-Type': 'application/json' } },
-      options || {}));
+    let url = path;
+    if (!SESSION) {
+      url += (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
+    }
+    const opts = Object.assign({}, options || {});
+    opts.headers = authHeaders(opts.headers);
+    const resp = await fetch(url, opts);
     let data = {};
     try { data = await resp.json(); } catch (err) { data = {}; }
-    if (!resp.ok) throw new Error(data.message || data.error || ('HTTP ' + resp.status));
+    if (resp.status === 401 && SESSION) {
+      sessionStorage.removeItem(SESSION_KEY);
+      location.replace('/login.html?next=' +
+        encodeURIComponent(location.pathname + location.search));
+      throw new Error('登录已过期，请重新登录');
+    }
+    if (resp.status === 403 && data.error === 'password_change_required') {
+      location.replace('/login.html?next=' +
+        encodeURIComponent(location.pathname + location.search));
+      throw new Error('请先修改初始密码');
+    }
+    if (!resp.ok) {
+      const err = new Error(data.message || data.error || ('HTTP ' + resp.status));
+      err.code = data.error;
+      throw err;
+    }
     return data;
   }
 
@@ -68,6 +122,27 @@
   const STATUS_TEXT = {
     pass: '通过', fail: '失败', skip: '跳过', blocked: '阻塞', running: '执行中', error: '异常',
   };
+  const BLOCK_TEXT = {
+    env_not_ready: '环境未就绪', device_issue: '设备问题',
+    prerequisite_failed: '前置用例未通过', data_missing: '测试数据缺失',
+    version_issue: '版本问题', requirement_unclear: '需求不明确', other: '其他',
+  };
+  const BUG_STATE_TEXT = {
+    pending: '待确认', confirmed: '已确认', fixing: '修复中',
+    verifying: '待验证', closed: '已关闭', rejected: '已拒绝',
+  };
+  const SEVERITY_TEXT = {
+    blocker: '致命', critical: '严重', major: '一般', minor: '轻微', trivial: '提示',
+  };
+  const PROBABILITY_TEXT = {
+    always: '必现', high: '高概率', occasional: '偶现', rare: '极低',
+    once: '仅遇到一次', '': '未标注',
+  };
+  // 手工新建缺陷时预填的问题描述模板（可自由编辑）。
+  const BUG_TEMPLATE = [
+    '【预置条件】', '', '【问题描述】', '', '【测试步骤】', '1、', '2、', '3、',
+    '', '【预期结果】', '', '【测试结果】', '',
+  ].join('\n');
   const ASSIGN_TEXT = ['待执行', '已执行', '已取消'];
   const DIFF_TEXT = { add: '新增', modify: '已改', drop: '剔除' };
   const IMPORT_TEXT = { create: '新增', update: '修改', skip: '跳过',
@@ -1434,7 +1509,25 @@
     loadResults().catch((e) => toast(e.message, true));
   }
 
+  /** 结果页的项目/版本选择器与全局范围同源（不另存一份），选中即改全局范围。 */
+  function fillResultScope() {
+    const project = $('result-project');
+    if (!project) return;
+    project.innerHTML = state.projects.map((p) =>
+      '<option value="' + p.id + '">' + esc(p.name) + '</option>').join('') ||
+      '<option value="">无项目</option>';
+    project.value = String(state.projectId || '');
+    const list = state.versions.filter((v) =>
+      !state.projectId || v.project_id === state.projectId);
+    $('result-version').innerHTML = list.map((v) =>
+      '<option value="' + v.id + '">' + esc(v.name) +
+      (v.kind === 'baseline' ? '（基线）' : '') + '</option>').join('') ||
+      '<option value="">无版本</option>';
+    $('result-version').value = String(state.versionId || '');
+  }
+
   async function loadResults() {
+    fillResultScope();
     const q = new URLSearchParams();
     if ($('result-date').value) q.set('date', $('result-date').value);
     if ($('result-person').value) q.set('person_id', $('result-person').value);
@@ -1444,16 +1537,17 @@
     if (state.resultFilters.log) q.set('log_state', state.resultFilters.log);
     const kw = ($('result-q').value || '').trim();
     if (kw) q.set('q', kw);
-    // 跟着顶部导航走：基线看本项目全部执行，版本只看本版。
+    if ($('result-kind') && $('result-kind').value) q.set('kind', $('result-kind').value);
+    // 版本严格按 version_id 过滤：基线也只看基线自己的执行，不把发布版本的结果算进来。
     const version = currentVersion();
-    if (version && version.kind === 'baseline') {
-      if (state.projectId) q.set('project_id', state.projectId);
-    } else if (version) {
+    if (version) {
       q.set('version_id', version.id);
+    } else if (state.projectId) {
+      q.set('project_id', state.projectId);
     }
     const project = state.projects.find((p) => p.id === state.projectId);
     $('result-scope').textContent = '范围：' + (project ? project.name : '—') + ' · ' +
-      (version ? (version.kind === 'baseline' ? '基线（本项目全部执行）' : version.name) : '—');
+      (version ? version.name : '—');
     q.set('page', String(state.resultPage));
     q.set('page_size', String(state.resultPageSize));
     const data = await api('/api/test/results?' + q.toString());
@@ -1499,6 +1593,7 @@
         '<td><button class="op-link case-link" data-case="' + r.case.id + '" ' +
         'title="查看用例完整字段">' + esc(r.case.title || ('#' + r.case.id)) +
         '</button>' +
+        (r.kind === 'regression' ? ' <span class="status-tag fail">回归</span>' : '') +
         (r.case.suite ? '<div class="mono">' + esc(r.case.suite) + '</div>' : '') +
         (r.match && r.match.field === 'note'
           ? '<div class="match-hint">备注命中：' + esc(r.match.text) + '</div>' : '') + '</td>' +
@@ -1510,18 +1605,40 @@
         (r.recorder ? esc(r.recorder.name || '未记录') + (r.recorder.online ? '' : '（离线）')
                     : '未记录') + '</div></td>' +
         '<td><span class="status-tag ' + r.status + '">' +
-        (STATUS_TEXT[r.status] || r.status) + '</span>' + noteCell(r) + '</td>' +
+        (STATUS_TEXT[r.status] || r.status) + '</span>' +
+        (r.block_type ? '<div class="mono">阻塞：' +
+          esc(BLOCK_TEXT[r.block_type] || r.block_type) + '</div>' : '') +
+        (r.skip_reason ? '<div class="mono">暂缓：' + esc(r.skip_reason) + '</div>' : '') +
+        noteCell(r) + '</td>' +
+        '<td>' + bugCell(r) + '</td>' +
         '<td class="num">' + (r.duration_s == null ? '—' : r.duration_s + 's') + '</td>' +
         '<td class="num">' + attemptCell(r) + '</td>' +
         '<td class="perf-cell">' + perf + '</td>' +
         '<td>' + video + '</td>' +
-        '<td>' + logCell(r) + '</td></tr>';
+        '<td>' + logCell(r) + '</td>' +
+        '<td><button class="op-link" data-package="' + r.run_id + '">打包</button>' +
+        '<div><button class="op-link" data-reveal="' + r.run_id + '">打开文件夹</button></div>' +
+        '<div><button class="op-link" data-new-bug-run="' + r.run_id + '">提缺陷</button></div></td>' +
+        '</tr>';
     });
     $('result-rows').innerHTML = rows.length ? rows.join('')
-      : '<tr class="empty-row"><td colspan="12">该条件下没有执行记录</td></tr>';
+      : '<tr class="empty-row"><td colspan="14">该条件下没有执行记录</td></tr>';
     $('result-meta').textContent = '共 ' + (data.total || 0) + ' 条' +
       (data.latest ? '（每人每用例只显示最新一次，看历史可查复测）' : '');
     markResultFilters();
+  }
+
+  // 缺陷列：失败必须有缺陷，历史数据可能为空，这里如实显示。
+  function bugCell(r) {
+    const n = Number(r.bug_count || 0);
+    if (n > 0) {
+      return '<button class="op-link" data-run-bugs="' + esc(r.run_id) + '">' +
+        n + ' 条缺陷</button>';
+    }
+    if (r.status === 'fail') {
+      return '<span class="status-tag fail" title="该记录早于缺陷强拦规则">未关联</span>';
+    }
+    return '<span class="dim">—</span>';
   }
 
   // 执行端结单时填的备注（runs.note）。接口一直有返回，页面以前没渲染。
@@ -1544,6 +1661,10 @@
   const LOG_STATE_TEXT = {
     none: '无日志', pending: '待上传', uploaded: '已上传', partial: '部分上传',
     failed: '采集失败', expired: '已过期', deleted: '已删除', discarded: '不保留',
+  };
+  const VIDEO_TEXT = {
+    none: '无录像', pending: '待上传', uploaded: '已上传',
+    expired: '已过期', deleted: '已删除',
   };
 
   function logCell(r) {
@@ -1675,6 +1796,228 @@
   function withToken(url) {
     return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
   }
+
+  // 结果页「打包」用的回放快照：直接取回放数据在 Canvas 上重绘，
+  // 不依赖打开另一个页面，曲线和关键读数都能落在图里。
+  // 上下两个面板、每面板两条线，避免四条线挤在同一个坐标系里。
+  async function replaySnapshot(run) {
+    if (!run || !run.session) return '';
+    let data = null;
+    try {
+      data = await api('/api/test/history/' + encodeURIComponent(run.session));
+    } catch (err) {
+      return '';
+    }
+    const samples = ((data && data.samples) || []).filter((s) => Number.isFinite(Number(s.fps)));
+    if (!samples.length) return '';
+    const W = 1200;
+    const H = 880;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, W, H);
+
+    const c = run.case || {};
+    g.fillStyle = '#0f172a';
+    g.font = '600 24px "Microsoft YaHei", sans-serif';
+    g.fillText((c.case_no ? c.case_no + '  ' : '') + (c.title || ''), 40, 46);
+    g.fillStyle = '#475569';
+    g.font = '14px "Microsoft YaHei", sans-serif';
+    const span = fmtTime(samples[0].ts) + ' — ' + fmtTime(samples[samples.length - 1].ts);
+    g.fillText('run ' + run.run_id + ' · ' + (run.person || '—') + ' / ' +
+      (run.station || '—') + ' · ' + (run.device || '—') + ' · ' + span, 40, 74);
+    g.fillText('回放曲线快照 · ' + samples.length + ' 个采样点 · 状态 ' +
+      (STATUS_TEXT[run.status] || run.status), 40, 96);
+
+    const num = (s, key) => {
+      const v = Number(s[key]);
+      return Number.isFinite(v) ? v : null;
+    };
+    const col = (key) => samples.map((s) => num(s, key));
+    const vals = (arr) => arr.filter((v) => v !== null);
+    const avg = (arr) => {
+      const list = vals(arr);
+      return list.length ? list.reduce((a, b) => a + b, 0) / list.length : null;
+    };
+    const high = (arr) => {
+      const list = vals(arr);
+      return list.length ? Math.max.apply(null, list) : null;
+    };
+    const low = (arr) => {
+      const list = vals(arr);
+      return list.length ? Math.min.apply(null, list) : null;
+    };
+    const pct = (v) => (v === null ? '—' : v.toFixed(1) + '%');
+    const one = (v) => (v === null ? '—' : v.toFixed(1));
+
+    const fpsSeries = col('fps');
+    const pssSeries = col('mem_pss_mb');
+    const cpuSeries = col('cpu_app');
+    // 内存占用率：有设备总内存就算 PSS/总内存；历史 run 没采到总内存时，
+    // 用 PSS/(PSS+MemAvailable) 估算，并在图例与读数里写明。
+    const memRate = samples.map((s) => {
+      const pss = num(s, 'mem_pss_mb');
+      if (pss === null) return null;
+      const total = num(s, 'mem_total_mb');
+      if (total) return pss / total * 100;
+      const avail = num(s, 'mem_avail_mb');
+      return avail === null ? null : pss / (pss + avail) * 100;
+    });
+    const rateEstimated = !samples.some((s) => num(s, 'mem_total_mb'));
+
+    const t0 = Number(samples[0].ts);
+    const t1 = Number(samples[samples.length - 1].ts) || (t0 + 1);
+    const events = (data && data.events) || [];
+    const niceMax = (list, floor, step) =>
+      Math.max(floor, Math.ceil(Math.max.apply(null, vals(list).concat([1])) / step) * step);
+    const xOf = (box, ts) => box.x + (Number(ts) - t0) / Math.max(1, t1 - t0) * box.w;
+    const yOf = (box, value, max) => box.y + box.h - Math.min(1, value / max) * box.h;
+
+    const drawPanel = (box, title, left, right) => {
+      g.fillStyle = '#0f172a';
+      g.font = '600 15px "Microsoft YaHei", sans-serif';
+      g.fillText(title, box.x, box.y - 16);
+      g.font = '12px "Microsoft YaHei", sans-serif';
+      let lx = box.x + 220;
+      [[left, '左轴'], [right, '右轴']].forEach(([axis, side]) => {
+        const text = axis.label + '（' + side + '）';
+        g.fillStyle = axis.color;
+        g.fillRect(lx, box.y - 26, 10, 10);
+        g.fillStyle = '#334155';
+        g.fillText(text, lx + 15, box.y - 17);
+        lx += 15 + g.measureText(text).width + 18;
+      });
+      for (let i = 0; i <= 5; i += 1) {
+        const y = box.y + (box.h / 5) * i;
+        g.strokeStyle = '#e2e8f0';
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(box.x, y);
+        g.lineTo(box.x + box.w, y);
+        g.stroke();
+        g.fillStyle = left.color;
+        g.fillText(String(Math.round(left.max - (left.max / 5) * i)) + left.unit,
+          box.x - 46, y + 4);
+        g.fillStyle = right.color;
+        g.fillText(String(Math.round(right.max - (right.max / 5) * i)) + right.unit,
+          box.x + box.w + 8, y + 4);
+      }
+      for (let i = 0; i <= 4; i += 1) {
+        const x = box.x + (box.w / 4) * i;
+        g.strokeStyle = '#f1f5f9';
+        g.beginPath();
+        g.moveTo(x, box.y);
+        g.lineTo(x, box.y + box.h);
+        g.stroke();
+        g.fillStyle = '#64748b';
+        g.fillText(Math.round((t1 - t0) * (i / 4)) + 's', x - 10, box.y + box.h + 18);
+      }
+      events.forEach((ev) => {
+        const x = xOf(box, ev.ts);
+        if (x < box.x || x > box.x + box.w) return;
+        g.strokeStyle = '#cbd5e1';
+        g.setLineDash([4, 4]);
+        g.beginPath();
+        g.moveTo(x, box.y);
+        g.lineTo(x, box.y + box.h);
+        g.stroke();
+        g.setLineDash([]);
+      });
+      const drawLine = (series, axis) => {
+        g.beginPath();
+        let started = false;
+        series.forEach((v, i) => {
+          if (v === null) return;
+          const x = xOf(box, samples[i].ts);
+          const y = yOf(box, v, axis.max);
+          if (!started) {
+            g.moveTo(x, y);
+            started = true;
+          } else {
+            g.lineTo(x, y);
+          }
+        });
+        g.strokeStyle = axis.color;
+        g.lineWidth = 2;
+        g.stroke();
+        if (!vals(series).length) {
+          g.fillStyle = '#94a3b8';
+          g.font = '14px "Microsoft YaHei", sans-serif';
+          g.fillText('无 ' + axis.label + ' 采样', box.x + box.w / 2 - 54, box.y + box.h / 2);
+          g.font = '12px "Microsoft YaHei", sans-serif';
+        }
+      };
+      drawLine(left.series, left);
+      drawLine(right.series, right);
+    };
+
+    drawPanel({ x: 96, y: 150, w: 1000, h: 300 },
+      '帧率与内存（绝对值）',
+      { label: 'FPS', unit: '', color: '#2563eb', series: fpsSeries,
+        max: niceMax(fpsSeries, 60, 10) },
+      { label: '内存 PSS', unit: 'MB', color: '#f59e0b', series: pssSeries,
+        max: niceMax(pssSeries, 100, 100) });
+    drawPanel({ x: 96, y: 530, w: 1000, h: 250 },
+      'CPU 与内存占用率（百分比）',
+      { label: 'CPU 应用', unit: '%', color: '#dc2626', series: cpuSeries,
+        max: niceMax(cpuSeries, 100, 20) },
+      { label: '内存占用率' + (rateEstimated ? '（估算）' : ''), unit: '%',
+        color: '#16a34a', series: memRate, max: 100 });
+
+    g.font = '15px "Microsoft YaHei", sans-serif';
+    g.fillStyle = '#334155';
+    g.fillText('FPS 平均 ' + one(avg(fpsSeries)) + ' · 最低 ' + one(low(fpsSeries)) +
+      ' · 帧耗时 P95 ' + one(high(col('frame_p95_ms'))) + 'ms' +
+      ' · 内存 PSS 峰值 ' + one(high(pssSeries)) + 'MB', 40, 822);
+    g.fillText('CPU 平均 ' + pct(avg(cpuSeries)) + ' · 峰值 ' + pct(high(cpuSeries)) +
+      ' · 内存占用率 平均 ' + pct(avg(memRate)) + ' · 峰值 ' + pct(high(memRate)) +
+      (rateEstimated ? '（估算：PSS/(PSS+可用内存)）' : '（PSS/设备总内存）'), 40, 848);
+    g.fillStyle = '#94a3b8';
+    g.font = '12px "Microsoft YaHei", sans-serif';
+    g.fillText('由 PerfBox 结果页自动生成 · ' + new Date().toLocaleString(), 40, 870);
+    return canvas.toDataURL('image/png').split(',')[1];
+  }
+
+  async function packageRun(runId, btn) {
+    if (state.packaging.has(runId)) return;
+    state.packaging.add(runId);
+    const label = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '打包中…';
+    }
+    try {
+      const run = findRun(runId);
+      const screenshot = await replaySnapshot(run);
+      const res = await api('/api/test/runs/' + encodeURIComponent(runId) + '/package', {
+        method: 'POST',
+        body: JSON.stringify({ screenshot }),
+      });
+      state.packages[runId] = res.path;
+      toast('已打包 ' + res.name + '（' + fmtSize(res.bytes) + '）');
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      state.packaging.delete(runId);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = label || '打包';
+      }
+    }
+  }
+
+  async function revealPackage(runId) {
+    try {
+      const res = await api('/api/test/runs/' + encodeURIComponent(runId) + '/reveal',
+        { method: 'POST' });
+      toast(res.message || '已打开文件夹');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
 
   // 日志弹层：段表 + 在线解压查看 + 下载 + 整组删除。
   function openLogs(runId) {
@@ -2013,6 +2356,10 @@
         sub: state.homeFilter === 'running' ? '点一下看全部' : '只看正在跑' },
       { key: 'error', label: '异常', value: today.error, unit: '条', sub: '看异常记录 →' },
     ];
+    if (today.deferred) {
+      cards.push({ key: 'deferred', label: '暂缓', value: today.deferred,
+        unit: '条', sub: '不计执行数 →' });
+    }
     $('home-ledger').innerHTML = cards.map((c) =>
       '<button class="ledger-card ' + c.key + (state.homeFilter === c.key ? ' on' : '') +
       '" data-ledger="' + c.key + '"><div class="ledger-k">' + c.label + '</div>' +
@@ -2175,7 +2522,8 @@
         renderHome();
         return;
       }
-      gotoResults(key === 'pass' ? 'pass' : key === 'error' ? 'error' : '');
+      gotoResults(key === 'pass' ? 'pass' : key === 'error' ? 'error'
+        : key === 'deferred' ? 'skip' : '');
     });
     $('home-grid').addEventListener('click', (event) => {
       const tile = event.target.closest('[data-station]');
@@ -2739,6 +3087,24 @@
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && !$('col-filter').hidden) closeColFilter();
     });
+    $('result-project').addEventListener('change', () => {
+      // 换项目后同步全局范围（用例树/分配页一起跟着变），版本回落到该项目的基线。
+      state.projectId = Number($('result-project').value) || 0;
+      state.versionId = 0;
+      fillScopeSelects();
+      fillResultScope();
+      loadCases().catch((e) => toast(e.message, true));
+      state.resultPage = 1;
+      loadResults().catch((e) => toast(e.message, true));
+    });
+    $('result-version').addEventListener('change', () => {
+      state.versionId = Number($('result-version').value) || 0;
+      fillScopeSelects();
+      fillResultScope();
+      loadCases().catch((e) => toast(e.message, true));
+      state.resultPage = 1;
+      loadResults().catch((e) => toast(e.message, true));
+    });
     $('result-search').addEventListener('click', () => {
       state.resultPage = 1;
       loadResults().catch((e) => toast(e.message, true));
@@ -2792,6 +3158,16 @@
       if (history) {
         openHistory(parseInt(history.dataset.history, 10))
           .catch((e) => toast(e.message, true));
+        return;
+      }
+      const pack = event.target.closest('[data-package]');
+      if (pack) {
+        packageRun(pack.dataset.package, pack);
+        return;
+      }
+      const reveal = event.target.closest('[data-reveal]');
+      if (reveal) {
+        revealPackage(reveal.dataset.reveal);
         return;
       }
       const play = event.target.closest('[data-play]');
@@ -3001,9 +3377,761 @@
     });
   }
 
+  // ---------------------------------------------------------------------
+  // M1: current account, role visibility
+  // ---------------------------------------------------------------------
+  async function loadMe() {
+    try {
+      const me = await api('/api/auth/me');
+      state.me = me;
+      state.role = me.role || 'tester';
+      state.permissions = me.permissions || null;
+      const person = me.person || {};
+      $('side-user-name').textContent = me.legacy
+        ? '兼容模式（共享 token）'
+        : (person.name || person.username || '已登录') +
+          ' · ' + (ROLE_TEXT[state.role] || state.role);
+      applyRole(me);
+    } catch (err) {
+      $('side-user-name').textContent = '未登录';
+    }
+  }
+
+  const ROLE_TEXT = { admin: '管理员', lead: '测试负责人', tester: '测试员' };
+
+  function applyRole(me) {
+    if (!me || me.legacy) return; // 旧共享 token：保持原有全部入口可用
+    const perms = me.permissions || {};
+    document.querySelectorAll('[data-perm]').forEach((el) => {
+      const key = el.dataset.perm;
+      el.hidden = !perms[key];
+    });
+    // 测试员没有首页/看板权限时，默认落在“我的测试结果”。
+    if ($('sheet-home').classList.contains('active') && !perms.view_board) {
+      const results = document.querySelector('.tab[data-tab="results"]');
+      if (results) results.click();
+    }
+    if (!perms.manage_accounts && $('sheet-accounts')) {
+      $('sheet-accounts').classList.remove('active');
+    }
+    if (!perms.manage_projects) {
+      ['scope-manage', 'case-version-manage', 'project-add', 'version-add']
+        .forEach((id) => { if ($(id)) $(id).hidden = true; });
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // M4: defects
+  // ---------------------------------------------------------------------
+  const BUG_NEXT = {
+    pending: [['confirmed', '确认'], ['rejected', '拒绝']],
+    confirmed: [['fixing', '开始修复'], ['rejected', '拒绝']],
+    fixing: [['verifying', '改为待验证'], ['rejected', '拒绝']],
+    verifying: [['closed', '关闭'], ['fixing', '重新修复']],
+    closed: [['confirmed', '重新打开']],
+    rejected: [['pending', '重新打开']],
+  };
+
+  // 回归状态：none 未分配 / todo 待回归 / doing 回归中 / passed 通过 / failed 不通过
+  const REG_STATE_TEXT = {
+    none: '未分配', todo: '待回归', doing: '回归中',
+    passed: '回归通过', failed: '回归不通过', cancelled: '已取消',
+  };
+
+  function regBadge(reg) {
+    const st = (reg && reg.state) || 'none';
+    const cls = { todo: 'running', doing: 'running', passed: '', failed: 'fail' }[st] || '';
+    const who = (reg && reg.person_name) ? ' · ' + esc(reg.person_name) : '';
+    return '<span class="status-tag ' + cls + '">' + esc(REG_STATE_TEXT[st] || st) +
+      '</span>' + who;
+  }
+
+  function canAssignRegression() {
+    return state.role === 'admin' || state.role === 'lead';
+  }
+
+  function versionOptions(projectId, keep) {
+    const list = state.versions.filter((v) => !projectId || v.project_id === projectId);
+    return ['<option value="">全部版本</option>'].concat(list.map((v) =>
+      '<option value="' + v.id + '">' + esc(v.name) +
+      (v.kind === 'baseline' ? '（基线）' : '') + '</option>')).join('');
+  }
+
+  function fillBugScope() {
+    const project = $('bug-project');
+    if (!project) return;
+    const keepP = project.value;
+    project.innerHTML = ['<option value="">全部项目</option>'].concat(
+      state.projects.map((p) => '<option value="' + p.id + '">' + esc(p.name) + '</option>')
+    ).join('');
+    project.value = keepP;
+    const keepV = $('bug-version').value;
+    $('bug-version').innerHTML = versionOptions(Number(project.value) || 0);
+    $('bug-version').value = keepV;
+    const statP = $('stat-project');
+    if (statP) {
+      const keep = statP.value;
+      statP.innerHTML = ['<option value="">全部项目</option>'].concat(
+        state.projects.map((p) => '<option value="' + p.id + '">' + esc(p.name) + '</option>')
+      ).join('');
+      statP.value = keep;
+      const keepS = $('stat-version').value;
+      $('stat-version').innerHTML = versionOptions(Number(statP.value) || 0);
+      $('stat-version').value = keepS;
+    }
+    const bnCase = $('bn-case');
+    if (bnCase) {
+      const keep = bnCase.value;
+      bnCase.innerHTML = ['<option value="">不关联</option>'].concat(
+        (state.cases || []).slice(0, 500).map((c) =>
+          '<option value="' + c.id + '">' + esc((c.case_no || '#' + c.id) + ' ' +
+            (c.title || '')) + '</option>')).join('');
+      bnCase.value = keep;
+    }
+  }
+
+  function bugQuery() {
+    const params = new URLSearchParams();
+    params.set('page', String(state.bugPage));
+    params.set('page_size', '50');
+    if ($('bug-state-filter').value) params.set('state', $('bug-state-filter').value);
+    if ($('bug-severity-filter').value) params.set('severity', $('bug-severity-filter').value);
+    if ($('bug-probability-filter').value) params.set('probability', $('bug-probability-filter').value);
+    if ($('bug-regression-filter').value) params.set('regression', $('bug-regression-filter').value);
+    if ($('bug-project').value) params.set('project_id', $('bug-project').value);
+    if ($('bug-version').value) params.set('version_id', $('bug-version').value);
+    if ($('bug-q').value.trim()) params.set('q', $('bug-q').value.trim());
+    if (state.bugFilters.run_id) params.set('run_id', state.bugFilters.run_id);
+    return params.toString();
+  }
+
+  async function loadBugs() {
+    fillBugScope();
+    const data = await api('/api/test/bugs?' + bugQuery());
+    state.bugs = data.bugs || [];
+    state.bugTotal = data.total || 0;
+    const rows = state.bugs.map((b) => '<tr>' +
+      '<td class="mono">' + esc(b.bug_no || ('#' + b.id)) + '</td>' +
+      '<td><button class="op-link bug-title" data-bug="' + b.id + '">' +
+      esc(b.title) + '</button></td>' +
+      '<td><span class="severity-tag ' + esc(b.severity) + '">' +
+      esc(SEVERITY_TEXT[b.severity] || b.severity) + '</span></td>' +
+      '<td>' + esc(PROBABILITY_TEXT[b.probability || ''] || '未标注') +
+      (b.probability_detail ? '<div class="mono">' + esc(b.probability_detail) + '</div>' : '') +
+      '</td>' +
+      '<td><span class="status-tag bug-state ' + esc(b.state) + '">' +
+      esc(BUG_STATE_TEXT[b.state] || b.state) + '</span></td>' +
+      '<td>' + regBadge(b.regression) + '</td>' +
+      '<td>' + esc(b.case_no_snapshot || (b.case_id ? '#' + b.case_id : '—')) +
+      '<div class="mono">' + esc(b.case_title_snapshot || '') + '</div></td>' +
+      '<td>' + esc(b.version_name || '—') + '</td>' +
+      '<td>' + esc(b.reporter_name || '—') + '</td>' +
+      '<td class="mono">' + fmtTime(b.created_at) + '</td>' +
+      '<td><button class="op-link" data-bug="' + b.id + '">详情</button></td>' +
+      '</tr>');
+    $('bug-rows').innerHTML = rows.length ? rows.join('')
+      : '<tr class="empty-row"><td colspan="11">' +
+        (state.bugFilters.run_id ? '这条执行记录没有关联缺陷' : '没有符合条件的缺陷') +
+        '</td></tr>';
+    const pages = Math.max(1, Math.ceil(state.bugTotal / 50));
+    $('bug-page-info').textContent = '第 ' + state.bugPage + ' / ' + pages + ' 页';
+    $('bug-meta').textContent = '共 ' + state.bugTotal + ' 条' +
+      (state.bugFilters.run_id ? ' · 已按执行记录过滤' : '');
+  }
+
+  async function openBug(bugId) {
+    const data = await api('/api/test/bugs/' + bugId);
+    state.bugDetail = data.bug;
+    state.bugRegression = data.regression || {};
+    $('bug-modal-title').textContent = '缺陷 ' + (data.bug.bug_no || ('#' + bugId));
+    $('bm-title').value = data.bug.title || '';
+    $('bm-severity').value = data.bug.severity || 'major';
+    $('bm-probability').value = data.bug.probability || '';
+    $('bm-probability-detail').value = data.bug.probability_detail || '';
+    $('bm-environment').value = data.bug.environment || '';
+    $('bm-description').value = data.bug.description || '';
+    $('bm-resolution').value = data.bug.resolution || '';
+    $('bm-comment').value = '';
+    $('bm-assignee').innerHTML = ['<option value="0">未指定</option>'].concat(
+      state.persons.map((p) => '<option value="' + p.id + '">' + esc(p.name) + '</option>')
+    ).join('');
+    $('bm-assignee').value = String(data.bug.assignee_person_id || 0);
+    const run = data.run;
+    $('bm-meta').textContent = [
+      '编号 ' + (data.bug.bug_no || ('#' + data.bug.id)),
+      '来源 ' + (data.bug.source === 'run' ? '执行端提交' : '手工新建'),
+      '用例 ' + (data.bug.case_no_snapshot || (data.bug.case_id ? '#' + data.bug.case_id : '—')) +
+        (data.bug.case_title_snapshot ? ' ' + data.bug.case_title_snapshot : ''),
+      '版本 ' + (data.bug.version_name || (run && run.version_name) || '—'),
+      '提交人 ' + (data.bug.reporter_name || '—'),
+      run ? ('执行记录 ' + run.id + ' · ' + (STATUS_TEXT[run.status] || run.status))
+        : '无关联执行记录',
+    ].join(' · ');
+    const box = $('bm-run-box');
+    box.hidden = !run;
+    if (run) {
+      $('bm-run-meta').textContent = [
+        '执行人 ' + (run.person_name || ('#' + (run.person_id || '—'))),
+        '录像 ' + (VIDEO_TEXT[run.video_state] || run.video_state),
+        '日志 ' + (LOG_STATE_TEXT[run.log_state] || run.log_state) +
+          (run.log_segments ? ' · ' + run.log_segments + ' 段' : ''),
+        '备注 ' + (run.note || '—'),
+      ].join(' · ');
+      const links = [];
+      if (run.replay) {
+        links.push('<a class="op-link" href="' + esc(run.replay) +
+          '" target="_blank">看板回放</a>');
+      }
+      links.push('<button class="op-link" data-log-run="' + esc(run.id) +
+        '">运行日志</button>');
+      if (run.video) {
+        links.push('<a class="op-link" href="' + esc(run.video) +
+          '" target="_blank">录像</a>');
+      }
+      $('bm-run-links').innerHTML = links.join(' ');
+    } else {
+      $('bm-run-links').innerHTML = '';
+    }
+    $('bm-events').innerHTML = (data.events || []).map((ev) =>
+      '<li><b>' + esc(BUG_STATE_TEXT[ev.to_state] || ev.to_state) + '</b> ' +
+      esc(ev.comment || '') + '<div class="ev-meta">' +
+      esc(ev.actor_name || '系统') + ' · ' + fmtTime(ev.created_at) + '</div></li>')
+      .join('') || '<li class="dim">暂无流转记录</li>';
+    const canMove = state.permissions && state.permissions.manage_bugs_state;
+    const actions = canMove ? (BUG_NEXT[data.bug.state] || []).map((pair) =>
+      '<button class="btn" data-bug-state="' + pair[0] + '">' + esc(pair[1]) + '</button>')
+      .join('') : '<span class="hint">只有测试负责人可以修改缺陷状态</span>';
+    $('bm-actions').innerHTML = actions;
+    renderBugRegression(data);
+    $('bug-modal').hidden = false;
+  }
+
+  // 缺陷详情里的「回归」区块：分配 / 改派 / 取消，仅 admin/lead 可操作。
+  function renderBugRegression(data) {
+    const reg = data.regression || { state: 'none' };
+    const st = reg.state || 'none';
+    const bits = ['状态 ' + (REG_STATE_TEXT[st] || st)];
+    if (reg.person_name) bits.push('回归人 ' + reg.person_name);
+    if (reg.station_name) bits.push('工位 ' + reg.station_name);
+    if (reg.assignment_id) bits.push('任务 #' + reg.assignment_id);
+    $('bm-regression-meta').textContent = bits.join(' · ');
+    const personSel = $('bm-regression-person');
+    personSel.innerHTML = state.persons.map((p) =>
+      '<option value="' + p.id + '">' + esc(p.name) + '</option>').join('');
+    const defaultPerson = reg.person_id || data.bug.reporter_person_id ||
+      (state.persons[0] || {}).id || 0;
+    if (defaultPerson) personSel.value = String(defaultPerson);
+    const canAssign = canAssignRegression();
+    const assignable = data.bug.state === 'fixing' || data.bug.state === 'verifying';
+    const form = $('bm-regression-form');
+    form.hidden = !canAssign;
+    const actions = [];
+    if (canAssign && assignable) {
+      actions.push('<button class="btn primary" data-bug-reg="assign">' +
+        (st === 'todo' || st === 'doing' ? '改派回归' : '分配回归') + '</button>');
+      if (reg.assignment_id) {
+        actions.push('<button class="btn" data-bug-reg="cancel">取消回归</button>');
+      }
+    } else if (!assignable) {
+      actions.push('<span class="hint">只有「修复中 / 待验证」的缺陷可以分配回归</span>');
+    } else {
+      actions.push('<span class="hint">只有管理员 / 测试负责人可以分配回归</span>');
+    }
+    $('bm-regression-actions').innerHTML = actions.join(' ');
+    $('bm-regression-runs').innerHTML = (data.regression_runs || []).map((r) =>
+      '<li><b>' + esc(STATUS_TEXT[r.status] || r.status) + '</b> ' +
+      esc(r.person_name || '') + ' · ' + fmtTime(r.ended_at || r.started_at) +
+      (r.note ? '<div class="ev-meta">' + esc(r.note) + '</div>' : '') + '</li>').join('') ||
+      '<li class="dim">还没有回归执行记录</li>';
+  }
+
+  async function assignRegression() {
+    const bug = state.bugDetail;
+    if (!bug) return;
+    const personId = Number($('bm-regression-person').value) || 0;
+    if (!personId) { toast('请选择回归人', true); return; }
+    const cur = (state.bugRegression && state.bugRegression.state) || 'none';
+    const body = { person_id: personId };
+    // 已有进行中的回归时必须显式改派；不允许并行建第二条。
+    if (cur === 'todo' || cur === 'doing') body.reassign = true;
+    const data = await api('/api/test/bugs/' + bug.id + '/regression', {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    toast(data.moved && data.moved.length ? '已改派回归（旧任务已取消）' : '已分配回归');
+    const fresh = await api('/api/test/bugs/' + bug.id);
+    state.bugDetail = fresh.bug;
+    state.bugRegression = fresh.regression || {};
+    renderBugRegression(fresh);
+    await loadBugs();
+  }
+
+  async function cancelRegression() {
+    const bug = state.bugDetail;
+    if (!bug) return;
+    const reg = (state.bugRegression && state.bugRegression.assignment_id) || 0;
+    if (!reg) { toast('当前没有进行中的回归', true); return; }
+    await api('/api/test/assignments/' + reg, { method: 'DELETE' });
+    toast('已取消回归');
+    const fresh = await api('/api/test/bugs/' + bug.id);
+    state.bugDetail = fresh.bug;
+    state.bugRegression = fresh.regression || {};
+    renderBugRegression(fresh);
+    await loadBugs();
+  }
+
+  // ---- 回归任务列表（服务端） -------------------------------------------
+  function fillRegScope() {
+    const person = $('reg-person-filter');
+    if (!person) return;
+    const keepPv = person.value;
+    person.innerHTML = ['<option value="">全部负责人</option>'].concat(
+      state.persons.map((p) => '<option value="' + p.id + '">' + esc(p.name) + '</option>')
+    ).join('');
+    person.value = keepPv;
+    const project = $('reg-project');
+    const keepPr = project.value;
+    project.innerHTML = ['<option value="">全部项目</option>'].concat(
+      state.projects.map((p) => '<option value="' + p.id + '">' + esc(p.name) + '</option>')
+    ).join('');
+    project.value = keepPr;
+    const version = $('reg-version');
+    const keepV = version.value;
+    version.innerHTML = versionOptions(Number(project.value) || 0);
+    version.value = keepV;
+  }
+
+  async function loadRegressions() {
+    fillRegScope();
+    const params = new URLSearchParams();
+    params.set('page', String(state.regPage));
+    params.set('page_size', '50');
+    if ($('reg-state-filter').value) params.set('state', $('reg-state-filter').value);
+    if ($('reg-person-filter').value) params.set('person_id', $('reg-person-filter').value);
+    if ($('reg-project').value) params.set('project_id', $('reg-project').value);
+    if ($('reg-version').value) params.set('version_id', $('reg-version').value);
+    const data = await api('/api/test/regressions?' + params.toString());
+    state.regressions = data.regressions || [];
+    state.regTotal = data.total || 0;
+    const rows = state.regressions.map((r) => '<tr>' +
+      '<td class="mono">' + esc(r.bug_no || ('#' + r.bug_id)) + '</td>' +
+      '<td><button class="op-link bug-title" data-bug="' + r.bug_id + '">' +
+      esc(r.bug_title || '') + '</button></td>' +
+      '<td><span class="severity-tag ' + esc(r.bug_severity || 'major') + '">' +
+      esc(SEVERITY_TEXT[r.bug_severity] || r.bug_severity || '—') + '</span></td>' +
+      '<td><span class="status-tag bug-state ' + esc(r.bug_state) + '">' +
+      esc(BUG_STATE_TEXT[r.bug_state] || r.bug_state) + '</span></td>' +
+      '<td><span class="status-tag ' + (r.regression_state === 'todo' ? 'running' : '') + '">' +
+      esc(REG_STATE_TEXT[r.regression_state] || r.regression_state) + '</span></td>' +
+      '<td>' + esc(r.person_name || '—') + '</td>' +
+      '<td>' + esc(r.station_name || '—') + '</td>' +
+      '<td>' + esc(r.version_name || '—') + '</td>' +
+      '<td class="mono">' + (r.due_at ? fmtTime(r.due_at) : '—') + '</td>' +
+      '<td><button class="op-link" data-bug="' + r.bug_id + '">详情</button></td>' +
+      '</tr>');
+    $('reg-rows').innerHTML = rows.length ? rows.join('')
+      : '<tr class="empty-row"><td colspan="10">没有符合条件的回归任务</td></tr>';
+    const pages = Math.max(1, Math.ceil(state.regTotal / 50));
+    $('reg-page-info').textContent = '第 ' + state.regPage + ' / ' + pages + ' 页';
+    $('reg-meta').textContent = '共 ' + state.regTotal + ' 条';
+  }
+
+  async function saveBugDetail() {
+    const bug = state.bugDetail;
+    if (!bug) return;
+    const body = {
+      title: $('bm-title').value.trim(),
+      severity: $('bm-severity').value,
+      probability: $('bm-probability').value,
+      probability_detail: $('bm-probability-detail').value.trim(),
+      environment: $('bm-environment').value.trim(),
+      description: $('bm-description').value,
+      resolution: $('bm-resolution').value,
+      assignee_person_id: Number($('bm-assignee').value) || 0,
+    };
+    await api('/api/test/bugs/' + bug.id, { method: 'PUT', body: JSON.stringify(body) });
+    toast('缺陷已保存');
+    $('bug-modal').hidden = true;
+    await loadBugs();
+  }
+
+  async function moveBug(toState) {
+    const bug = state.bugDetail;
+    if (!bug) return;
+    await api('/api/test/bugs/' + bug.id + '/state', {
+      method: 'POST',
+      body: JSON.stringify({ state: toState, comment: $('bm-comment').value.trim(),
+                             resolution: $('bm-resolution').value.trim() }),
+    });
+    toast('状态已更新为「' + (BUG_STATE_TEXT[toState] || toState) + '」');
+    $('bug-modal').hidden = true;
+    await loadBugs();
+  }
+
+  // 从某次执行补录缺陷：把该次执行的已知环境写进「测试环境」，可再改。
+  function environmentFromRun(run) {
+    if (!run) return '';
+    const bits = [];
+    if (run.station) bits.push('工位：' + run.station);
+    if (run.device) bits.push('设备：' + run.device);
+    if (run.pkg) bits.push('包名：' + run.pkg);
+    if (run.version_name) bits.push('项目版本：' + run.version_name);
+    if (run.executor_version) bits.push('执行端：' + run.executor_version);
+    if (run.recorder && run.recorder.version) {
+      bits.push('录制端：' + run.recorder.version);
+    }
+    return bits.join('\n').slice(0, 500);
+  }
+
+  async function createBugManual(runId) {
+    fillBugScope();
+    const run = runId ? findRun(runId) : null;
+    state.bugNewRunId = runId || '';
+    $('bn-title').value = '';
+    $('bn-description').value = BUG_TEMPLATE;
+    $('bn-severity').value = 'major';
+    $('bn-probability').value = run ? '' : 'occasional';
+    $('bn-probability-detail').value = '';
+    $('bn-environment').value = environmentFromRun(run);
+    if (run && run.case && run.case.id) {
+      const opt = Array.from($('bn-case').options)
+        .find((o) => Number(o.value) === Number(run.case.id));
+      if (opt) $('bn-case').value = String(run.case.id);
+    }
+    $('bug-new-modal').hidden = false;
+  }
+
+  async function submitBugManual() {
+    const title = $('bn-title').value.trim();
+    if (!title) { toast('请填写缺陷标题', true); return; }
+    const caseId = Number($('bn-case').value) || 0;
+    await api('/api/test/bugs', {
+      method: 'POST',
+      body: JSON.stringify({ title: title, severity: $('bn-severity').value,
+                             probability: $('bn-probability').value,
+                             probability_detail: $('bn-probability-detail').value.trim(),
+                             environment: $('bn-environment').value.trim(),
+                             description: $('bn-description').value,
+                             case_id: caseId,
+                             run_id: state.bugNewRunId || '' }),
+    });
+    toast('缺陷已创建');
+    $('bug-new-modal').hidden = true;
+    state.bugPage = 1;
+    await loadBugs();
+  }
+
+  // ---------------------------------------------------------------------
+  // M5: statistics
+  // ---------------------------------------------------------------------
+  function kpiCard(label, value, extra, tone) {
+    return '<div class="kpi-card"><small>' + esc(label) + '</small>' +
+      '<strong class="' + (tone || '') + '">' + esc(value) + '</strong>' +
+      (extra ? '<em>' + esc(extra) + '</em>' : '') + '</div>';
+  }
+
+  function pct(value) {
+    if (value === null || value === undefined) return '—';
+    return (Number(value) * 100).toFixed(1) + '%';
+  }
+
+  async function loadStats() {
+    fillBugScope();
+    const params = new URLSearchParams();
+    if ($('stat-from').value) params.set('date_from', $('stat-from').value);
+    if ($('stat-to').value) params.set('date_to', $('stat-to').value);
+    if ($('stat-project').value) params.set('project_id', $('stat-project').value);
+    if ($('stat-version').value) params.set('version_id', $('stat-version').value);
+    const data = await api('/api/test/stats/summary?' + params.toString());
+    state.stats = data;
+    $('stat-cards').innerHTML = [
+      kpiCard('执行数', data.executed, '通过/失败/阻塞'),
+      kpiCard('通过', data.pass, '', 'good'),
+      kpiCard('失败', data.fail, '', 'bad'),
+      kpiCard('阻塞', data.blocked, '', 'warn'),
+      kpiCard('暂缓', data.deferred, '不计执行数', 'warn'),
+      kpiCard('通过率', pct(data.pass_rate), 'pass/(pass+fail)',
+              data.pass_rate >= 0.9 ? 'good' : ''),
+      kpiCard('完成率', pct(data.completion_rate),
+              data.assigned_cases == null ? '' :
+                (data.done_cases + '/' + data.assigned_cases + ' 用例')),
+      kpiCard('缺陷数', data.bugs, '', data.bugs ? 'bad' : ''),
+      kpiCard('缺陷密度', data.defect_density, '缺陷/执行'),
+    ].join('');
+    const cutoff = data.skip_cutoff ? new Date(data.skip_cutoff * 1000) : null;
+    $('stat-note').textContent =
+      '通过率 = 通过 /（通过 + 失败），阻塞与暂缓都不计入分母；' +
+      '执行数 = 通过 + 失败 + 阻塞 + 历史跳过。' +
+      (cutoff ? (' 跳过语义切点：' + fmtTime(data.skip_cutoff) +
+                 ' 之前的跳过仍算执行，之后的跳过是暂缓，回到待执行。') : '');
+    $('stat-meta').textContent = '统计完成 · ' + fmtTime(Date.now() / 1000);
+  }
+
+  // ---------------------------------------------------------------------
+  // M1: accounts
+  // ---------------------------------------------------------------------
+  async function loadAccounts() {
+    const data = await api('/api/auth/accounts');
+    state.accounts = data.accounts || [];
+    state.accountRoles = data.roles || [];
+    const roles = state.accountRoles.map((r) =>
+      '<option value="' + r.value + '">' + esc(r.label) + '</option>').join('');
+    const rows = state.accounts.map((a) => {
+      const roleSelect = '<select class="rebind-select" data-acct-role="' + a.id + '">' +
+        state.accountRoles.map((r) => '<option value="' + r.value + '"' +
+          (a.role === r.value ? ' selected' : '') + '>' + esc(r.label) + '</option>').join('') +
+        '</select>';
+      const ops = [
+        '<button class="op-link" data-acct-reset="' + a.id + '">重置密码</button>',
+        '<button class="op-link ' + (a.active ? 'danger' : '') + '" data-acct-active="' +
+          a.id + '" data-next="' + (a.active ? '0' : '1') + '">' +
+          (a.active ? '停用' : '启用') + '</button>',
+      ].join(' ');
+      return '<tr>' +
+        '<td class="mono">' + a.id + '</td>' +
+        '<td>' + esc(a.name || '') + '</td>' +
+        '<td class="mono">' + esc(a.code || '—') + '</td>' +
+        '<td class="mono">' + esc(a.username || '（未开号）') + '</td>' +
+        '<td>' + roleSelect + '</td>' +
+        '<td>' + (a.active ? '<span class="status-tag pass">启用</span>'
+                            : '<span class="status-tag expired">停用</span>') +
+          (a.must_change_password ? '<div class="mono">待改密</div>' : '') + '</td>' +
+        '<td class="mono">' + (a.last_login_at ? fmtTime(a.last_login_at) : '—') + '</td>' +
+        '<td>' + ops + '</td></tr>';
+    });
+    $('acct-rows').innerHTML = rows.length ? rows.join('')
+      : '<tr class="empty-row"><td colspan="8">还没有人员，先新增人员并开号</td></tr>';
+    $('acct-meta').textContent = '共 ' + state.accounts.length + ' 人 · 初始密码首次登录必须修改';
+  }
+
+  async function batchAccounts() {
+    const password = $('acct-batch-password').value;
+    if (password.length < 8) { toast('初始密码至少 8 位', true); return; }
+    $('acct-batch').disabled = true;
+    try {
+      const data = await api('/api/auth/accounts/batch', {
+        method: 'POST',
+        body: JSON.stringify({ password: password, role: $('acct-batch-role').value,
+                               must_change_password: true }),
+      });
+      const created = data.created || [];
+      $('acct-batch-meta').textContent = '新开 ' + created.length + ' 个账号' +
+        (data.skipped && data.skipped.length ? '，跳过 ' + data.skipped.length + ' 个' : '');
+      toast(created.length ? '已开通 ' + created.length + ' 个账号，初始密码：' + password
+                           : '没有需要开号的人员');
+      await loadAccounts();
+    } finally {
+      $('acct-batch').disabled = false;
+    }
+  }
+
+  async function createAccount() {
+    const name = $('acct-name').value.trim();
+    const username = $('acct-username').value.trim();
+    const password = $('acct-password').value;
+    if (!name || !username) { toast('请填写姓名和账号', true); return; }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$/.test(username)) {
+      toast('账号需为 3-32 位字母/数字/._-', true); return;
+    }
+    if (password.length < 8) { toast('初始密码至少 8 位', true); return; }
+    await api('/api/auth/accounts', {
+      method: 'POST',
+      body: JSON.stringify({ name: name, code: $('acct-code').value.trim(),
+                             username: username, password: password,
+                             role: $('acct-role').value,
+                             must_change_password: true }),
+    });
+    toast('已创建人员并开通账号');
+    $('acct-name').value = '';
+    $('acct-code').value = '';
+    $('acct-username').value = '';
+    await loadAccounts();
+    await loadBootstrap();
+  }
+
+  async function resetAccount(pid) {
+    const password = window.prompt('为该账号设置新的初始密码（至少 8 位）', 'Perfbox@2026');
+    if (!password) return;
+    if (password.length < 8) { toast('密码至少 8 位', true); return; }
+    await api('/api/auth/accounts/' + pid + '/reset', {
+      method: 'POST',
+      body: JSON.stringify({ password: password, role:
+        (state.accounts.find((a) => a.id === pid) || {}).role || 'tester',
+        must_change_password: true }),
+    });
+    toast('已重置为初始密码，下次登录需改密');
+    await loadAccounts();
+  }
+
+  async function setAccountRole(pid, role) {
+    await api('/api/auth/accounts/' + pid, {
+      method: 'PUT', body: JSON.stringify({ role: role }) });
+    toast('角色已更新');
+    await loadAccounts();
+  }
+
+  async function setAccountActive(pid, active) {
+    await api('/api/auth/accounts/' + pid, {
+      method: 'PUT', body: JSON.stringify({ active: !!active }) });
+    toast(active ? '账号已启用' : '账号已停用');
+    await loadAccounts();
+  }
+
+  function bindNewTabs() {
+    $('logout-btn').addEventListener('click', logout);
+    document.querySelectorAll('.tab[data-tab="bugs"]').forEach((tab) => {
+      tab.addEventListener('click', () => loadBugs().catch((e) => toast(e.message, true)));
+    });
+    document.querySelectorAll('.tab[data-tab="regressions"]').forEach((tab) => {
+      tab.addEventListener('click', () => loadRegressions()
+        .catch((e) => toast(e.message, true)));
+    });
+    $('reg-search').addEventListener('click', () => {
+      state.regPage = 1;
+      loadRegressions().catch((e) => toast(e.message, true));
+    });
+    $('reg-state-filter').addEventListener('change', () => {
+      state.regPage = 1;
+      loadRegressions().catch((e) => toast(e.message, true));
+    });
+    $('reg-person-filter').addEventListener('change', () => {
+      state.regPage = 1;
+      loadRegressions().catch((e) => toast(e.message, true));
+    });
+    $('reg-project').addEventListener('change', () => {
+      $('reg-version').innerHTML = versionOptions(Number($('reg-project').value) || 0);
+      state.regPage = 1;
+      loadRegressions().catch((e) => toast(e.message, true));
+    });
+    $('reg-version').addEventListener('change', () => {
+      state.regPage = 1;
+      loadRegressions().catch((e) => toast(e.message, true));
+    });
+    $('reg-prev').addEventListener('click', () => {
+      if (state.regPage > 1) { state.regPage -= 1; loadRegressions().catch((e) => toast(e.message, true)); }
+    });
+    $('reg-next').addEventListener('click', () => {
+      const pages = Math.max(1, Math.ceil(state.regTotal / 50));
+      if (state.regPage < pages) { state.regPage += 1; loadRegressions().catch((e) => toast(e.message, true)); }
+    });
+    $('reg-rows').addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-bug]');
+      if (hit) openBug(Number(hit.dataset.bug)).catch((e) => toast(e.message, true));
+    });
+    $('bug-regression-filter').addEventListener('change', () => {
+      state.bugPage = 1;
+      loadBugs().catch((e) => toast(e.message, true));
+    });
+    $('bm-regression-actions').addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-bug-reg]');
+      if (!hit) return;
+      if (hit.dataset.bugReg === 'assign') {
+        assignRegression().catch((e) => toast(e.message, true));
+      } else if (hit.dataset.bugReg === 'cancel') {
+        cancelRegression().catch((e) => toast(e.message, true));
+      }
+    });
+    document.querySelectorAll('.tab[data-tab="stats"]').forEach((tab) => {
+      tab.addEventListener('click', () => loadStats().catch((e) => toast(e.message, true)));
+    });
+    document.querySelectorAll('.tab[data-tab="accounts"]').forEach((tab) => {
+      tab.addEventListener('click', () => loadAccounts().catch((e) => toast(e.message, true)));
+    });
+    $('bug-search').addEventListener('click', () => {
+      state.bugPage = 1;
+      state.bugFilters = {};
+      loadBugs().catch((e) => toast(e.message, true));
+    });
+    $('bug-q').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') $('bug-search').click();
+    });
+    $('bug-project').addEventListener('change', () => {
+      $('bug-version').innerHTML = versionOptions(Number($('bug-project').value) || 0);
+      state.bugPage = 1;
+      loadBugs().catch((e) => toast(e.message, true));
+    });
+    $('bug-version').addEventListener('change', () => {
+      state.bugPage = 1;
+      loadBugs().catch((e) => toast(e.message, true));
+    });
+    $('bug-probability-filter').addEventListener('change', () => {
+      state.bugPage = 1;
+      loadBugs().catch((e) => toast(e.message, true));
+    });
+    $('bug-prev').addEventListener('click', () => {
+      if (state.bugPage > 1) { state.bugPage -= 1; loadBugs().catch((e) => toast(e.message, true)); }
+    });
+    $('bug-next').addEventListener('click', () => {
+      const pages = Math.max(1, Math.ceil(state.bugTotal / 50));
+      if (state.bugPage < pages) { state.bugPage += 1; loadBugs().catch((e) => toast(e.message, true)); }
+    });
+    $('bug-rows').addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-bug]');
+      if (hit) openBug(Number(hit.dataset.bug)).catch((e) => toast(e.message, true));
+    });
+    document.addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-run-bugs]');
+      if (!hit) return;
+      state.bugFilters = { run_id: hit.dataset.runBugs };
+      state.bugPage = 1;
+      const tab = document.querySelector('.tab[data-tab="bugs"]');
+      if (tab) tab.click();
+      loadBugs().catch((e) => toast(e.message, true));
+    });
+    document.addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-new-bug-run]');
+      if (!hit) return;
+      state.bugFilters = { run_id: hit.dataset.newBugRun };
+      state.bugPage = 1;
+      const tab = document.querySelector('.tab[data-tab="bugs"]');
+      if (tab) tab.click();
+      loadBugs().catch(() => {});
+      createBugManual(hit.dataset.newBugRun);
+    });
+    $('bm-close').addEventListener('click', () => { $('bug-modal').hidden = true; });
+    $('bm-save').addEventListener('click', () => saveBugDetail()
+      .catch((e) => toast(e.message, true)));
+    $('bm-actions').addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-bug-state]');
+      if (hit) moveBug(hit.dataset.bugState).catch((e) => toast(e.message, true));
+    });
+    $('bm-run-links').addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-log-run]');
+      if (hit) openLogs(hit.dataset.logRun);
+    });
+    $('bug-new').addEventListener('click', () => createBugManual(state.bugFilters.run_id || '')
+      .catch((e) => toast(e.message, true)));
+    $('bn-cancel').addEventListener('click', () => { $('bug-new-modal').hidden = true; });
+    $('bn-save').addEventListener('click', () => submitBugManual()
+      .catch((e) => toast(e.message, true)));
+    $('stat-query').addEventListener('click', () => loadStats()
+      .catch((e) => toast(e.message, true)));
+    $('stat-project').addEventListener('change', () => {
+      $('stat-version').innerHTML = versionOptions(Number($('stat-project').value) || 0);
+    });
+    $('acct-batch').addEventListener('click', () => batchAccounts()
+      .catch((e) => toast(e.message, true)));
+    $('acct-create').addEventListener('click', () => createAccount()
+      .catch((e) => toast(e.message, true)));
+    $('acct-rows').addEventListener('click', (ev) => {
+      const reset = ev.target.closest('[data-acct-reset]');
+      if (reset) { resetAccount(Number(reset.dataset.acctReset)).catch((e) => toast(e.message, true)); return; }
+      const toggle = ev.target.closest('[data-acct-active]');
+      if (toggle) {
+        setAccountActive(Number(toggle.dataset.acctActive),
+                         toggle.dataset.next === '1').catch((e) => toast(e.message, true));
+      }
+    });
+    $('acct-rows').addEventListener('change', (ev) => {
+      const sel = ev.target.closest('[data-acct-role]');
+      if (sel) setAccountRole(Number(sel.dataset.acctRole), sel.value)
+        .catch((e) => toast(e.message, true));
+    });
+  }
+
   async function init() {
-    $('nav-monitor').href = '/?token=' + encodeURIComponent(TOKEN);
+    $('nav-monitor').href = TOKEN ? ('/?token=' + encodeURIComponent(TOKEN)) : '/';
     bindTabs();
+    bindNewTabs();
     bindHome();
     bindCaseEvents();
     bindScopeTree();
@@ -3013,8 +4141,14 @@
     bindPersonEvents();
     bindStationEvents();
     try {
+      await loadMe();
       await loadBootstrap();
-      await Promise.all([loadHome(), loadCases(), loadResults()]);
+      const perms = state.permissions || { view_board: true, manage_cases: true };
+      const jobs = [loadResults()];
+      if (perms.view_board) jobs.push(loadHome());
+      if (perms.manage_cases) jobs.push(loadCases());
+      await Promise.all(jobs);
+      fillBugScope();
     } catch (err) {
       toast('加载失败：' + err.message, true);
       $('pill-text').textContent = '未连接';

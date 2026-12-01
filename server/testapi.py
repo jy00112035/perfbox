@@ -9,19 +9,28 @@ reached through handler.server.hub; stage 1 never starts a perf session, it
 only leaves the fields (runs.session_id / runs.pkg) for stage 3 to fill.
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import traceback
 import uuid
+import zipfile
 import caseimport
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
+
+from storage import (BLOCK_TYPES, BUG_PROBABILITIES, BUG_PROBABILITY_LABELS,
+                     BUG_SEVERITIES, BUG_STATES, BUG_STATE_LABELS)
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -35,6 +44,8 @@ APK_DIR = Path(os.environ.get("PERFBOX_APKS") or (ROOT / "apks"))
 # Run logs (stage 5, optional) live outside SQLite in their own directory with
 # their own quota; PERFBOX_LOGS keeps the selftest away from the real library.
 LOG_DIR = Path(os.environ.get("PERFBOX_LOGS") or (ROOT / "logs"))
+# 结果页「打包」产物；固定目录便于「打开文件夹」定位，环境变量给自测隔离用。
+EXPORTS = Path(os.environ.get("PERFBOX_EXPORTS") or (ROOT / "exports"))
 LOG_MAX_UPLOAD = 50 * 1024 * 1024   # --log-max-mb
 LOG_SEGMENT_SECONDS = 900           # 15-minute slices, agent-timed from log_start
 LOG_PART_TTL = 24 * 3600            # leftover *.part is a failed upload
@@ -68,6 +79,121 @@ APP_HEARTBEAT_PATH = "/api/test/stations/heartbeat"
 APP_STATION_HEADER = "X-PerfBox-Station"
 APP_DEVICE_HEADER = "X-PerfBox-Device"
 APP_PERSON_HEADER = "X-PerfBox-Person"
+
+# ---- accounts / sessions (M1) ---------------------------------------------
+# Simple bearer tokens, no cookies (design §4.3): the web page keeps the token
+# in sessionStorage, the App in SharedPreferences. Only the SHA-256 of a token
+# is stored, so a leaked DB cannot be replayed as a login.
+ROLES = ("admin", "lead", "tester")
+ROLE_LABELS = {"admin": "管理员", "lead": "测试负责人", "tester": "测试员"}
+SESSION_IDLE_SECONDS = 12 * 3600        # sliding idle timeout
+SESSION_ABSOLUTE_SECONDS = 30 * 86400   # hard cap regardless of activity
+PASSWORD_MIN_LENGTH = 8
+PASSWORD_MAX_LENGTH = 64
+LOGIN_MAX_FAILS = 5
+LOGIN_LOCK_SECONDS = 300
+PBKDF2_ITERATIONS = 240000
+# Routes reachable while the account still has to change its first password.
+MUST_CHANGE_ALLOWED = ("auth/me", "auth/password", "auth/logout")
+# New-domain routes the legacy shared token may never touch (design §4.5).
+LEGACY_DENY_PREFIXES = ("bugs", "stats", "regressions", "auth/")
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt,
+                                 PBKDF2_ITERATIONS)
+    return "pbkdf2_sha256$%d$%s$%s" % (
+        PBKDF2_ITERATIONS, base64.b64encode(salt).decode("ascii"),
+        base64.b64encode(digest).decode("ascii"))
+
+
+def verify_password(password, stored):
+    try:
+        algo, rounds, salt_b64, hash_b64 = str(stored or "").split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        salt = base64.b64decode(salt_b64)
+        expected = base64.b64decode(hash_b64)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt,
+                                     int(rounds))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def session_token_hash(token):
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+def password_problem(password):
+    """Return an error code for an unacceptable password, else ''."""
+    if len(password or "") < PASSWORD_MIN_LENGTH:
+        return "password_too_short"
+    if len(password or "") > PASSWORD_MAX_LENGTH:
+        return "password_too_long"
+    if password.strip() != password:
+        return "password_trim"
+    return ""
+
+
+def _bearer_token(handler):
+    raw = str(handler.headers.get("Authorization") or "").strip()
+    if raw.lower().startswith("bearer "):
+        return raw[7:].strip()
+    return ""
+
+
+def _client_ip(handler):
+    return str(handler.client_address[0] if handler.client_address else "")[:64]
+
+
+def _authenticate(handler, hub, query, allow_legacy=True):
+    """Resolve the caller: session bearer token first, shared token second.
+
+    Returns a principal dict or None. Session tokens are validated against the
+    persons row on every request, so disabling an account or changing its role
+    takes effect immediately; sessions created before the last password change
+    are rejected, which logs out every other device.
+    """
+    token = _bearer_token(handler)
+    if token:
+        token_hash = session_token_hash(token)
+        sess = hub.store.auth_session(token_hash)
+        if not sess or sess.get("revoked"):
+            return None
+        now = time.time()
+        if float(sess.get("expires_at") or 0) <= now or \
+                float(sess.get("absolute_expires_at") or 0) <= now:
+            return None
+        person = hub.store.get_person(int(sess["person_id"]))
+        if not person or not int(person.get("active") or 0):
+            return None
+        if float(sess.get("created_at") or 0) < float(person.get("password_updated_at") or 0):
+            return None
+        # Sliding renewal, capped by the absolute deadline.
+        expires = min(now + SESSION_IDLE_SECONDS,
+                      float(sess["absolute_expires_at"]))
+        if expires - float(sess.get("expires_at") or 0) > 60:
+            hub.store.touch_auth_session(token_hash, expires, now)
+        return {
+            "kind": "session", "legacy": False,
+            "person_id": int(person["id"]),
+            "name": person.get("name") or "",
+            "username": person.get("username") or "",
+            "role": person.get("role") if person.get("role") in ROLES else "tester",
+            "must_change": bool(person.get("must_change_password")),
+            "session_hash": token_hash,
+            "expires_at": expires,
+        }
+    if allow_legacy and _q(query, "token") == hub.token:
+        pid = _person_id_from_request(handler, hub, query) or 0
+        return {
+            "kind": "legacy", "legacy": True, "person_id": pid,
+            "name": "", "username": "", "role": "tester",
+            "must_change": False, "session_hash": "", "expires_at": 0,
+        }
+    return None
 
 
 class ApiError(Exception):
@@ -356,8 +482,512 @@ def _error(handler, status, code, message=""):
     handler._json({"error": code, "message": message or code}, status)
 
 
+def _bug_filters(hub, query):
+    state = _q(query, "state", "")
+    if state and state not in BUG_STATES:
+        raise ApiError(400, "state_invalid")
+    severity = _q(query, "severity", "")
+    if severity and severity not in BUG_SEVERITIES:
+        raise ApiError(400, "severity_invalid")
+    probability = _q(query, "probability", "")
+    if probability and probability not in BUG_PROBABILITIES:
+        raise ApiError(400, "probability_invalid")
+    page = _int_field(_q(query, "page", "1"), "page", 1)
+    size = _int_field(_q(query, "page_size", "50"), "page_size", 1, 200)
+    regression = _q(query, "regression", "")
+    if regression and regression not in ("unassigned", "todo", "doing",
+                                         "passed", "failed"):
+        raise ApiError(400, "regression_state_invalid")
+    return {
+        "state": state, "severity": severity, "probability": probability,
+        "project_id": _int_field(_q(query, "project_id", "") or 0, "project_id", 0),
+        "version_id": _int_field(_q(query, "version_id", "") or 0, "version_id", 0),
+        "case_id": _int_field(_q(query, "case_id", "") or 0, "case_id", 0),
+        "run_id": _q(query, "run_id", "")[:64],
+        "assignee_person_id": _int_field(_q(query, "assignee_person_id", "") or 0,
+                                        "assignee_person_id", 0),
+        "reporter_person_id": _int_field(_q(query, "reporter_person_id", "") or 0,
+                                         "reporter_person_id", 0),
+        "source": _q(query, "source", ""),
+        "regression": regression,
+        "q": _q(query, "q", "").strip()[:100],
+        "limit": size, "offset": (page - 1) * size,
+        "page": page, "page_size": size,
+    }
+
+
+def _probability_options():
+    return [{"value": v, "label": BUG_PROBABILITY_LABELS[v]}
+            for v in BUG_PROBABILITIES]
+
+
+def _bug_probability(value, default=""):
+    """出现概率白名单。空串=未标注；非法值按现有风格返回 400。"""
+    prob = _text(value, 16)
+    if prob and prob not in BUG_PROBABILITIES:
+        raise ApiError(400, "probability_invalid",
+                       "probability must be one of %s"
+                       % "/".join(BUG_PROBABILITIES))
+    return prob or default
+
+
+def _run_environment(hub, run):
+    """用一次执行已有信息拼出可编辑的测试环境文本。
+
+    服务端只保存了工位、设备标识、包名、项目版本与执行/录制端版本；
+    Android 机型与系统版本从未上报，这里不臆造。
+    """
+    bits = []
+    station_id = int(run.get("station_id") or 0)
+    if station_id:
+        station = hub.store.get_station(station_id) or {}
+        if station.get("name"):
+            bits.append("工位：" + station["name"])
+    if run.get("device"):
+        bits.append("设备：" + str(run["device"]))
+    if run.get("pkg"):
+        bits.append("包名：" + str(run["pkg"]))
+    version_id = int(run.get("version_id") or 0)
+    if version_id:
+        version = hub.store.get_version(version_id) or {}
+        if version.get("name"):
+            bits.append("项目版本：" + version["name"])
+    if run.get("executor_version"):
+        bits.append("执行端：" + str(run["executor_version"]))
+    if run.get("recorder_version"):
+        bits.append("录制端：" + str(run["recorder_version"]))
+    return "\n".join(bits)[:500]
+
+
+def _bugs(handler, hub, query):
+    principal = handler._perfbox_principal
+    filters = _bug_filters(hub, query)
+    page, size = filters.pop("page"), filters.pop("page_size")
+    if principal and not principal.get("legacy") and principal["role"] == "tester":
+        filters["person_id"] = int(principal["person_id"] or 0)
+    rows, total = hub.store.list_bugs(**filters)
+    for row in rows:
+        row["regression"] = _regression_summary(hub, row["id"])
+    handler._json({"bugs": rows, "total": total, "page": page,
+                   "page_size": size, "states": [
+                       {"value": s, "label": BUG_STATE_LABELS[s]} for s in BUG_STATES],
+                   "severities": list(BUG_SEVERITIES),
+                   "probabilities": _probability_options()})
+
+
+def _bug_detail(handler, hub, bug_id):
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found")
+    principal = handler._perfbox_principal
+    _bug_visible(handler, hub, bug)
+    run = hub.store.get_run(bug["run_id"]) if bug.get("run_id") else {}
+    if not bug.get("reporter_name"):
+        reporter = hub.store.get_person(int(bug.get("reporter_person_id") or 0)) or {}
+        bug["reporter_name"] = reporter.get("name") or ""
+    if not bug.get("version_name") and bug.get("version_id"):
+        bug_version = hub.store.get_version(int(bug["version_id"])) or {}
+        bug["version_name"] = bug_version.get("name") or ""
+    if run:
+        person = hub.store.get_person(int(run.get("person_id") or 0)) or {}
+        version = hub.store.get_version(int(run.get("version_id") or 0)) or {}
+        run_view = {
+            "id": run["id"], "status": run.get("status"),
+            "case_id": run.get("case_id"),
+            "person_id": run.get("person_id"),
+            "person_name": person.get("name") or "",
+            "version_name": version.get("name") or "",
+            "note": run.get("note") or "",
+            "ended_at": run.get("ended_at"),
+            "video": (("/api/test/video/" + run["video"])
+                      if run.get("video") else ""),
+            "video_state": run.get("video_state") or "none",
+            "log_state": run.get("log_state") or "none",
+            "log_segments": int(run.get("log_segments") or 0),
+            "log_bytes": int(run.get("log_bytes") or 0),
+            "replay": (("/?token=%s#session=%s" % (hub.token, run["session_id"]))
+                       if run.get("session_id") else ""),
+        }
+    else:
+        run_view = None
+    state, active = _regression_state(hub, bug_id)
+    handler._json({"bug": bug, "events": hub.store.bug_events(bug_id),
+                   "run": run_view,
+                   "regression": _regression_summary(hub, bug_id, state, active),
+                   "regression_runs": hub.store.regression_runs(bug_id),
+                   "states": [{"value": s, "label": BUG_STATE_LABELS[s]}
+                              for s in BUG_STATES],
+                   "severities": list(BUG_SEVERITIES),
+                   "probabilities": _probability_options()})
+
+
+def _create_bug(handler, hub):
+    principal = handler._perfbox_principal
+    body = _json_body(handler)
+    title = _text(body.get("title"), 200)
+    if not title:
+        raise ApiError(400, "title_required", "缺陷标题必填")
+    severity = _text(body.get("severity"), 16) or "major"
+    if severity not in BUG_SEVERITIES:
+        raise ApiError(400, "severity_invalid")
+    case_id = _int_field(body.get("case_id") or 0, "case_id", 0)
+    fields = {
+        "title": title,
+        "description": str(body.get("description") or "")[:8000],
+        "severity": severity,
+        "source": "manual",
+        "case_id": case_id,
+        "run_id": _text(body.get("run_id"), 64),
+        "assignee_person_id": _int_field(body.get("assignee_person_id") or 0,
+                                         "assignee_person_id", 0),
+        "probability": _bug_probability(body.get("probability")),
+        "probability_detail": _text(body.get("probability_detail"), 200),
+        "environment": _text(body.get("environment"), 500),
+        "reporter_person_id": (int(principal["person_id"] or 0)
+                               if principal else 0),
+    }
+    if not fields["environment"] and fields["run_id"]:
+        run = hub.store.get_run(fields["run_id"])
+        if run:
+            fields["environment"] = _run_environment(hub, run)
+    if case_id:
+        case = hub.store.get_case(case_id)
+        if not case:
+            raise ApiError(404, "case_not_found")
+        fields.update({
+            "version_id": int(case.get("version_id") or 0),
+            "project_id": int(case.get("project_id") or 0),
+            "case_no_snapshot": case.get("case_no") or "",
+            "case_title_snapshot": case.get("title") or "",
+            "module_snapshot": " / ".join(
+                [x for x in (case.get("module_l1"), case.get("module_l2"),
+                             case.get("module_l3")) if x]),
+        })
+    if fields["run_id"]:
+        run = hub.store.get_run(fields["run_id"])
+        if not run:
+            raise ApiError(404, "run_not_found")
+    bug = hub.store.create_bug(fields, actor_person_id=int(
+        principal["person_id"] or 0) if principal else 0)
+    handler._json({"ok": True, "bug": bug}, 201)
+
+
+def _update_bug(handler, hub, bug_id):
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found")
+    body = _json_body(handler)
+    fields = {}
+    if "title" in body:
+        title = _text(body["title"], 200)
+        if not title:
+            raise ApiError(400, "title_required")
+        fields["title"] = title
+    if "description" in body:
+        fields["description"] = str(body["description"] or "")[:8000]
+    if "severity" in body:
+        severity = _text(body["severity"], 16)
+        if severity not in BUG_SEVERITIES:
+            raise ApiError(400, "severity_invalid")
+        fields["severity"] = severity
+    if "assignee_person_id" in body:
+        pid = _int_field(body["assignee_person_id"] or 0, "assignee_person_id", 0)
+        if pid and not hub.store.get_person(pid):
+            raise ApiError(404, "person_not_found")
+        fields["assignee_person_id"] = pid
+    if "resolution" in body:
+        fields["resolution"] = str(body["resolution"] or "")[:2000]
+    if "probability" in body:
+        fields["probability"] = _bug_probability(body["probability"])
+    if "probability_detail" in body:
+        fields["probability_detail"] = _text(body["probability_detail"], 200)
+    if "environment" in body:
+        fields["environment"] = _text(body["environment"], 500)
+    if fields:
+        hub.store.update_bug(bug_id, fields)
+    handler._json({"ok": True, "bug": hub.store.get_bug(bug_id)})
+
+
+def _bug_state(handler, hub, bug_id):
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found")
+    body = _json_body(handler)
+    to_state = _text(body.get("state"), 20)
+    if to_state not in BUG_STATES:
+        raise ApiError(400, "state_invalid")
+    allowed = {
+        "pending": ("confirmed", "rejected"),
+        "confirmed": ("fixing", "rejected"),
+        "fixing": ("verifying", "rejected"),
+        "verifying": ("closed", "fixing"),
+        "closed": ("confirmed",),
+        "rejected": ("pending",),
+    }
+    current = bug.get("state") or "pending"
+    if to_state != current and to_state not in allowed.get(current, ()):
+        raise ApiError(409, "state_transition_invalid",
+                       "不能从「%s」直接改为「%s」"
+                       % (BUG_STATE_LABELS.get(current, current),
+                          BUG_STATE_LABELS.get(to_state, to_state)))
+    principal = handler._perfbox_principal
+    comment = str(body.get("comment") or "")[:2000]
+    resolution = str(body.get("resolution") or "")[:2000]
+    if resolution:
+        hub.store.update_bug(bug_id, {"resolution": resolution})
+    result = hub.store.change_bug_state(
+        bug_id, to_state, int(principal["person_id"] or 0) if principal else 0,
+        comment)
+    handler._json({"ok": True, "duplicate": bool(result.get("duplicate")),
+                   "bug": result.get("bug") or hub.store.get_bug(bug_id)})
+
+
+def _delete_bug(handler, hub, bug_id):
+    if not hub.store.get_bug(bug_id):
+        raise ApiError(404, "bug_not_found")
+    with hub.store.lock:
+        hub.store.db.execute("UPDATE bugs SET deleted_at=?, updated_at=? WHERE id=?",
+                             (time.time(), time.time(), bug_id))
+        hub.store.db.commit()
+    handler._json({"ok": True, "id": bug_id})
+
+
+# ---- defect regression (P1) ------------------------------------------------
+REGRESSION_MIN_CLIENT = "0.3.16"
+
+
+def _client_version_tuple(text):
+    parts = re.findall(r"\d+", str(text or ""))
+    return tuple(int(p) for p in parts[:3]) or (0,)
+
+
+def _client_supports_regression(text):
+    """旧版执行端（低于首个支持回归的版本/未上报版本）不下发回归任务。"""
+    return _client_version_tuple(text) >= _client_version_tuple(REGRESSION_MIN_CLIENT)
+
+
+def _regression_state(hub, bug_id):
+    """none / todo / doing / passed / failed。"""
+    active = hub.store.active_regression(bug_id)
+    if active:
+        return ("todo" if int(active.get("state") or 0) == 0 else "doing"), active
+    event = hub.store.last_regression_event(bug_id)
+    if event:
+        return ("passed" if event.get("to_state") == "closed" else "failed"), {}
+    return "none", {}
+
+
+def _regression_summary(hub, bug_id, state=None, active=None):
+    state, active = (state, active) if state is not None else \
+        _regression_state(hub, bug_id)
+    return {
+        "state": state,
+        "assignment_id": int(active.get("id") or 0),
+        "id": int(active.get("id") or 0),
+        "person_id": int(active.get("person_id") or 0),
+        "person_name": active.get("person_name") or "",
+        "station_id": int(active.get("station_id") or 0),
+        "station_name": active.get("station_name") or "",
+        "due_at": active.get("due_at"),
+    }
+
+
+def _bug_visible(handler, hub, bug):
+    """tester 只能看自己提交/负责的缺陷，以及分配给自己回归的缺陷。"""
+    principal = handler._perfbox_principal
+    if principal and not principal.get("legacy") and principal["role"] == "tester":
+        pid = int(principal["person_id"] or 0)
+        if pid in (int(bug.get("reporter_person_id") or 0),
+                   int(bug.get("assignee_person_id") or 0)):
+            return
+        if hub.store.regression_assigned_to(int(bug["id"]), pid):
+            return
+        raise ApiError(403, "forbidden", "只能查看自己提交或负责的缺陷")
+
+
+def _bugs_mine(handler, hub, query):
+    principal = handler._perfbox_principal
+    pid = int((principal or {}).get("person_id") or 0)
+    if not pid:
+        raise ApiError(403, "person_required", "账号未绑定测试员")
+    state = _q(query, "state", "")
+    if state and state not in BUG_STATES:
+        raise ApiError(400, "state_invalid")
+    page = _int_field(_q(query, "page", "1"), "page", 1)
+    size = _int_field(_q(query, "page_size", "50"), "page_size", 1, 200)
+    project_id = _int_field(_q(query, "project_id", "") or 0, "project_id", 0)
+    version_id = _int_field(_q(query, "version_id", "") or 0, "version_id", 0)
+    module = _q(query, "module", "").strip()[:120]
+    rows, total = hub.store.list_bugs(
+        state=state, project_id=project_id, version_id=version_id,
+        module=module, reporter_person_id=pid,
+        limit=size, offset=(page - 1) * size)
+    for row in rows:
+        row["case"] = ({"id": int(row.get("case_id") or 0),
+                        "case_no": row.get("case_no_snapshot") or "",
+                        "title": row.get("case_title_snapshot") or ""}
+                       if int(row.get("case_id") or 0) else None)
+        row["regression"] = _regression_summary(hub, row["id"])
+        row["is_mine"] = True
+    handler._json({"bugs": rows, "total": total, "page": page, "page_size": size,
+                   "modules": hub.store.bug_modules(
+                       reporter_person_id=pid, project_id=project_id,
+                       version_id=version_id),
+                   "states": [{"value": s, "label": BUG_STATE_LABELS[s]}
+                              for s in BUG_STATES]})
+
+
+def _bug_regression(handler, hub, bug_id):
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found")
+    _bug_visible(handler, hub, bug)
+    state, active = _regression_state(hub, bug_id)
+    task = None
+    if active:
+        active["assignment_id"] = int(active.get("id") or 0)
+        task = active
+    handler._json({
+        "bug_id": int(bug["id"]),
+        "bug": bug,
+        "regression": _regression_summary(hub, bug_id, state, active),
+        "task": task,           # 契约：任务本体，标识统一用 assignment_id
+        "active": task,         # 兼容别名
+        "runs": hub.store.regression_runs(bug_id),
+        "history": [e for e in hub.store.bug_events(bug_id)
+                    if e.get("event_type") == "regression"],
+    })
+
+
+def _assign_regression(handler, hub, bug_id):
+    principal = handler._perfbox_principal
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found")
+    if bug.get("state") not in ("fixing", "verifying"):
+        raise ApiError(400, "bug_state_invalid",
+                       "只有「修复中 / 待验证」的缺陷可以分配回归")
+    body = _json_body(handler)
+    role = (principal or {}).get("role")
+    person_id = body.get("person_id")
+    if person_id in (None, ""):
+        # 甲方定：默认回归人 = 缺陷提交人。
+        person_id = int(bug.get("reporter_person_id") or 0)
+    else:
+        person_id = _int_field(person_id, "person_id", 1)
+    if not person_id:
+        raise ApiError(400, "person_required", "缺陷没有提交人，请指定回归人")
+    if role == "tester":
+        # 甲方定：测试员不能派活，也不能自行领取；只能做已派到自己名下的回归。
+        raise ApiError(403, "forbidden", "测试员不能分配回归任务")
+    # 不允许并行回归：已有 active 任务时，必须显式 reassign 才能改派。
+    if hub.store.active_regression(bug_id) and not body.get("reassign"):
+        raise ApiError(409, "regression_exists",
+                       "该缺陷已有进行中的回归任务，请改派或先取消")
+    person = hub.store.get_person(person_id)
+    if not person:
+        raise ApiError(404, "subject_not_found")
+    if not person.get("active"):
+        raise ApiError(400, "person_inactive")
+    station_id = _int_field(body.get("station_id") or 0, "station_id", 0)
+    if station_id and not hub.store.get_station(station_id):
+        raise ApiError(404, "station_not_found")
+    if not station_id:
+        # 没指定工位时兜底：缺陷来源 run 的工位 → 该人最近任务工位。
+        # 仍然兜不到就保留 0（下发时对本人放行，不按工位过滤）。
+        station_id = hub.store.default_regression_station(bug, person_id)
+    due_at = body.get("due_at")
+    due_at = float(due_at) if isinstance(due_at, (int, float)) else None
+    assignment, moved = hub.store.create_regression_task(
+        bug, person_id, station_id=station_id, due_at=due_at)
+    assignment["assignment_id"] = int(assignment.get("id") or 0)
+    handler._json({"ok": True, "assignment": assignment, "moved": moved,
+                   "bug": hub.store.get_bug(bug_id)}, 201)
+
+
+def _regression_result(handler, hub, bug_id):
+    principal = handler._perfbox_principal
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found")
+    body = _json_body(handler)
+    result = _text(body.get("result"), 16)
+    if result not in ("pass", "fail"):
+        raise ApiError(400, "result_invalid", "result must be pass or fail")
+    if bug.get("state") != "verifying":
+        raise ApiError(400, "bug_state_invalid",
+                       "只有「待验证」的缺陷可以回写回归结论")
+    assignment_id = _int_field(body.get("assignment_id") or 0, "assignment_id", 0)
+    assignment = hub.store.get_assignment(assignment_id) if assignment_id else {}
+    if not assignment or assignment.get("kind") != "regression" \
+            or int(assignment.get("bug_id") or 0) != int(bug["id"]):
+        raise ApiError(404, "assignment_not_found")
+    me = int((principal or {}).get("person_id") or 0)
+    role = (principal or {}).get("role")
+    if role == "tester" and int(assignment.get("person_id") or 0) != me:
+        raise ApiError(403, "forbidden", "这条回归不是分配给你的")
+    comment = str(body.get("comment") or "")[:2000]
+    if result == "fail" and not comment.strip():
+        raise ApiError(400, "comment_required", "回归不通过必须填写原因")
+    run_id = _text(body.get("run_id") or "", 64)
+    if run_id:
+        run = hub.store.get_run(run_id)
+        if not run or run.get("kind") != "regression" \
+                or int(run.get("assignment_id") or 0) != assignment_id:
+            raise ApiError(400, "run_not_regression")
+        # 关联的回归执行若还开着，随结论一起收尾，避免工位长期被占用。
+        if run.get("status") == "running":
+            hub.store.finish_run(run_id, "pass" if result == "pass" else "fail",
+                                 note=comment)
+    updated, event_id = hub.store.regression_result(
+        bug, assignment_id, result, comment, actor_person_id=me, run_id=run_id)
+    handler._json({"ok": True, "bug": updated, "event_id": event_id,
+                   "result": result})
+
+
+def _list_regressions(handler, hub, query):
+    state = _q(query, "state", "")
+    if state and state not in ("todo", "doing", "active", "cancelled"):
+        raise ApiError(400, "regression_state_invalid")
+    person_id = _q(query, "person_id", "")
+    person_id = _int_field(person_id, "person_id", 1) if person_id else 0
+    project_id = _int_field(_q(query, "project_id", "") or 0, "project_id", 0)
+    version_id = _int_field(_q(query, "version_id", "") or 0, "version_id", 0)
+    page = _int_field(_q(query, "page", "1"), "page", 1)
+    size = _int_field(_q(query, "page_size", "50"), "page_size", 1, 200)
+    rows, total = hub.store.list_regressions(
+        state=state, person_id=person_id, project_id=project_id,
+        version_id=version_id, limit=size, offset=(page - 1) * size)
+    for row in rows:
+        row["regression_state"] = ("todo" if int(row.get("state") or 0) == 0
+                                   else "doing" if int(row.get("state") or 0) == 1
+                                   else "cancelled")
+    handler._json({"regressions": rows, "total": total, "page": page,
+                   "page_size": size})
+
+
+def _stats_summary(handler, hub, query):
+    project_id = _int_field(_q(query, "project_id", "") or 0, "project_id", 0)
+    version_id = _int_field(_q(query, "version_id", "") or 0, "version_id", 0)
+    date_from = date_to = None
+    if _q(query, "date_from", ""):
+        date_from, _ = _day_range(_q(query, "date_from"))
+    if _q(query, "date_to", ""):
+        start, _ = _day_range(_q(query, "date_to"))
+        date_to = start + 86400
+    summary = hub.store.stats_summary(project_id, version_id, date_from, date_to)
+    summary["today"] = hub.store.today_counts(*_day_range(
+        time.strftime("%Y-%m-%d")))
+    summary["scope"] = {"project_id": project_id, "version_id": version_id,
+                        "date_from": _q(query, "date_from", ""),
+                        "date_to": _q(query, "date_to", "")}
+    handler._json(summary)
+
+
 def _serve_static(handler, path):
-    name = "test.html" if path == "/test.html" else "test.js"
+    name = path.lstrip("/")
+    if name not in ("test.html", "test.js", "login.html", "login.js"):
+        return _error(handler, 404, "not_found")
     ctype = ("text/html; charset=utf-8" if name.endswith(".html")
              else "application/javascript; charset=utf-8")
     try:
@@ -940,7 +1570,8 @@ def _home(handler, hub):
 def _list_persons(handler, hub, query):
     active = _q(query, "active", "")
     active = None if active == "" else active not in ("0", "false")
-    handler._json({"persons": hub.store.list_persons(active)})
+    handler._json({"persons": [_person_brief(p)
+                               for p in hub.store.list_persons(active)]})
 
 
 def _create_person(handler, hub):
@@ -952,7 +1583,7 @@ def _create_person(handler, hub):
         pid = hub.store.create_person(name, _text(body.get("code"), 60))
     except sqlite3.IntegrityError:
         raise ApiError(409, "person_exists", "name already used")
-    handler._json({"id": pid, "person": hub.store.get_person(pid)}, 201)
+    handler._json({"id": pid, "person": _person_brief(hub.store.get_person(pid))}, 201)
 
 
 def _list_stations(handler, hub):
@@ -1595,19 +2226,22 @@ def _log_part(hub, row):
 
 def _start_run(hub, case, person, station, assignment_id, version_id, pkg,
                exec_ver="", exec_code=0, rec_ver="", rec_code=0, rerun_of="",
-               recorder_uid="", recorder_name="", rec_reason=""):
+               recorder_uid="", recorder_name="", rec_reason="", kind="case"):
     """Create the run row, open its perf session and start the recorder.
 
     Shared by the first execution (POST /runs) and a rerun so both paths
     answer the exact same payload; rerun only adds rerun_of / attempt.
+    `kind='regression'` marks a defect regression run: it is excluded from
+    case statistics and from the "latest execution" of a case.
     """
+    case_id = int((case or {}).get("id") or 0)
     rid = new_run_id()
-    hub.store.create_run(rid, case["id"], person["id"], station["id"], station["device"],
+    hub.store.create_run(rid, case_id, person["id"], station["id"], station["device"],
                          assignment_id=assignment_id, pkg=pkg, version_id=version_id,
                          executor_version=exec_ver, executor_code=exec_code,
                          recorder_version=rec_ver, recorder_code=rec_code,
                          rerun_of=rerun_of, recorder_uid=recorder_uid,
-                         recorder_name=recorder_name)
+                         recorder_name=recorder_name, kind=kind)
     # Stage 3: a run owns a fresh perf session. The agent already understands
     # the server "session" frame, so no agent-side change is needed; the
     # session row carries case_run_id so results can join back to the run.
@@ -1625,10 +2259,11 @@ def _start_run(hub, case, person, station, assignment_id, version_id, pkg,
     # Stage 5: optional log capture. Empty --run-logcat-devices means this is a
     # no-op and exactly zero log_* frames are sent.
     log_state = maybe_start_log(hub, hub.store.get_run(rid) or run)
-    stat = hub.store.run_stats([case["id"]]).get(rid) or {}
+    stat = hub.store.run_stats([case_id]).get(rid) or {} if case_id else {}
     return {
         "run_id": rid,
-        "case": _case_out(case),
+        "kind": "regression" if kind == "regression" else "case",
+        "case": _case_out(case) if case else None,
         "person": {"id": person["id"], "name": person["name"]},
         "station": {"id": station["id"], "name": station["name"],
                     "device": station["device"]},
@@ -1655,10 +2290,37 @@ def _create_run(handler, hub):
     case_id = _int_field(body.get("case_id"), "case_id", 1)
     person_id = _int_field(body.get("person_id"), "person_id", 1)
     station_id = _int_field(body.get("station_id"), "station_id", 1)
-    case = hub.store.get_case(case_id)
-    if not case:
+    principal = getattr(handler, "_perfbox_principal", None)
+    if principal and principal["role"] == "tester" and not principal.get("legacy") \
+            and int(principal["person_id"] or 0) != person_id:
+        raise ApiError(403, "forbidden", "只能以自己的身份开始执行")
+    assignment_id = body.get("assignment_id")
+    assignment = {}
+    kind = "case"
+    if assignment_id not in (None, ""):
+        assignment_id = _int_field(assignment_id, "assignment_id", 1)
+        assignment = hub.store.get_assignment(assignment_id)
+        if not assignment:
+            raise ApiError(404, "assignment_not_found")
+        if assignment.get("kind") == "regression":
+            # 回归执行：用例以任务上的来源用例为准（手工缺陷可能为 0）。
+            kind = "regression"
+            case_id = int(assignment.get("case_id") or 0)
+            if int(assignment.get("person_id") or 0) != person_id:
+                raise ApiError(400, "assignment_mismatch")
+            if assignment["state"] == 2:
+                raise ApiError(400, "assignment_cancelled")
+        else:
+            if assignment["case_id"] != case_id or assignment["person_id"] != person_id:
+                raise ApiError(400, "assignment_mismatch")
+            if assignment["state"] == 2:
+                raise ApiError(400, "assignment_cancelled")
+    else:
+        assignment_id = None
+    case = hub.store.get_case(case_id) if case_id else {}
+    if case_id and not case:
         raise ApiError(404, "case_not_found")
-    if not case.get("enabled"):
+    if case and not case.get("enabled") and kind != "regression":
         raise ApiError(400, "case_disabled", "case is soft-deleted")
     person = hub.store.get_person(person_id)
     if not person:
@@ -1668,18 +2330,6 @@ def _create_run(handler, hub):
     station = hub.store.get_station(station_id)
     if not station:
         raise ApiError(404, "station_not_found")
-    assignment_id = body.get("assignment_id")
-    if assignment_id not in (None, ""):
-        assignment_id = _int_field(assignment_id, "assignment_id", 1)
-        assignment = hub.store.get_assignment(assignment_id)
-        if not assignment:
-            raise ApiError(404, "assignment_not_found")
-        if assignment["case_id"] != case_id or assignment["person_id"] != person_id:
-            raise ApiError(400, "assignment_mismatch")
-        if assignment["state"] == 2:
-            raise ApiError(400, "assignment_cancelled")
-    else:
-        assignment_id = None
     busy = hub.store.running_run_on_station(station_id)
     if busy:
         raise ApiError(409, "station_busy",
@@ -1699,7 +2349,7 @@ def _create_run(handler, hub):
         ver = hub.store.get_version(version_id)
         if not ver:
             raise ApiError(404, "version_not_found")
-        if ver["kind"] != "baseline" and int(case_id) not in set(
+        if ver["kind"] != "baseline" and case_id and int(case_id) not in set(
                 hub.store.case_ids_filtered(version_id)):
             raise ApiError(400, "case_not_in_version")
     rec_uid, rec_name, _rec_online, rec_reason = _resolve_recorder(
@@ -1707,20 +2357,25 @@ def _create_run(handler, hub):
     handler._json(_start_run(hub, case, person, station, assignment_id, version_id, pkg,
                              exec_ver, exec_code, rec_ver, rec_code,
                              recorder_uid=rec_uid, recorder_name=rec_name,
-                             rec_reason=rec_reason), 201)
+                             rec_reason=rec_reason, kind=kind), 201)
 
 
 def _rerun_assignment(handler, hub, aid):
-    """复测：对已跑完的分配再开一次 run，旧 run 原样保留。"""
+    """复测：对已跑完的分配再开一次 run，旧 run 原样保留。
+
+    回归任务复用这条路径新建「回归执行记录」：不要求有历史 run，
+    run.kind 记 regression，避免污染用例的最新执行。
+    """
     assignment = hub.store.get_assignment(aid)
     if not assignment:
         raise ApiError(404, "assignment_not_found")
     if assignment["state"] == 2:
         raise ApiError(400, "assignment_cancelled")
-    case = hub.store.get_case(assignment["case_id"])
-    if not case:
+    is_regression = assignment.get("kind") == "regression"
+    case = hub.store.get_case(assignment["case_id"]) if assignment["case_id"] else {}
+    if not is_regression and not case:
         raise ApiError(404, "case_not_found")
-    if not case.get("enabled"):
+    if case and not case.get("enabled") and not is_regression:
         raise ApiError(400, "case_disabled", "case is soft-deleted")
     person = hub.store.get_person(assignment["person_id"])
     if not person:
@@ -1730,11 +2385,18 @@ def _rerun_assignment(handler, hub, aid):
     if hub.store.running_run_for_assignment(aid):
         raise ApiError(409, "run_running", "assignment already has a running run")
     last = hub.store.last_assignment_run(aid)
-    if not last:
+    if not last and not is_regression:
         raise ApiError(400, "rerun_not_ready", "assignment has no finished run yet")
+    last = last or {}
     body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
-    station_id = _int_field(body.get("station_id") or last.get("station_id") or 0,
-                            "station_id", 1)
+    station_id = int(body.get("station_id") or last.get("station_id")
+                     or assignment.get("station_id") or 0)
+    if not station_id and is_regression:
+        # 回归任务可以没工位（station_id=0）；执行时退回该人最近用过的工位，
+        # 否则 App 不传工位会 400，导致无工位回归一直开不了采集。
+        station_id = hub.store.person_station_hint(person["id"])
+    if not station_id:
+        raise ApiError(400, "station_id_required", "请指定执行工位")
     station = hub.store.get_station(station_id)
     if not station:
         raise ApiError(404, "station_not_found")
@@ -1751,7 +2413,7 @@ def _rerun_assignment(handler, hub, aid):
         ver = hub.store.get_version(version_id)
         if not ver:
             raise ApiError(404, "version_not_found")
-        if ver["kind"] != "baseline" and int(case["id"]) not in set(
+        if ver["kind"] != "baseline" and case and int(case["id"]) not in set(
                 hub.store.case_ids_filtered(version_id)):
             raise ApiError(400, "case_not_in_version")
     exec_ver = _text(body.get("executor_version"), 32)
@@ -1760,11 +2422,14 @@ def _rerun_assignment(handler, hub, aid):
     rec_code = _int_field(body.get("recorder_code") or 0, "recorder_code", 0)
     rec_uid, rec_name, _rec_online, rec_reason = _resolve_recorder(
         hub, body, person, station)
-    out = _start_run(hub, case, person, station, aid, version_id, pkg,
-                     exec_ver, exec_code, rec_ver, rec_code, rerun_of=last["id"],
+    out = _start_run(hub, case or None, person, station, aid, version_id, pkg,
+                     exec_ver, exec_code, rec_ver, rec_code,
+                     rerun_of=last.get("id") or "",
                      recorder_uid=rec_uid, recorder_name=rec_name,
-                     rec_reason=rec_reason)
-    out["history_url"] = "/api/test/results/history?case_id=%d" % case["id"]
+                     rec_reason=rec_reason,
+                     kind="regression" if is_regression else "case")
+    if case:
+        out["history_url"] = "/api/test/results/history?case_id=%d" % case["id"]
     handler._json(out, 201)
 
 
@@ -1777,20 +2442,79 @@ def _run_result(handler, hub, run_id):
     if status not in RESULT_STATUSES:
         raise ApiError(400, "status_invalid", "status must be pass/fail/skip/blocked")
     note = str(body.get("note") or "")[:2000]
+    block_type = _text(body.get("block_type"), 40)
+    skip_reason = str(body.get("skip_reason") or "")[:1000]
+    client_version = _text(body.get("client_version"), 32)
+    bugs = body.get("bugs")
+    if bugs is None:
+        bugs = []
+    if not isinstance(bugs, list):
+        raise ApiError(400, "bugs_invalid", "bugs must be a JSON array")
+    # 已结单的 run 先按幂等/冲突应答，再校验本次提交内容：否则一条迟到的
+    # fail（缺缺陷）会被 400 bug_required 掩盖真实的 409 run_finished。
     if run["status"] != "running":
         if run["status"] == status:
             handler._json({"ok": True, "duplicate": True, "run_id": run_id,
-                           "expect_video": run["video_state"] == "pending"})
+                           "expect_video": run["video_state"] == "pending",
+                           "bugs": [{"id": b["id"], "bug_no": b["bug_no"]}
+                                    for b in hub.store.bugs_for_run(run_id)]})
             return
         raise ApiError(409, "run_finished",
                        "run already finished as %s" % run["status"])
+    # Fail hard-block (design §3.3): a fail must carry at least one defect.
+    if status == "fail":
+        if not bugs:
+            raise ApiError(400, "bug_required",
+                           "提交「失败」必须至少填写一条缺陷")
+        if len(bugs) > 20:
+            raise ApiError(400, "too_many_bugs", "一次最多提交 20 条缺陷")
+        cleaned = []
+        for idx, item in enumerate(bugs, 1):
+            if not isinstance(item, dict):
+                raise ApiError(400, "bug_invalid", "第 %d 条缺陷格式不正确" % idx)
+            title = _text(item.get("title"), 200)
+            if not title:
+                raise ApiError(400, "bug_title_required",
+                               "第 %d 条缺陷缺少标题" % idx)
+            severity = _text(item.get("severity"), 16) or "major"
+            if severity not in BUG_SEVERITIES:
+                severity = "major"
+            cleaned.append({
+                "title": title,
+                "description": str(item.get("description") or "")[:8000],
+                "severity": severity,
+                "client_uid": _text(item.get("client_uid"), 100),
+                "probability": _bug_probability(item.get("probability")),
+                "probability_detail": _text(item.get("probability_detail"), 200),
+                "environment": _text(item.get("environment"), 500),
+            })
+        # 「测试环境」留空时用该次执行已有信息补一份，App 不传也能直接看。
+        for item in cleaned:
+            if not item["environment"]:
+                item["environment"] = _run_environment(hub, run)
+        bugs = cleaned
+    elif bugs:
+        raise ApiError(400, "bugs_not_allowed",
+                       "只有「失败」可以携带缺陷")
+    if status == "blocked":
+        if block_type not in BLOCK_TYPES:
+            raise ApiError(400, "block_type_required",
+                           "请选择阻塞类型")
+        if not note.strip():
+            raise ApiError(400, "block_note_required",
+                           "阻塞必须填写说明")
     video_state = "pending" if status in ("pass", "fail") else "none"
-    ok = hub.store.finish_run(run_id, status, note, video_state)
-    if not ok:  # raced with another submit
+    outcome = hub.store.finish_run_with_bugs(
+        run_id, status, note, video_state, bugs=bugs, block_type=block_type,
+        skip_reason=skip_reason, client_version=client_version,
+        actor_person_id=int(run.get("person_id") or 0))
+    if not outcome.get("ok"):  # raced with another submit
         run = hub.store.get_run(run_id)
         if run["status"] == status:
             handler._json({"ok": True, "duplicate": True, "run_id": run_id,
-                           "expect_video": run["video_state"] == "pending"})
+                           "expect_video": run["video_state"] == "pending",
+                           "bugs": [{"id": b["id"], "bug_no": b["bug_no"]}
+                                    for b in hub.store.bugs_for_run(run_id)]})
             return
         raise ApiError(409, "run_finished")
     # Close the perf session opened at run start (stage 3) and tell the
@@ -1810,7 +2534,14 @@ def _run_result(handler, hub, run_id):
     handler._json({"ok": True, "duplicate": False, "run_id": run_id,
                    "status": status, "expect_video": video_state == "pending",
                    "recorder_online": recorder_online,
-                   "rec_state": hub.store.get_run(run_id)["rec_state"]})
+                   "rec_state": hub.store.get_run(run_id)["rec_state"],
+                   "bugs": [{"id": b["id"], "bug_no": b["bug_no"],
+                             "severity": b.get("severity"), "state": b.get("state")}
+                            for b in outcome.get("bugs") or []],
+                   "duplicates": outcome.get("duplicates", 0),
+                   # skip 是暂缓：分配回到待执行，客户端刷新任务列表即可。
+                   "assignment_state": (0 if status == "skip" else 1),
+                   "skip_deferred": status == "skip"})
 
 
 def _purge_run_artifacts(run_id):
@@ -1937,6 +2668,7 @@ def _result_row(hub, row, stats=None):
         duration = round(float(row["ended_at"]) - float(row["started_at"]), 1)
     out = {
         "run_id": row["id"],
+        "kind": row.get("kind") or "case",
         "case": {"id": row["case_id"], "case_no": row.get("case_no") or "",
                  "title": row.get("case_title") or "",
                  "suite": row.get("case_suite") or "",
@@ -1950,6 +2682,10 @@ def _result_row(hub, row, stats=None):
         "station_id": row["station_id"],
         "device": row.get("device") or "",
         "status": row["status"], "note": row.get("note") or "",
+        "block_type": row.get("block_type") or "",
+        "skip_reason": row.get("skip_reason") or "",
+        "client_version": row.get("client_version") or "",
+        "bug_count": int(row.get("bug_count") or 0),
         "started_at": row.get("started_at"), "ended_at": row.get("ended_at"),
         "duration_s": duration,
         "session": row.get("session_id") or "",
@@ -2042,6 +2778,11 @@ def _results(handler, hub, query):
         raise ApiError(400, "video_state_invalid")
     # latest 默认 1：同一用例 + 同一执行人只显示最新一次（不同人各一行）。
     latest = _q(query, "latest", "1") not in ("0", "false", "no")
+    # kind 默认只看用例执行；回归 run 只在 kind=regression/all 时出现，
+    # 避免回归覆盖同一用例的「最新一次」。
+    kind = _q(query, "kind", "")
+    if kind and kind not in ("case", "regression", "all"):
+        raise ApiError(400, "kind_invalid")
     page = _int_field(_q(query, "page", "1"), "page", 1)
     size = _int_field(_q(query, "page_size", "50"), "page_size", 1, 200)
     day_start = day_end = None
@@ -2062,11 +2803,14 @@ def _results(handler, hub, query):
         project_id=_int_field(project_id, "project_id", 0) if project_id else 0,
         station_id=_int_field(station_id, "station_id", 1) if station_id else 0,
         log_state=log_state or "", video_state=video_state or "",
-        latest=latest, q=q)
+        latest=latest, q=q, kind=kind or None)
     stats = hub.store.run_stats([r["case_id"] for r in rows])
+    counts = hub.store.bug_counts_by_run([r["id"] for r in rows])
+    for row in rows:
+        row["bug_count"] = counts.get(row["id"], 0)
     handler._json({"results": _attach_match([_result_row(hub, r, stats) for r in rows], q),
                    "total": total, "page": page, "page_size": size,
-                   "latest": latest, "q": q})
+                   "latest": latest, "kind": kind or "case", "q": q})
 
 
 def _results_history(handler, hub, query):
@@ -2090,6 +2834,9 @@ def _results_history(handler, hub, query):
         case_id=case_id, person_id=person_id, version_id=version_id,
         include_voided=include_voided, limit=size, offset=(page - 1) * size, q=q)
     stats = hub.store.run_stats([case_id])
+    counts = hub.store.bug_counts_by_run([r["id"] for r in rows])
+    for row in rows:
+        row["bug_count"] = counts.get(row["id"], 0)
     handler._json({"case": {"id": case_id, "case_no": case.get("case_no") or "",
                             "title": case.get("title") or ""},
                    "results": _attach_match([_result_row(hub, r, stats) for r in rows], q),
@@ -2169,21 +2916,44 @@ def _tasks(handler, hub, query):
     station_id = _int_field(station_id, "station_id", 1) if station_id else 0
     if not hub.store.get_person(person_id):
         raise ApiError(404, "person_not_found")
-    # 执行端只拿本工位的待办；同一用例只出现一次（新分配优先），
-    # 这样换工位后残留的旧待办不会在列表里重复出现。
-    todo, seen = [], set()
+    # 旧版执行端不认识 kind='regression'，会把回归卡当普通用例渲染，
+    # 因此按上报的 client_version 过滤：低于首个支持回归的版本不下发。
+    client_version = _q(query, "client_version", "")
+    allow_regression = _client_supports_regression(client_version)
+    # 执行端只拿本工位的待办；用例按 case_id 去重（新分配优先），
+    # 回归按 assignment 去重（同一用例可能有多条不同缺陷的回归）。
+    # 回归任务允许没工位（station_id=0）：那种任务下发给本人，不受工位过滤。
+    todo, seen_cases, seen_reg = [], set(), set()
     for a in hub.store.list_assignments(
-            person_id, 0, station_id=station_id if station_id else None):
-        if a["case_id"] in seen:
+            person_id, 0, station_id=station_id if station_id else None,
+            station_lenient=True):
+        if a.get("kind") == "regression":
+            if not allow_regression or int(a.get("bug_id") or 0) in seen_reg:
+                continue
+            seen_reg.add(int(a.get("bug_id") or 0))
+            bug = hub.store.get_bug(int(a.get("bug_id") or 0))
+            if not bug:
+                continue
+            a["bug_id"] = int(bug["id"])
+            ver = hub.store.get_version(int(bug.get("version_id") or 0))
+            bug["version_name"] = (ver or {}).get("name") or ""
+            a["bug"] = bug
+            a["case"] = _run_case(hub, a["case_id"])
+            a["regression"] = _regression_summary(hub, int(bug["id"]))
+            todo.append(a)
             continue
-        seen.add(a["case_id"])
+        if a["case_id"] in seen_cases:
+            continue
+        seen_cases.add(a["case_id"])
         a["case"] = _run_case(hub, a["case_id"])
         todo.append(a)
-    running, _ = hub.store.list_results(person_id=person_id, status="running", limit=20)
+    running, _ = hub.store.list_results(person_id=person_id, status="running",
+                                        limit=20, kind="all")
     running_out = []
     for r in running:
         run = hub.store.get_run(r["id"])
         running_out.append({"run_id": r["id"], "case": _run_case(hub, r["case_id"]),
+                            "kind": run.get("kind") or "case",
                             "station": r.get("station_name") or "",
                             "station_id": r["station_id"],
                             "started_at": r.get("started_at"),
@@ -2191,10 +2961,13 @@ def _tasks(handler, hub, query):
                             "session": run.get("session_id") or ""})
     start, end = _day_range(time.strftime("%Y-%m-%d"))
     handler._json({
-        "person": hub.store.get_person(person_id),
+        "person": _person_brief(hub.store.get_person(person_id)),
         "todo": todo,
         "running": running_out,
         "done_today": hub.store.count_finished_runs(person_id, start, end),
+        "regression_done_today": hub.store.count_regression_runs(person_id, start, end),
+        "client_version": client_version,
+        "regression_enabled": allow_regression,
         "server_time": time.time(),
         "station_id": station_id or None,
     })
@@ -2211,7 +2984,7 @@ def _bootstrap(handler, hub):
         row["recorder_online"] = hub.recorder_online(row["id"], row["device"])
         stations.append(row)
     handler._json({
-        "persons": hub.store.list_persons(True),
+        "persons": [_person_brief(p) for p in hub.store.list_persons(True)],
         "stations": stations,
         "devices": _device_rows(hub),
         "online_devices": _online_devices(hub),
@@ -2769,17 +3542,661 @@ def _drop_body(handler):
     handler._testapi_body_read = True
 
 
+def _replay_history(handler, hub, session_id):
+    """回放数据走 HTTP，便于结果页在前端渲染打包快照。"""
+    info = hub.store.session_info(session_id)
+    if not info:
+        raise ApiError(404, "session_not_found", "该回放会话不存在")
+    samples, events = hub.store.history(session_id)
+    handler._json({"session_id": session_id, "info": info,
+                   "samples": samples, "events": events})
+
+
+def _package_name(run, case):
+    raw = (case or {}).get("case_no") or ("case%s" % run["case_id"])
+    label = re.sub(r'[\\/:*?"<>|\s]+', "-", str(raw)).strip("-.")[:60] or "case"
+    ts = time.strftime("%Y%m%d-%H%M%S",
+                       time.localtime(float(run.get("started_at") or time.time())))
+    return "%s_run%s_%s.zip" % (label, run["id"], ts)
+
+
+def _package_file(run_id):
+    """同一个 run 只保留一个包：固定命名，重复打包覆盖更新。"""
+    if not EXPORTS.is_dir():
+        return None
+    hits = [p for p in EXPORTS.glob("*_run%s_*.zip" % run_id) if p.is_file()]
+    return max(hits, key=lambda p: p.stat().st_mtime) if hits else None
+
+
+def _package_run(handler, hub, run_id):
+    run = hub.store.get_run(run_id)
+    if not run:
+        raise ApiError(404, "run_not_found", "该执行记录不存在")
+    body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
+    shot = str(body.get("screenshot") or "").strip()
+    case = hub.store.get_case(run["case_id"]) or {}
+    person = hub.store.get_person(run["person_id"]) or {}
+    station = hub.store.get_station(run["station_id"]) or {}
+    EXPORTS.mkdir(parents=True, exist_ok=True)
+    name = _package_name(run, case)
+    final = EXPORTS / name
+    part = EXPORTS / (name + ".part")
+    added = {"logs": [], "video": [], "replay": False}
+    try:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
+            seg_meta = {}
+            try:
+                seg_meta = {int(r["seg"]): r for r in hub.store.get_log_segments(run_id)}
+            except Exception:  # noqa: BLE001 - 元数据缺失时只影响说明文字
+                seg_meta = {}
+            log_rows = []
+            for _seg, path, _st in _log_files(run_id):
+                zf.write(path, "logs/" + path.name)
+                added["logs"].append(path.name)
+                log_rows.append((_seg, path.name))
+            for _seg, path, _st in _run_group_files(run_id):
+                zf.write(path, "video/" + path.name)
+                added["video"].append(path.name)
+            if shot:
+                raw = shot.split(",", 1)[-1] if shot.startswith("data:") else shot
+                try:
+                    blob = base64.b64decode(raw, validate=True)
+                except Exception:
+                    blob = b""
+                if blob:
+                    zf.writestr("replay.png", blob)
+                    added["replay"] = True
+            if not (added["logs"] or added["video"] or added["replay"]):
+                raise ApiError(400, "nothing_to_package",
+                               "该执行没有日志、视频或回放截图可打包")
+            lines = [
+                "PerfBox 执行打包",
+                "用例：%s %s" % (case.get("case_no") or "", case.get("title") or ""),
+                "run：%s" % run_id,
+                "执行人：%s  工位：%s" % (person.get("name") or "",
+                                        station.get("name") or ""),
+                "设备：%s" % (run.get("device") or ""),
+                "日志：%d 个（口径：main/system/crash/events，目标进程 V~F 全留、系统关键 tag 留 W+，起点回溯 10 秒）"
+                % len(added["logs"]),
+                "日志保留：仅失败/阻塞/跳过保留，pass 结单即丢",
+                "视频：%d 段" % len(added["video"]),
+                "回放截图：%s" % ("有" if added["replay"] else "无"),
+                "CPU 占用率：cpu_app（应用进程，多核按单核 100% 计，可超过 100%）",
+                "内存占用率：PSS/设备总内存；该 run 未采到总内存时按 "
+                "PSS/(PSS+可用内存) 估算，截图里会标注“估算”",
+            ]
+            for _seg, _name in log_rows:
+                meta = seg_meta.get(_seg) or {}
+                lines.append("  · 日志段 %02d：%s ~ %s（%s 行）"
+                             % (_seg, meta.get("started_at") or "-",
+                                meta.get("ended_at") or "-",
+                                meta.get("lines") or "-"))
+            zf.writestr("README.txt", "\n".join(lines) + "\n")
+        os.replace(str(part), str(final))
+        # 用例编号改过时旧名字的包也算同一个 run：只留最新这一个。
+        for old in list(EXPORTS.glob("*_run%s_*.zip" % run_id)):
+            if old.name != name:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+    handler._json({"ok": True, "path": str(final), "name": name,
+                   "bytes": final.stat().st_size, "contents": added})
+
+
+def _reveal_package(handler, hub, run_id):
+    if os.name != "nt":
+        raise ApiError(400, "unsupported_platform", "打开文件夹仅支持 Windows 服务端")
+    if not hub.store.get_run(run_id):
+        raise ApiError(404, "run_not_found", "该执行记录不存在")
+    path = _package_file(run_id)
+    if not path:
+        raise ApiError(404, "not_packaged", "还没有打包，请先点「打包」")
+    try:
+        subprocess.Popen(["explorer", "/select,%s" % path])
+    except OSError as exc:
+        raise ApiError(500, "explorer_failed", "无法打开资源管理器：%s" % exc)
+    handler._json({"ok": True, "path": str(path), "message": "已在资源管理器中选中压缩包"})
+
+
+def _role_permissions(role):
+    """What the web UI may show for this role (design §5 matrix)."""
+    admin = role == "admin"
+    lead = role in ("admin", "lead")
+    return {
+        "role": role,
+        "manage_accounts": admin,
+        "manage_persons": admin,
+        "manage_stations": admin,
+        "manage_projects": admin,
+        "manage_versions": admin,
+        "manage_cases": lead,
+        "assign_tasks": lead,
+        "view_all_results": lead,
+        "view_board": lead,
+        "manage_bugs_state": lead,
+        "report_bug": True,
+        "execute": role in ("admin", "lead", "tester"),
+    }
+
+
+def _username_problem(username):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{2,31}", username or ""):
+        return "username_invalid"
+    return ""
+
+
+def _auto_username(store, person):
+    base = re.sub(r"[^a-z0-9._-]+", "",
+                  str(person.get("code") or "").strip().lower())[:24]
+    if len(base) < 3:
+        base = "p%d" % int(person["id"])
+    candidate, n = base, 2
+    while store.username_taken(candidate, int(person["id"])):
+        candidate = "%s%d" % (base[:28], n)
+        n += 1
+    return candidate
+
+
+def _person_public(person):
+    return {
+        "id": int(person["id"]),
+        "name": person.get("name") or "",
+        "code": person.get("code") or "",
+        "username": person.get("username") or "",
+        "role": person.get("role") if person.get("role") in ROLES else "tester",
+        "active": bool(person.get("active")),
+        "must_change_password": bool(person.get("must_change_password")),
+        "last_login_at": person.get("last_login_at") or 0,
+    }
+
+
+def _person_brief(person):
+    """共享 token 可见的人员视图：只给界面要用的标签，不带账号状态。
+
+    /api/test/* 用共享 token 就能访问，所以密码哈希、锁定计数、会话版本、
+    登录名/上次登录这类账号字段绝不能顺带返回；需要它们的地方走
+    _person_public（本人会话）或 Store.account_view（管理员）。
+    """
+    return {
+        "id": int(person["id"]),
+        "name": person.get("name") or "",
+        "code": person.get("code") or "",
+        "role": person.get("role") if person.get("role") in ROLES else "tester",
+        "active": bool(person.get("active")),
+    }
+
+
+def bootstrap_admin(store, username="admin", password="", person_name="管理员"):
+    """Create the first administrator (CLI `--init-admin`). Idempotent.
+
+    Returns {"created": bool, "username", "password"} where password is the
+    generated one and is only returned once. Safe to call on every start.
+    """
+    username = (username or "admin").strip()
+    problem = _username_problem(username)
+    if problem:
+        return {"created": False, "error": problem}
+    existing = store.person_by_username(username)
+    if existing:
+        return {"created": False, "username": username, "password": ""}
+    password = password or ("Pb-" + secrets.token_urlsafe(9))
+    problem = password_problem(password)
+    if problem:
+        return {"created": False, "error": problem}
+    pid = store.create_person(person_name, "admin")
+    store.set_account(int(pid), {
+        "username": username,
+        "password_hash": hash_password(password),
+        "role": "admin",
+        "must_change_password": 1,
+        "password_updated_at": time.time(),
+        "session_version": 1,
+    })
+    return {"created": True, "username": username, "password": password,
+            "person_id": int(pid)}
+
+
+def _login(handler, hub, query):
+    body = _json_body(handler)
+    username = _text(body.get("username"), 64)
+    password = str(body.get("password") or "")
+    client = _text(body.get("client"), 16) or "web"
+    if not username or not password:
+        raise ApiError(400, "credentials_required", "请输入账号和密码")
+    person = hub.store.person_by_username(username)
+    now = time.time()
+    # Same generic answer for unknown user and wrong password.
+    if not person:
+        raise ApiError(401, "invalid_credentials", "账号或密码不正确")
+    if not int(person.get("active") or 0):
+        raise ApiError(403, "account_disabled", "账号已停用，请联系管理员")
+    locked_until = float(person.get("locked_until") or 0)
+    if locked_until > now:
+        raise ApiError(423, "account_locked",
+                       "连续输错次数过多，请 %d 秒后再试" % int(locked_until - now))
+    if not verify_password(password, person.get("password_hash")):
+        hub.store.note_login_result(int(person["id"]), False, now)
+        fails = int(person.get("failed_logins") or 0) + 1
+        if fails >= LOGIN_MAX_FAILS:
+            with hub.store.lock:
+                hub.store.db.execute(
+                    "UPDATE persons SET locked_until=? WHERE id=?",
+                    (now + LOGIN_LOCK_SECONDS, int(person["id"])))
+                hub.store.db.commit()
+            raise ApiError(423, "account_locked",
+                           "连续输错次数过多，请 %d 秒后再试" % LOGIN_LOCK_SECONDS)
+        raise ApiError(401, "invalid_credentials", "账号或密码不正确")
+    hub.store.note_login_result(int(person["id"]), True, now)
+    token = secrets.token_urlsafe(32)
+    expires = now + SESSION_IDLE_SECONDS
+    absolute = now + SESSION_ABSOLUTE_SECONDS
+    hub.store.create_auth_session(
+        session_token_hash(token), int(person["id"]), expires, absolute,
+        client=client, user_agent=str(handler.headers.get("User-Agent") or ""),
+        ip=_client_ip(handler), now=now)
+    handler._json({
+        "ok": True, "token": token, "token_type": "Bearer",
+        "expires_at": expires, "absolute_expires_at": absolute,
+        "person": _person_public(person),
+        "role": person.get("role") if person.get("role") in ROLES else "tester",
+        "must_change_password": bool(person.get("must_change_password")),
+        "permissions": _role_permissions(
+            person.get("role") if person.get("role") in ROLES else "tester"),
+        "password_policy": {"min_length": PASSWORD_MIN_LENGTH,
+                            "max_length": PASSWORD_MAX_LENGTH},
+        "server_time": now,
+    })
+
+
+def _logout(handler, hub, principal):
+    if principal.get("session_hash"):
+        hub.store.revoke_auth_session(principal["session_hash"])
+    handler._json({"ok": True})
+
+
+def _me(handler, hub, principal):
+    person = hub.store.get_person(principal["person_id"]) if principal["person_id"] else {}
+    payload = {
+        "ok": True,
+        "authenticated": True,
+        "legacy": bool(principal.get("legacy")),
+        "role": principal["role"],
+        "person": _person_public(person) if person else None,
+        "must_change_password": bool(principal["must_change"]),
+        "permissions": _role_permissions(principal["role"]),
+        "session": {"expires_at": principal.get("expires_at") or 0},
+        "password_policy": {"min_length": PASSWORD_MIN_LENGTH,
+                            "max_length": PASSWORD_MAX_LENGTH},
+        "skip_cutoff": float(getattr(hub.store, "skip_cutoff", 0) or 0),
+    }
+    handler._json(payload)
+
+
+def _change_password(handler, hub, principal):
+    if principal.get("legacy") or not principal["person_id"]:
+        raise ApiError(403, "login_required", "请先登录再修改密码")
+    body = _json_body(handler)
+    old = str(body.get("old_password") or "")
+    new = str(body.get("new_password") or "")
+    person = hub.store.get_person(principal["person_id"])
+    if not person:
+        raise ApiError(404, "person_not_found")
+    if not verify_password(old, person.get("password_hash")):
+        raise ApiError(400, "old_password_invalid", "当前密码不正确")
+    problem = password_problem(new)
+    if problem:
+        raise ApiError(400, problem, {
+            "password_too_short": "密码至少 %d 位" % PASSWORD_MIN_LENGTH,
+            "password_too_long": "密码最多 %d 位" % PASSWORD_MAX_LENGTH,
+            "password_trim": "密码首尾不能有空格",
+        }.get(problem, problem))
+    if new == old:
+        raise ApiError(400, "password_unchanged", "新密码不能与当前密码相同")
+    now = time.time()
+    hub.store.set_account(int(person["id"]), {
+        "password_hash": hash_password(new),
+        "must_change_password": 0,
+        "password_updated_at": now,
+        "failed_logins": 0,
+        "locked_until": 0,
+    })
+    # Every other device is invalidated by password_updated_at; this device gets
+    # a fresh token so the user does not have to log in again.
+    hub.store.revoke_person_sessions(int(person["id"]))
+    token = secrets.token_urlsafe(32)
+    expires = now + SESSION_IDLE_SECONDS
+    hub.store.create_auth_session(
+        session_token_hash(token), int(person["id"]), expires,
+        now + SESSION_ABSOLUTE_SECONDS, client="web",
+        user_agent=str(handler.headers.get("User-Agent") or ""),
+        ip=_client_ip(handler), now=now)
+    fresh = hub.store.get_person(int(person["id"]))
+    handler._json({"ok": True, "token": token, "token_type": "Bearer",
+                   "expires_at": expires, "person": _person_public(fresh),
+                   "must_change_password": False,
+                   "permissions": _role_permissions(fresh.get("role"))})
+
+
+def _accounts(handler, hub, method, route, query):
+    """GET /api/auth/accounts, POST /accounts, POST /accounts/batch..."""
+    store = hub.store
+    if method in ("GET", "HEAD") and route == "accounts":
+        return handler._json({
+            "accounts": store.list_accounts(),
+            "roles": [{"value": r, "label": ROLE_LABELS[r]} for r in ROLES],
+            "password_policy": {"min_length": PASSWORD_MIN_LENGTH,
+                                "max_length": PASSWORD_MAX_LENGTH},
+        })
+    if method == "POST" and route == "accounts":
+        return _save_account(handler, hub)
+    if method == "POST" and route == "accounts/batch":
+        return _batch_accounts(handler, hub)
+    m = re.fullmatch(r"accounts/(\d+)", route)
+    if m and method == "PUT":
+        return _update_account(handler, hub, int(m.group(1)))
+    m = re.fullmatch(r"accounts/(\d+)/reset", route)
+    if m and method == "POST":
+        return _reset_account(handler, hub, int(m.group(1)))
+    return _error(handler, 404, "not_found")
+
+
+def _account_fields(body, require_password=True):
+    role = _text(body.get("role"), 10) or "tester"
+    if role not in ROLES:
+        raise ApiError(400, "role_invalid", "role must be admin/lead/tester")
+    password = str(body.get("password") or "")
+    if require_password or password:
+        problem = password_problem(password)
+        if problem:
+            raise ApiError(400, problem, "初始密码至少 %d 位且不含首尾空格"
+                           % PASSWORD_MIN_LENGTH)
+    return role, password, bool(body.get("must_change_password", True))
+
+
+def _save_account(handler, hub):
+    """Create a person (or attach a login to an existing one)."""
+    store = hub.store
+    body = _json_body(handler)
+    role, password, must_change = _account_fields(body)
+    username = _text(body.get("username"), 32)
+    problem = _username_problem(username)
+    if problem:
+        raise ApiError(400, problem, "账号需为 3-32 位字母/数字/._-，且以字母或数字开头")
+    pid = _int_field(body.get("person_id") or 0, "person_id", 0)
+    if pid:
+        person = store.get_person(pid)
+        if not person:
+            raise ApiError(404, "person_not_found")
+        if store.username_taken(username, pid):
+            raise ApiError(409, "username_taken", "账号已被占用")
+        if person.get("username") and person.get("username") != username:
+            raise ApiError(409, "account_exists", "该人员已有账号，请使用重置密码")
+    else:
+        name = _text(body.get("name"), 60)
+        if not name:
+            raise ApiError(400, "name_required")
+        if store.username_taken(username):
+            raise ApiError(409, "username_taken", "账号已被占用")
+        try:
+            pid = store.create_person(name, _text(body.get("code"), 60))
+        except sqlite3.IntegrityError:
+            raise ApiError(409, "person_exists", "同名人员已存在")
+    store.set_account(pid, {
+        "username": username,
+        "password_hash": hash_password(password),
+        "role": role,
+        "must_change_password": 1 if must_change else 0,
+        "password_updated_at": time.time(),
+        "failed_logins": 0,
+        "locked_until": 0,
+    })
+    store.revoke_person_sessions(pid)
+    handler._json({"ok": True, "account": store.account_view(store.get_person(pid))})
+
+
+def _batch_accounts(handler, hub):
+    """Batch-open accounts for existing persons with one shared password."""
+    store = hub.store
+    body = _json_body(handler)
+    role, password, must_change = _account_fields(body)
+    ids = body.get("person_ids")
+    if ids is None:
+        persons = [p for p in store.list_persons(True)
+                   if not p.get("username")]
+    else:
+        if not isinstance(ids, list):
+            raise ApiError(400, "person_ids_invalid")
+        persons = []
+        for raw in ids[:500]:
+            person = store.get_person(int(_int_field(raw, "person_id", 1)))
+            if person:
+                persons.append(person)
+    created, skipped = [], []
+    for person in persons:
+        pid = int(person["id"])
+        if person.get("username"):
+            skipped.append({"person_id": pid, "name": person.get("name") or "",
+                            "reason": "already_has_account",
+                            "username": person.get("username")})
+            continue
+        if not int(person.get("active") or 0):
+            skipped.append({"person_id": pid, "name": person.get("name") or "",
+                            "reason": "inactive"})
+            continue
+        username = _auto_username(store, person)
+        store.set_account(pid, {
+            "username": username,
+            "password_hash": hash_password(password),
+            "role": role,
+            "must_change_password": 1 if must_change else 0,
+            "password_updated_at": time.time(),
+            "failed_logins": 0,
+            "locked_until": 0,
+        })
+        created.append({"person_id": pid, "name": person.get("name") or "",
+                        "username": username, "role": role})
+    handler._json({"ok": True, "created": created, "skipped": skipped,
+                   "password": password,
+                   "must_change_password": 1 if must_change else 0})
+
+
+def _other_active_admins(store, pid):
+    return [a for a in store.list_accounts()
+            if a.get("role") == "admin" and a.get("active")
+            and int(a["id"]) != int(pid)]
+
+
+def _update_account(handler, hub, pid):
+    store = hub.store
+    person = store.get_person(pid)
+    if not person:
+        raise ApiError(404, "person_not_found")
+    body = _json_body(handler)
+    fields = {}
+    if "role" in body:
+        role = _text(body["role"], 10)
+        if role not in ROLES:
+            raise ApiError(400, "role_invalid")
+        if person.get("role") == "admin" and role != "admin" \
+                and not _other_active_admins(store, pid):
+            raise ApiError(409, "last_admin", "必须至少保留一个启用状态的管理员")
+        fields["role"] = role
+    if "active" in body:
+        active = 1 if body["active"] else 0
+        if not active and person.get("role") == "admin" \
+                and not _other_active_admins(store, pid):
+            raise ApiError(409, "last_admin", "必须至少保留一个启用状态的管理员")
+        fields["active"] = active
+        if not active:
+            store.revoke_person_sessions(pid)
+    if "name" in body:
+        name = _text(body["name"], 60)
+        if not name:
+            raise ApiError(400, "name_required")
+        fields["name"] = name
+    if "code" in body:
+        fields["code"] = _text(body["code"], 60)
+    if body.get("password"):
+        _, password, _ = _account_fields(body, require_password=True)
+        fields["password_hash"] = hash_password(password)
+        fields["password_updated_at"] = time.time()
+        fields["must_change_password"] = 1 if body.get("must_change_password", True) else 0
+        fields["failed_logins"] = 0
+        fields["locked_until"] = 0
+        store.revoke_person_sessions(pid)
+    if fields:
+        try:
+            store.set_account(pid, fields)
+        except sqlite3.IntegrityError:
+            raise ApiError(409, "person_exists")
+    handler._json({"ok": True, "account": store.account_view(store.get_person(pid))})
+
+
+def _reset_account(handler, hub, pid):
+    store = hub.store
+    person = store.get_person(pid)
+    if not person:
+        raise ApiError(404, "person_not_found")
+    if not person.get("username"):
+        raise ApiError(400, "no_account", "该人员还没有账号")
+    body = _json_body(handler)
+    role, password, must_change = _account_fields(body)
+    store.set_account(pid, {
+        "password_hash": hash_password(password),
+        "role": role,
+        "must_change_password": 1 if must_change else 0,
+        "password_updated_at": time.time(),
+        "failed_logins": 0,
+        "locked_until": 0,
+    })
+    store.revoke_person_sessions(pid)
+    handler._json({"ok": True, "account": store.account_view(store.get_person(pid))})
+
+
+def _auth_handle(handler, hub, method, route, query):
+    """Unified entry for /api/auth/*; login needs no prior session."""
+    if method == "POST" and route == "login":
+        return _login(handler, hub, query)
+    principal = _authenticate(handler, hub, query)
+    if not principal:
+        raise ApiError(401, "auth_required", "请先登录")
+    if method == "POST" and route == "logout":
+        return _logout(handler, hub, principal)
+    if route == "me":
+        return _me(handler, hub, principal)
+    if method == "POST" and route == "password":
+        return _change_password(handler, hub, principal)
+    if principal.get("legacy"):
+        raise ApiError(403, "login_required", "该操作需要登录账号")
+    if principal["must_change"]:
+        raise ApiError(403, "password_change_required", "请先修改初始密码")
+    if principal["role"] != "admin":
+        raise ApiError(403, "forbidden", "只有管理员可以管理账号")
+    return _accounts(handler, hub, method, route, query)
+
+
+_TESTER_GET = ("bootstrap", "cases", "cases/tree", "cases/types", "cases/ids",
+               "projects", "versions", "tasks", "results", "results/history",
+               "persons", "stations", "app/version", "bugs/mine", "regressions")
+_TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
+                "app/report", "bugs")
+_TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
+                  r"history/[0-9A-Za-z._-]+", r"app/download/.+",
+                  r"video/.+", r"log/.+", r"bugs(/\d+)?",
+                  r"bugs/\d+/regression", r"recorders")
+_TESTER_POST_RE = (r"runs/[^/]+/(result|cancel|rec)",
+                   r"bugs/\d+/regression/result")
+
+
+def _permission_problem(principal, method, route):
+    if principal.get("legacy"):
+        return "forbidden" if route.startswith(LEGACY_DENY_PREFIXES) else ""
+    role = principal["role"]
+    if role == "admin":
+        return ""
+    if role == "lead":
+        managed = ("persons", "stations", "projects", "versions")
+        if method in ("PUT", "DELETE", "POST") and \
+                route.split("/")[0] in managed:
+            return "forbidden"
+        return ""
+    if method == "GET":
+        ok = route in _TESTER_GET or any(re.fullmatch(p, route)
+                                          for p in _TESTER_GET_RE)
+        return "" if ok else "forbidden"
+    if method == "POST":
+        ok = route in _TESTER_POST or any(re.fullmatch(p, route)
+                                          for p in _TESTER_POST_RE)
+        return "" if ok else "forbidden"
+    return "forbidden"
+
+
+def _scope_query(handler, hub, principal, method, route, query):
+    """Tighten tester reads/writes to their own person id."""
+    if principal.get("legacy") or principal["role"] != "tester":
+        return
+    pid = int(principal["person_id"] or 0)
+    if not pid:
+        raise ApiError(403, "person_required", "账号未绑定测试员，请联系管理员")
+    if method != "GET":
+        return
+    if route in ("tasks", "runs/completed", "results", "results/history", "regressions"):
+        current = _q(query, "person_id", "")
+        if current and _int_field(current, "person_id", 0) != pid:
+            raise ApiError(403, "forbidden", "只能查看自己的数据")
+        query["person_id"] = [str(pid)]
+    m = re.fullmatch(r"history/([0-9A-Za-z._-]+)", route)
+    if m:
+        run = hub.store.get_run(m.group(1))
+        if run and int(run.get("person_id") or 0) != pid:
+            raise ApiError(403, "forbidden", "只能查看自己的执行记录")
+
+
+def _scope_run(handler, hub, principal, route):
+    """A tester may only submit/cancel/record their own runs."""
+    if principal.get("legacy") or principal["role"] != "tester":
+        return
+    m = re.fullmatch(r"runs/([^/]+)/(result|cancel|rec)", route)
+    if not m:
+        return
+    run = hub.store.get_run(m.group(1))
+    if run and int(run.get("person_id") or 0) != int(principal["person_id"] or 0):
+        raise ApiError(403, "forbidden", "只能操作自己的执行记录")
+
+
 def handle(handler, method, path, query):
     hub = handler.server.hub
     handler._testapi_body_read = False
+    handler._perfbox_principal = None
     try:
-        if path in ("/test.html", "/test.js"):
+        if path in ("/test.html", "/test.js", "/login.html", "/login.js"):
             return _serve_static(handler, path)
+        if path.startswith("/api/auth/"):
+            route = path[len("/api/auth/"):].strip("/")
+            return _auth_handle(handler, hub, method, route, query)
         if not path.startswith("/api/test/"):
             return _error(handler, 404, "not_found")
-        if _q(query, "token") != hub.token:
-            return _error(handler, 401, "bad_token")
+        principal = _authenticate(handler, hub, query)
+        if not principal:
+            return _error(handler, 401, "auth_required", "请先登录")
         route = path[len("/api/test/"):].strip("/")
+        problem = _permission_problem(principal, method, route)
+        if problem:
+            return _error(handler, 403, problem,
+                          "当前账号没有该操作的权限")
+        if principal["must_change"] and route not in MUST_CHANGE_ALLOWED:
+            return _error(handler, 403, "password_change_required",
+                          "请先修改初始密码")
+        _scope_query(handler, hub, principal, method, route, query)
+        _scope_run(handler, hub, principal, route)
+        handler._perfbox_principal = principal
         # Every authenticated call may carry the executor's station identity.
         # The dedicated heartbeat route records its own beat as source="app";
         # skipping the generic hook here avoids counting one beat twice.
@@ -2835,8 +4252,25 @@ def handle(handler, method, path, query):
                 return _tasks(handler, hub, query)
             if route == "results":
                 return _results(handler, hub, query)
+            m = re.fullmatch(r"history/([0-9A-Za-z._-]+)", route)
+            if m:
+                return _replay_history(handler, hub, m.group(1))
             if route == "results/history":
                 return _results_history(handler, hub, query)
+            if route == "bugs":
+                return _bugs(handler, hub, query)
+            if route == "bugs/mine":
+                return _bugs_mine(handler, hub, query)
+            if route == "regressions":
+                return _list_regressions(handler, hub, query)
+            m = re.fullmatch(r"bugs/(\d+)/regression", route)
+            if m:
+                return _bug_regression(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bugs/(\d+)", route)
+            if m:
+                return _bug_detail(handler, hub, int(m.group(1)))
+            if route == "stats/summary":
+                return _stats_summary(handler, hub, query)
             if route == "runs/completed":
                 return _runs_completed(handler, hub, query)
             if route == "persons":
@@ -2898,6 +4332,17 @@ def handle(handler, method, path, query):
                 return _create_run(handler, hub)
             if route == "persons":
                 return _create_person(handler, hub)
+            if route == "bugs":
+                return _create_bug(handler, hub)
+            m = re.fullmatch(r"bugs/(\d+)/state", route)
+            if m:
+                return _bug_state(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bugs/(\d+)/regression/result", route)
+            if m:
+                return _regression_result(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bugs/(\d+)/regression", route)
+            if m:
+                return _assign_regression(handler, hub, int(m.group(1)))
             if route == "stations":
                 return _create_station(handler, hub)
             if route == "stations/heartbeat":
@@ -2915,9 +4360,20 @@ def handle(handler, method, path, query):
             m = re.fullmatch(r"runs/([^/]+)/rec", route)
             if m:
                 return _run_rec(handler, hub, m.group(1))
+            m = re.fullmatch(r"runs/([^/]+)/package", route)
+            if m:
+                return _package_run(handler, hub, m.group(1))
+            m = re.fullmatch(r"runs/([^/]+)/reveal", route)
+            if m:
+                return _reveal_package(handler, hub, m.group(1))
             return _error(handler, 404, "not_found")
 
         if method in ("PUT", "DELETE"):
+            m = re.fullmatch(r"bugs/(\d+)", route)
+            if m and method == "PUT":
+                return _update_bug(handler, hub, int(m.group(1)))
+            if m and method == "DELETE":
+                return _delete_bug(handler, hub, int(m.group(1)))
             m = re.fullmatch(r"logs/([^/]+)", route)
             if m and method == "DELETE":
                 return _delete_logs(handler, hub, unquote(m.group(1)))
@@ -3041,7 +4497,7 @@ def handle(handler, method, path, query):
                         updater(rid, fields)
                     except sqlite3.IntegrityError:
                         raise ApiError(409, "person_exists")
-                    return handler._json({"ok": True, "person": getter(rid)})
+                    return handler._json({"ok": True, "person": _person_brief(getter(rid))})
                 fields = {}
                 if "name" in body:
                     name = _text(body["name"], 60)

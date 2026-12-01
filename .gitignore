@@ -18,6 +18,7 @@ server/artifacts/
 server/logs/
 server/backups/
 server/apks/
+server/exports/
 tmp/
 dist/
 yd1072_20261109/

@@ -43,8 +43,13 @@ object Api {
         retries: Int = 2
     ): JSONObject = request(ctx, "GET", path, params, null, retries)
 
-    fun postJson(ctx: Context, path: String, body: JSONObject, retries: Int): JSONObject =
-        request(ctx, "POST", path, emptyMap(), body, retries)
+    fun postJson(
+        ctx: Context,
+        path: String,
+        body: JSONObject,
+        retries: Int,
+        session: String? = null
+    ): JSONObject = request(ctx, "POST", path, emptyMap(), body, retries, session)
 
     /**
      * 工位心跳：服务端只按 `station_heartbeats` 里最后一次心跳判定「执行 App 在线」，
@@ -65,12 +70,13 @@ object Api {
         path: String,
         params: Map<String, String>,
         body: JSONObject?,
-        retries: Int
+        retries: Int,
+        session: String? = null
     ): JSONObject {
         var attempt = 0
         while (true) {
             try {
-                return once(ctx, method, path, params, body)
+                return once(ctx, method, path, params, body, session)
             } catch (e: IOException) {
                 if (attempt++ >= retries) {
                     throw ApiException(0, "network", "网络不可用：${e.message ?: e.javaClass.simpleName}")
@@ -85,7 +91,8 @@ object Api {
         method: String,
         path: String,
         params: Map<String, String>,
-        body: JSONObject?
+        body: JSONObject?,
+        sessionOverride: String? = null
     ): JSONObject {
         val conn = URL(url(ctx, path, params)).openConnection() as HttpURLConnection
         try {
@@ -93,6 +100,12 @@ object Api {
             conn.connectTimeout = TIMEOUT_MS
             conn.readTimeout = TIMEOUT_MS
             conn.setRequestProperty("Accept", "application/json")
+            // 账号会话：登录后所有请求都带 Bearer；服务端以会话为准。
+            // 旧共享 token 仍放在 query 上，机器身份（Agent / 录制端）与兼容期接口继续可用。
+            val session = sessionOverride ?: Config.sessionToken(ctx)
+            if (session.isNotEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer $session")
+            }
             // 工位身份：网页连接总览靠它识别「执行 App」。每次尝试都重新读，换工位后立即生效；
             // 还没选工位（0）就不带，不伪造身份。
             val stationId = Config.stationId(ctx)
@@ -114,6 +127,10 @@ object Api {
             val stream = if (status in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             val json = if (text.isBlank()) JSONObject() else runCatching { JSONObject(text) }.getOrElse { JSONObject() }
+            // 会话滑动续期后的过期时间，客户端只用于本地提示
+            conn.getHeaderField("X-Session-Expires-At")?.toDoubleOrNull()?.let {
+                Config.updateSessionExpiry(ctx, it)
+            }
             if (status !in 200..299) {
                 throw ApiException(
                     status,
@@ -137,6 +154,9 @@ object Api {
             e.message + "：检查地址有没有写错、手机和服务器是否同一局域网"
         else -> e.message ?: "连接失败"
     }
+
+    /** 带会话的请求失败时统一提示；本地待补传队列不会丢。 */
+    fun sessionExpiredMessage(): String = "登录已过期，请重新登录（本机待补传的结果不会丢）"
 
     // ---- 记录 / 复测（字段以 server/testapi.py 实现为准） -------------------
 
@@ -219,6 +239,113 @@ object Api {
     fun videoUrl(ctx: Context, path: String): String =
         if (path.startsWith("http")) path
         else Config.baseUrl(ctx) + path + "?token=" + enc(Config.token(ctx))
+
+    // ---- 缺陷回归（契约：docs/bug-regression-design.md §2.7） ---------------
+
+    /** 我提交的缺陷（reporter=当前会话/人员）；可按项目 / 版本 / 模块筛。 */
+    fun bugsMine(
+        ctx: Context,
+        state: String,
+        projectId: Int,
+        versionId: Int,
+        module: String
+    ): JSONObject {
+        val params = LinkedHashMap<String, String>()
+        if (state.isNotEmpty()) params["state"] = state
+        if (projectId > 0) params["project_id"] = projectId.toString()
+        if (versionId > 0) params["version_id"] = versionId.toString()
+        if (module.isNotEmpty()) params["module"] = module
+        return getJson(ctx, "/api/test/bugs/mine", params, retries = 0)
+    }
+
+    /** 某个缺陷的当前回归任务与历史（run 列表、结论）。 */
+    fun bugRegression(ctx: Context, bugId: Int): JSONObject =
+        getJson(ctx, "/api/test/bugs/$bugId/regression", emptyMap(), retries = 0)
+
+    /**
+     * 缺陷详情（服务端既有接口）：{bug, events, run}。
+     * 回归展示「原缺陷内容」与「我提的 bug」详情都靠它；tester 只能看自己提/负责的。
+     */
+    fun bugDetail(ctx: Context, bugId: Int): JSONObject =
+        getJson(ctx, "/api/test/bugs/$bugId", emptyMap(), retries = 0)
+
+    /**
+     * 回写回归结论：result=pass|fail；不通过时 comment 必填。
+     * 契约里 run_id 可选（纯验证回归不带 run），本轮不发 new_bugs（团队已定不自动挂子缺陷）。
+     */
+    fun submitRegressionResult(
+        ctx: Context,
+        bugId: Int,
+        assignmentId: Int,
+        runId: String,
+        result: String,
+        comment: String
+    ): JSONObject {
+        val body = JSONObject()
+            .put("assignment_id", assignmentId)
+            .put("result", result)
+            .put("comment", comment)
+            .put("client_version", Update.currentName())
+        if (runId.isNotEmpty()) body.put("run_id", runId)
+        return postJson(ctx, "/api/test/bugs/$bugId/regression/result", body, retries = 2)
+    }
+
+    /** 回归接口错误码 -> 人话。 */
+    fun regressionMessage(e: Exception): String {
+        if (e !is ApiException) return e.message ?: "回归提交失败"
+        return when (e.code) {
+            "bug_state_invalid" -> "这个缺陷当前不在「待验证」状态，无法提交回归结论"
+            "regression_exists" -> "这个缺陷已有一条进行中的回归任务"
+            "bug_not_found" -> "缺陷不存在或已被删除"
+            "assignment_not_found" -> "找不到这条回归任务（可能已被取消）"
+            "subject_not_found" -> "回归执行人不存在，请联系管理员"
+            "forbidden" -> "这条回归不是分配给你的，不能执行"
+            "run_not_regression" -> "关联的执行记录不属于这次回归"
+            "bad_token" -> "口令不对，去「我的」里核对 token"
+            else -> friendly(e)
+        }
+    }
+
+    // ---- 账号 / 会话 ---------------------------------------------------------
+
+    /** POST /api/auth/login：成功返回 token / expires_at / absolute_expires_at / person。 */
+    fun login(ctx: Context, username: String, password: String): JSONObject = postJson(
+        ctx, "/api/auth/login",
+        JSONObject().put("username", username).put("password", password).put("client", "app"),
+        retries = 0,
+        // 登录页可能残留过期会话，显式不带 Bearer，避免服务端先按旧会话判 401。
+        session = ""
+    )
+
+    /** 注销只影响当前会话；失败不打扰用户，本地照常清空。 */
+    fun logout(ctx: Context, token: String = Config.sessionToken(ctx)) {
+        if (token.isEmpty()) return
+        runCatching { postJson(ctx, "/api/auth/logout", JSONObject(), retries = 0, session = token) }
+    }
+
+    /** POST /api/auth/password：改密后服务端会让旧会话失效，调用方需要重新登录。 */
+    fun changePassword(ctx: Context, oldPassword: String, newPassword: String): JSONObject = postJson(
+        ctx, "/api/auth/password",
+        JSONObject().put("old_password", oldPassword).put("new_password", newPassword),
+        retries = 0
+    )
+
+    /** 登录 / 改密的错误码翻成人话。 */
+    fun accountMessage(e: Exception): String {
+        if (e !is ApiException) return e.message ?: "请求失败"
+        return when (e.code) {
+            "invalid_credentials", "bad_credentials", "wrong_password", "bad_username_or_password" ->
+                "用户名或密码不正确"
+            "account_locked", "locked" -> e.message.ifEmpty { "登录失败次数过多，请稍后再试" }
+            "person_inactive", "account_disabled" -> "账号已停用，请联系管理员"
+            "must_change_password" -> "请先修改初始密码"
+            "weak_password" -> "新密码太短，请换一个"
+            "old_password_invalid", "bad_old_password" -> "原密码不正确"
+            else -> if (e.httpStatus == 404 || e.httpStatus == 405) {
+                "服务端还没有账号接口（HTTP ${e.httpStatus}），请让管理员先升级服务端"
+            } else friendly(e)
+        }
+    }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }

@@ -138,7 +138,7 @@ python server/app.py --port 8765 --token perfbox \
 
 - **默认关闭**：`--run-logcat-devices` 为空时，创建/结单/取消 run 不下发任何 `log_*` 消息，不写日志目录，结果页只显示「无日志」
 - 只有列出的设备且 Agent 在线、run 有包名时才下发 `log_start`；按设备逐个灰度，回滚只需从参数移除并重启
-- 采集端实现在 `agent/logrun.py`（主通道 W+ 与 events ANR 双流、15 分钟/50 MB 切段、gzip 分段上传、30 s×10 退避、discard 清本地 spool）；执行机 Agent 启动时自动升级，**已在运行的 Agent 需重启一次**才会加载采集逻辑
+- 采集端实现在 `agent/logrun.py`（主通道 `*:V` + events ANR 双流；目标进程 pid 全级别保留、其他进程只留系统关键 tag 的 W+；`-T` 回溯 10 秒起抓，不回放历史缓冲区；段首写机型/系统/构建号/APK 版本；fail 追加 dumpsys audio + gfxinfo 诊断段；15 分钟/50 MB 切段、gzip 分段上传、30 s×10 退避、discard 清本地 spool）；执行机 Agent 启动时自动升级，**已在运行的 Agent 需重启一次**才会加载采集逻辑
 - 日志默认**永久保留**：`--log-days` / `--log-gb` 默认 0（不自动删），显式开启后按 run 整组删除并标记 `log_state='expired'`；`--log-max-mb` 单段上限默认 50 MB（上传时拒绝超大段，不删已有数据）
 - 占用达到 `--warn-log-gb`（默认 30 GB）时只在测试页顶部提示导出后手动删，不会自动清理
 - **只保留 fail 的日志**：执行中照常采集；提交 **pass** 时服务端在同一请求内下发 `log_stop{discard:true}` 并整组删除该 run 的日志（`log_state='discarded'`），不等采集端确认；pass 之后的迟到段一律 409 `log_discarded`，已落盘也会删掉。`fail` 保留可下载，`blocked/skip` 也保留；断网/超时/未结单不预删，补传后按最终结果处理

@@ -9,7 +9,7 @@ object Runs {
     fun statusLabel(status: String): String = when (status) {
         "pass" -> "pass 通过"
         "fail" -> "fail 失败"
-        "skip" -> "skip 跳过"
+        "skip" -> "skip 暂缓"
         "blocked" -> "blocked 阻塞"
         "running" -> "执行中"
         "voided" -> "已作废"

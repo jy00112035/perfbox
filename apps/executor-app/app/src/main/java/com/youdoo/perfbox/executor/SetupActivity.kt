@@ -20,7 +20,7 @@ class SetupActivity : Activity() {
 
     /** 三项之一没配齐就算首次：只有首次才展示分步引导，配过的进来是「设置」。 */
     private val guided: Boolean
-        get() = !(Config.hasServer(this) && Config.stationId(this) > 0 && Config.personId(this) > 0)
+        get() = !(Config.hasServer(this) && Config.stationId(this) > 0 && Config.isLoggedIn(this))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,7 +36,7 @@ class SetupActivity : Activity() {
         val body = Ui.body(this)
         if (guided) {
             body.addView(
-                Ui.stepBanner(this, 1, 3, "填服务器地址和口令：手机靠它找到任务、传回结果。")
+                Ui.stepBanner(this, 1, 3, "填服务器地址和口令，下一步用账号登录；之后长期保持登录。")
             )
             body.addView(Ui.spacer(this, 12))
         }
@@ -96,20 +96,28 @@ class SetupActivity : Activity() {
         val card = Ui.card(this)
         card.addView(Ui.text(this, "当前选择", 13f, Ui.MUTED))
         val station = Config.stationName(this).ifEmpty { "未选工位" }
-        val person = Config.personName(this).ifEmpty { "未选人员" }
-        card.addView(Ui.text(this, "$station · $person", 16f, Ui.TEXT, true))
+        val account = if (Config.isLoggedIn(this)) {
+            Config.personName(this).ifEmpty { Config.username(this) }
+        } else {
+            "未登录"
+        }
+        card.addView(Ui.text(this, "$station · $account", 16f, Ui.TEXT, true))
         card.addView(Ui.spacer(this, 10))
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val reStation = Ui.button(this, "重选工位", 0xFFECEFF3.toInt(), Ui.TEXT)
-        val rePerson = Ui.button(this, "重选人员", 0xFFECEFF3.toInt(), Ui.TEXT)
+        val reAccount = Ui.button(
+            this,
+            if (Config.isLoggedIn(this)) "退出登录" else "去登录",
+            0xFFECEFF3.toInt(), Ui.TEXT
+        )
         row.addView(
             reStation,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { rightMargin = Ui.dp(this@SetupActivity, 8) }
         )
         row.addView(
-            rePerson,
+            reAccount,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         )
         card.addView(row)
@@ -117,9 +125,13 @@ class SetupActivity : Activity() {
             Config.clearStation(this)
             go(StationPickerActivity::class.java)
         }
-        rePerson.setOnClickListener {
-            Config.clearPerson(this)
-            go(PersonPickerActivity::class.java)
+        reAccount.setOnClickListener {
+            if (Config.isLoggedIn(this)) {
+                val token = Config.sessionToken(this)
+                Thread { Api.logout(this, token) }.start()
+                Config.clearSession(this)
+            }
+            go(LoginActivity::class.java)
         }
         return card
     }
@@ -211,8 +223,9 @@ class SetupActivity : Activity() {
 
     private fun route() {
         val next = when {
+            !Config.isLoggedIn(this) -> LoginActivity::class.java
+            Config.mustChangePassword(this) -> ChangePasswordActivity::class.java
             Config.stationId(this) <= 0 -> StationPickerActivity::class.java
-            Config.personId(this) <= 0 -> PersonPickerActivity::class.java
             else -> TaskActivity::class.java
         }
         go(next)

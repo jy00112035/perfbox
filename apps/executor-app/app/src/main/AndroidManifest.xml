@@ -21,6 +21,11 @@
         </activity>
 
         <activity android:name=".SetupActivity" android:exported="false" />
+        <activity android:name=".LoginActivity" android:exported="false" />
+        <activity
+            android:name=".ChangePasswordActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
         <activity android:name=".StationPickerActivity" android:exported="false" />
         <activity android:name=".PersonPickerActivity" android:exported="false" />
         <activity android:name=".TaskActivity" android:exported="false" />
@@ -30,6 +35,11 @@
             android:windowSoftInputMode="adjustResize" />
         <activity android:name=".QueueActivity" android:exported="false" />
         <activity android:name=".RecordDetailActivity" android:exported="false" />
+        <activity android:name=".BugDetailActivity" android:exported="false" />
+        <activity
+            android:name=".RegressionActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
 
         <provider
             android:name=".ApkProvider"

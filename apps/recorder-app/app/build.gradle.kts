@@ -11,8 +11,8 @@ android {
         applicationId = "com.youdoo.perfbox.recorder"
         minSdk = 26
         targetSdk = 34
-        versionCode = 311
-        versionName = "0.3.11"
+        versionCode = 317
+        versionName = "0.3.17"
     }
 
     buildFeatures {

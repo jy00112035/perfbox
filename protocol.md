@@ -82,12 +82,12 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 | `DELETE` | `/api/test/assignments/<id>` | 无 run 时物理删除，有 run 时置 `state=2`（取消），返回 `deleted`/`cancelled` |
 | `POST` | `/api/test/assignments/<id>/rerun` | 复测：对已跑完的分配再开一次 run（见下「复测与历史」） |
 | `POST` | `/api/test/runs` | 开工：`{case_id, person_id, station_id, assignment_id?, pkg?, version_id?, executor_version?, executor_code?, recorder_version?, recorder_code?}`；工位占用返回 409 `station_busy`；响应带 `perf`、`session_id`、`perf_reason`、`recorder_online`；`version_id` 缺省取用例版本；版本字段缺省按空串/0 落库（旧版 App 兼容） |
-| `POST` | `/api/test/runs/<id>/result` | 结单：`{status: pass|fail|skip|blocked, note?}`；关闭性能会话并下发 `rec_stop`；同状态重复 200 `duplicate:true`（不重复 stop），已结单改状态 409 `run_finished` |
+| `POST` | `/api/test/runs/<id>/result` | 结单：`{status: pass|fail|skip|blocked, note?}`；`fail` 必须带 `bugs[]`（每条含 `title`、`severity`，以及下「缺陷字段」中的 `probability/probability_detail/environment`、`client_uid`）；关闭性能会话并下发 `rec_stop`；同状态重复 200 `duplicate:true`（不重复 stop），已结单改状态 409 `run_finished` |
 | `POST` | `/api/test/runs/<id>/rec` | 手动录制控制：`{action: start|stop|cancel}`，也接受 `{"type":"rec","action":...}` 或 `{"type":"rec_start"}`；返回 `{ok, recorder_online, rec_state}` |
-| `GET` | `/api/test/results?date=&person_id=&status=&case_id=&project_id=&version_id=&latest=&q=&page=&page_size=` | 结果列表（join 用例 / 人员 / 工位），含 `video`、`video_state`、`uploaded_bytes`、真实 `perf`（`session_perf_summary`）、`rec_state`、App 版本对账（`executor_version/executor_code/recorder_version/recorder_code`，未上报为空串/0）与看板深链 `replay`；`date` 按**结束时间落天**（仅 `status=running` 用开始时间）；`latest` 默认 1（同版本 + 用例 + 执行人只留最新），行内带 `attempt/attempts/is_latest/rerun_of`；`project_id` 用于「基线」范围下看整个项目；`q` 见下「记录页筛选与搜索」 |
+| `GET` | `/api/test/results?date=&person_id=&status=&case_id=&project_id=&version_id=&latest=&kind=&q=&page=&page_size=` | 结果列表（join 用例 / 人员 / 工位），含 `video`、`video_state`、`uploaded_bytes`、真实 `perf`（`session_perf_summary`）、`rec_state`、App 版本对账（`executor_version/executor_code/recorder_version/recorder_code`，未上报为空串/0）与看板深链 `replay`；`date` 按**结束时间落天**（仅 `status=running` 用开始时间）；`latest` 默认 1（同版本 + 用例 + 执行人只留最新），行内带 `attempt/attempts/is_latest/rerun_of`；`kind` 默认 `case`（回归 run 默认不出现，见「缺陷回归」）；`project_id` 与 `version_id` 都是严格筛选（可组合），版本选基线时也只匹配该基线版本；`q` 见下「记录页筛选与搜索」 |
 | `GET` | `/api/test/results/history?case_id=&person_id=&version_id=&q=&include_voided=&page=&page_size=` | 按用例翻历史，按 `started_at` 倒序；作废 run 默认不出现（`include_voided=1` 才带出）；缺 `case_id` 400 `case_id_required`；`q` 同上 |
 | `GET` | `/api/test/runs/completed?person_id=&date=&case_id=&version_id=&q=&include_voided=&page=&page_size=` | 某人某天跑完了哪些（按 `ended_at`，默认当天）；缺 `person_id` 400 `person_id_required`；`q` 同上 |
-| `GET` | `/api/test/tasks?person_id=&station_id=` | 某人待办 / 进行中 / 今日完成；带 `station_id` 只返回该工位待办，同一用例只出现一次（新分配优先） |
+| `GET` | `/api/test/tasks?person_id=&station_id=&client_version=` | 某人待办 / 进行中 / 今日完成；带 `station_id` 只返回该工位待办，同一用例只出现一次（新分配优先）；`client_version` 低于 `0.3.16` 时不下发回归任务（见「缺陷回归」）；另返回 `regression_enabled`、`regression_done_today` |
 | `GET` `POST` | `/api/test/persons` | 人员列表 / 新建 |
 | `PUT` `DELETE` | `/api/test/persons/<id>` | 修改 / 停用（软删 `active=0`） |
 | `GET` `POST` | `/api/test/stations` | 工位列表 / 新建。列表返回 `stations[]`（每行带 `agent_online` / `recorder_online`）、`devices[]`（可绑定设备：在线在前，最近 7 天出现过的离线设备在后并带 `last_seen`；更早的历史设备不列出）、`online_devices[]`（此刻在线的设备号）。新建要求 `device` 此刻在线，否则 400 `device_offline` / `unknown_device`；重复绑定 409 `station_device_exists`；失败时 `message` 是可直接展示的中文 |
@@ -105,6 +105,55 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 | `GET` | `/api/test/app/version?app=executor&code=10099` | App 更新清单：`latest{code,name,size,sha256,notes,mandatory,published_at}`、`update`、`mandatory`、`min_supported{code}`、`url`、`size`、`sha256`、`notes`、`policy`；见下「App 自动更新」 |
 | `GET` `HEAD` | `/api/test/app/download/<app>/<file>` | APK 下载，`application/vnd.android.package-archive`，支持 `Range`（206/416）；文件名白名单 + 目录逃逸校验，否则 404 |
 | `POST` | `/api/test/app/report` | App 上报下载/校验/安装失败（可选）：`{app,code,event,file?,detail?}` → 202，只记日志，不阻断 |
+
+### 缺陷字段（M2 扩展 / 2026-11-27）
+
+`bugs` 表与缺陷创建、更新、详情、列表接口统一支持下面三个字段；App 执行端提交 `bugs[]` 与网页手工新建用的都是同一套契约。
+
+| 字段 | 类型 | 取值 / 长度 | 默认 |
+|---|---|---|---|
+| `probability` | 字符串枚举 | `always`(必现) · `high`(高概率) · `occasional`(偶现) · `rare`(极低) · `once`(仅遇到一次) · 空串(未标注) | 空串 |
+| `probability_detail` | 可选文本 | ≤ 200 字，写具体次数（如「10 次中 3 次」） | 空串 |
+| `environment` | 可选文本 | ≤ 500 字，机型 / 系统版本 / 包名版本等 | 空串 |
+
+- 校验：`probability` 非空且不在枚举内 → 400 `probability_invalid`（创建、更新、`bugs[]` 提交、列表筛选 `?probability=` 一致）；两个文本字段超限按现有策略**截断**（200 / 500），不报错。
+- 老数据：迁移只补列、不回填，历史缺陷 `probability` 为空串，界面显示「未标注」——不臆测当时是否必现。
+- 自动带入：`environment` 留空且带 `run_id` 时，服务端用该次执行已有信息拼一份（工位 / 设备号 / 包名 / 项目版本 / 执行端与录制端版本）。服务端从未采集被测机的 Android 机型与系统版本，因此这部分需要测试人员补填。
+- 列表：`GET /api/test/bugs?probability=` 可筛选；列表与详情响应额外带 `probabilities[]`（`{value,label}`）供界面渲染下拉。
+
+### 缺陷回归（P2 / 2026-11-27）
+
+把「缺陷修完后由谁复测」做成一条**独立于用例执行的回归任务**，不复用分配口径、不进执行统计。App 执行端与网页服务端共用下面这套契约。
+
+**数据模型**：`assignments.kind`（`case` / `regression`）+ `assignments.bug_id`；`runs.kind`（`case` / `regression`）；`bug_events.event_type`（`state` / `regression`）+ `bug_events.run_id`。迁移走 `_ensure_column`，只补列不回填：历史行 `kind` 一律按 `case` 处理（老缺陷、老分配、老 run 语义不变）。未新增 `bugs.parent_bug_id`——回归不通过不自动挂子缺陷（见下），暂不需要该列；将来要挂再补。
+
+**甲方拍板的规则**（实现以此为准则）：
+
+1. **默认回归人 = 缺陷提交人**（`bugs.reporter_person_id`，即原执行人只有在他是提交人时才默认命中）。分配 body 不传 `person_id` 就落提交人；提交人为空 → 400 `person_required`，必须显式指定。
+2. **回归单独统计**：回归任务与回归 run **不计入**执行数、通过率、完成率，也不影响「已分配 / 未分配」用例口径（那些口径一律加 `kind='case'`）。统计里单列回归指标。
+3. **回归不通过 → 打回「修复中」**，**不自动挂子缺陷**；不通过原因写在回归结论的 `comment` 里（`bug_events.comment` 留痕）。通过 → 「已关闭」。
+4. **不许并行回归**：同一 bug 同一时刻只允许一条 active（`state IN (0,1)`）回归任务。已经在跑时再建 → 409 `regression_exists`；要换人必须先显式改派（body `reassign:true`），改派会把旧行 `state=2`（已取消）并把旧任务 id 放进响应 `moved[]`。
+5. **分配权限**：`admin` / `lead` 可分配与改派；`tester` **不能分配、不能自行领取**（403 `forbidden`），只能执行派到自己名下的回归、回写结论。
+6. **可做「不建 run 的纯验证回归」**：`regression/result` 的 `run_id` 可省。不通过若强制建 run 会撞上「fail 必须带 `bugs[]`」的规则，所以纯验证回归只回写状态、不建 run 记录。
+
+**接口**：
+
+| `POST` | `/api/test/bugs/<id>/regression` | 分配 / 改派回归：`{person_id?, station_id?, due_at?, reassign?}`。缺陷状态须为 `fixing` 或 `verifying`，否则 400 `bug_state_invalid`；缺人 400 `person_required`；未知人 404 `subject_not_found`；已 active 且未带 `reassign` → 409 `regression_exists`；tester 调用 403 `forbidden`。响应 `{ok, assignment{...assignment_id...}, moved[], bug}`（201） |
+| `GET` | `/api/test/bugs/<id>/regression` | 该缺陷回归详情：`{bug_id, bug, regression{state,assignment_id,person_id,person_name,station_name,due_at}, task, active, runs[], history[]}`。`state` ∈ `none`(未分配) / `todo`(待回归) / `doing`(回归中) / `passed`(通过) / `failed`(不通过)。任务本体放 `task`，标识统一用 `assignment_id`（`active` 是它的兼容别名） |
+| `POST` | `/api/test/bugs/<id>/regression/result` | 回写回归结论：`{assignment_id, run_id?, result: pass\|fail, comment?}`。缺陷须为 `verifying`，否则 400 `bug_state_invalid`；`result` 非法 400 `result_invalid`；`fail` 必须带非空 `comment`，否则 400 `comment_required`；`assignment_id` 不存在或不属于该缺陷 404 `assignment_not_found`；tester 只能回写派给自己的任务，否则 403。`pass`→`closed`、`fail`→`fixing`，并写一条 `event_type=regression` 的 `bug_events`（带 `run_id`）。若 `run_id` 指向的回归 run 还在跑，服务端一并按结论收尾 |
+| `GET` | `/api/test/regressions?state=&person_id=&project_id=&version_id=&page=&page_size=` | 回归任务列表（服务端看板用）。`state` ∈ `todo`/`doing`/`active`/`cancelled`，非法值 400 `regression_state_invalid`；行内带缺陷摘要与 `regression_state`；tester 只看自己名下 |
+| `GET` | `/api/test/bugs/mine?state=&version_id=&page=&page_size=` | 「我提交的 bug」（记录页用）。包裹键固定为 **`bugs`**；每行带 `case{id,case_no,title}` 与 `regression` 摘要；未绑定测试员 403 `person_required` |
+| `GET` | `/api/test/bugs/<id>` | 详情额外返回 `regression` 摘要、`regression_runs[]`；tester 若**被指派回归**该缺陷（含已完成/已取消）也能查看，不再因「不是提交人」403 |
+
+**`GET /api/test/tasks` 的回归任务形状**（定死，App 收敛到这套）：待办数组 `todo[]` 里，回归任务行在最外层带 `kind:"regression"`、`bug_id`，并**嵌套一个 `bug{...}` 对象**（含 `id/bug_no/title/state/severity/probability/environment/version_id/version_name/case_no_snapshot/case_title_snapshot` 等缺陷全量字段）与 `regression` 摘要；用例任务行 `kind:"case"`、无 `bug_id`/`bug`。`tasks` 另返回 `regression_enabled`（该客户端是否支持回归）与 `regression_done_today`。
+
+**回归任务的工位**：回归任务**不强制绑定工位**。分配时若未显式给 `station_id`，服务端按「缺陷来源 run 的工位 → 该人最近一条带工位的任务 → 0」顺序兜底；仍兜不到就存 0。`GET /api/test/tasks?station_id=X` 对**回归任务**放宽过滤：`kind='regression'` 且 `station_id=0` 的任务也下发给本人（否则网页/改派产生的无工位回归永远收不到）；用例任务仍严格按工位过滤，不放宽。
+
+**旧客户端兼容**：`runs.kind` 与任务行一样按 `client_version` 分水岭。首个支持回归的版本为 **`0.3.16`**（常量 `REGRESSION_MIN_CLIENT`）；`GET /api/test/tasks?client_version=` 低于该值或未上报时，**不下发任何回归任务**（`todo` 里 `kind` 只会是 `case`，并 `regression_enabled:false`），避免旧版 App 把回归卡当普通用例渲染。旧版 token 仍不能访问 `bugs` / `regressions` / `stats` 前缀。
+
+**结果列表**：`GET /api/test/results` 新增 `kind` 参数，默认 `case`（**回归 run 不进「最新一次」也不出现在默认列表**）；`kind=regression` 只看回归执行，`kind=all` 全看；非法值 400 `kind_invalid`。每一行新增 `kind` 字段。`latest=1` 的去重也只在同 `kind` 内进行，回归 run 永远不会抢占某用例的「最新执行」。`GET /api/test/results/history`、`GET /api/test/runs/completed` 同样默认排除回归 run。
+
+**统计**：`GET /api/test/stats/summary` 的执行数 / 通过 / 不通过 / 通过率 / 完成率 / 缺陷密度一律排除回归（`runs.kind='case'`）；新增回归指标 `regression_runs`（回归执行数）、`regression_pass`、`regression_fail`、`regression_pass_rate`（`pass/(pass+fail)`）、`regression_active`（进行中的回归任务数）。首页今日账新增 `regression_done_today`。
 
 ### 连接总览口径
 
@@ -302,7 +351,7 @@ Server 落库到 `runs.rec_state`（`start_pending/started/stop_pending/stopped/
 - **新建项目只填名字**：`POST /projects` 在同一个事务里建好项目、基线与 `v1.0`，返回 `{project,baseline,version}`，避免建完没有可分配版本。
 - **只停用 / 归档，不删除**：`PUT /projects/<id>` `{active:0}` 与 `PUT /versions/<id>` `{state:"archived"}` 都是软状态；默认项目/版本下拉不再出现，`GET /projects?all=1` 与 `GET /projects/<id>/versions` 仍能查到，历史 run 与结果不受影响。基线不可归档（400 `baseline_not_archivable`）。
 - **版本管理**：新建版本可只勾部分基线用例（`case_ids`，省略=全选），也可从基线追加（`/pull`、`/append`，只接受基线行）；列表展示 `case_count`（本版生效条数）、`diff_total`（新增+修改+剔除）、`state`。
-- **结果页范围**：选中基线时按 `project_id` 看整个项目的历史执行；选中发布版本时按 `version_id` 只看本版。
+- **结果页范围**：项目 / 版本都按具体 id 严格过滤；选中基线只看基线自己的执行，选中发布版本只看本版，不会把其它版本的结果算进来。
 
 ### 复测与历史（P4 口径）
 
@@ -359,12 +408,13 @@ Server 落库到 `runs.rec_state`（`start_pending/started/stop_pending/stopped/
 - `persons(id, name, code, active, created_at)`
 - `stations(id, name, device, agent_id, created_at)`
 - `cases(id, suite, title, precondition, steps, expected, priority, enabled, created_at, updated_at, project_id, version_id, case_no, owner_kind, baseline_case_id, case_type, case_type_raw, module_l1, module_l2, module_l3)` — `owner_kind`: `baseline` / `version`；`module_l1/l2/l3` 为三级模块路径
-- `assignments(id, case_id, person_id, version_id, station_id, assigned_at, due_at, state)` — `state`: 0 待办 / 1 执行中 / 2 取消；**同一版本内一条用例只允许一个人持有待办**（跨执行人互斥），同人同工位判重 `(version_id, case_id, person_id, station_id)` 且 `state=0`，换工位时旧待办自动置 `state=2`
+- `assignments(id, case_id, person_id, version_id, station_id, assigned_at, due_at, state, kind, bug_id)` — `state`: 0 待办 / 1 执行中 / 2 取消；`kind`: `case`（默认）/ `regression`，回归行 `bug_id` 指向缺陷；**同一版本内一条用例只允许一个人持有待办**（跨执行人互斥，仅 `kind='case'`），同人同工位判重 `(version_id, case_id, person_id, station_id)` 且 `state=0`，换工位时旧待办自动置 `state=2`；回归任务另见「缺陷回归」的互斥规则（同一 bug 只一条 active）
 - `projects(id, name, code, active, note, created_at)`；`project_versions(id, project_id, name, kind, source_version_id, baseline_cutoff, state, pkg, note, created_at, archived_at)` — `kind`: `baseline` / `release`
 - `version_pull_items(version_id, baseline_case_id, pulled_at)` — 建版/追加时勾选的凭据
 - `version_case_changes(id, version_id, op, baseline_case_id, case_id, changed_fields, created_at, updated_at)` — `op`: `add` / `modify` / `drop`
-- `runs(id PK, case_id, person_id, assignment_id, station_id, device, session_id, pkg, status, note, started_at, ended_at, video, video_state, uploaded_bytes, video_started_at, rec_state, rec_reason, rec_updated_at, created_at, log_state, log_segments, log_bytes, log_error)` — `status`: `running` / `pass` / `fail` / `skip` / `blocked` / `error` / `cancelled`（作废，默认不出现在结果列表）；`log_state`: `none` / `pending` / `uploaded` / `partial` / `failed` / `expired` / `deleted`；`video_started_at` 是录像 t=0 对应的服务器时间（收到录制端 `started` 事件时写入，只写首次），用于回放时把视频时间对齐到样本时间轴
+- `runs(id PK, case_id, person_id, assignment_id, station_id, device, session_id, pkg, status, note, started_at, ended_at, video, video_state, uploaded_bytes, video_started_at, rec_state, rec_reason, rec_updated_at, created_at, log_state, log_segments, log_bytes, log_error, kind)` — `status`: `running` / `pass` / `fail` / `skip` / `blocked` / `error` / `cancelled`（作废，默认不出现在结果列表）；`kind`: `case`（默认）/ `regression`（回归执行，默认不进结果列表与统计）；`log_state`: `none` / `pending` / `uploaded` / `partial` / `failed` / `expired` / `deleted`；`video_started_at` 是录像 t=0 对应的服务器时间（收到录制端 `started` 事件时写入，只写首次），用于回放时把视频时间对齐到样本时间轴
 - `run_log_segments(run_id, seg, pkg, bytes, lines, started_at, ended_at, uploaded_at, PK(run_id, seg))` — 每段一行，`pkg` 是该段实际采集的包名，用于中途换包后的对账
+- `bugs(...)` + `bug_events(id, bug_id, from_state, to_state, actor_person_id, comment, created_at, event_type, run_id)` — `event_type`: `state`（默认，人工流转）/ `regression`（回归结论，`run_id` 可空）
 
 老库通过 `PRAGMA table_info` + `ALTER TABLE` 自动补列（`runs.pkg`、`sessions.case_run_id` 等），无需手工迁移。
 

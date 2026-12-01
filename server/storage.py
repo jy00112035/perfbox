@@ -10,8 +10,39 @@ import time
 
 FIELDS = [
     "fps", "jank", "frame_p95_ms", "frame_max_ms",
-    "cpu_app", "cpu_total", "mem_pss_mb", "mem_avail_mb", "temp_c",
+    "cpu_app", "cpu_total", "mem_pss_mb", "mem_avail_mb", "mem_total_mb", "temp_c",
+    # dumpsys meminfo 分项 + /proc/meminfo 补充（3 s 内存探针）
+    "java_heap_mb", "native_heap_mb", "graphics_mb", "code_mb", "stack_mb",
+    "private_other_mb", "system_mb", "swap_pss_mb", "views", "activities",
+    "mem_free_mb", "mem_cached_mb", "swap_used_mb",
+    # 整机视角 + PSI（独立 10 s 探针）
+    "sys_total_ram_mb", "sys_free_ram_mb", "sys_used_ram_mb", "sys_lost_ram_mb",
+    "zram_used_mb", "psi_some_avg10", "psi_full_avg10",
 ]
+
+# samples 表在 FIELDS[10:] 之后追加的列。老库由 Store.__init__ 逐列补齐。
+SAMPLE_NEW_COLUMNS = (
+    ("java_heap_mb", "REAL"),
+    ("native_heap_mb", "REAL"),
+    ("graphics_mb", "REAL"),
+    ("code_mb", "REAL"),
+    ("stack_mb", "REAL"),
+    ("private_other_mb", "REAL"),
+    ("system_mb", "REAL"),
+    ("swap_pss_mb", "REAL"),
+    ("views", "INTEGER"),
+    ("activities", "INTEGER"),
+    ("mem_free_mb", "REAL"),
+    ("mem_cached_mb", "REAL"),
+    ("swap_used_mb", "REAL"),
+    ("sys_total_ram_mb", "REAL"),
+    ("sys_free_ram_mb", "REAL"),
+    ("sys_used_ram_mb", "REAL"),
+    ("sys_lost_ram_mb", "REAL"),
+    ("zram_used_mb", "REAL"),
+    ("psi_some_avg10", "REAL"),
+    ("psi_full_avg10", "REAL"),
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -26,7 +57,15 @@ CREATE TABLE IF NOT EXISTS samples (
     ts REAL NOT NULL,
     seq INTEGER NOT NULL,
     fps REAL, jank REAL, frame_p95_ms REAL, frame_max_ms REAL,
-    cpu_app REAL, cpu_total REAL, mem_pss_mb REAL, mem_avail_mb REAL, temp_c REAL,
+    cpu_app REAL, cpu_total REAL, mem_pss_mb REAL, mem_avail_mb REAL,
+    mem_total_mb REAL, temp_c REAL,
+    java_heap_mb REAL, native_heap_mb REAL, graphics_mb REAL, code_mb REAL,
+    stack_mb REAL, private_other_mb REAL, system_mb REAL, swap_pss_mb REAL,
+    views INTEGER, activities INTEGER,
+    mem_free_mb REAL, mem_cached_mb REAL, swap_used_mb REAL,
+    sys_total_ram_mb REAL, sys_free_ram_mb REAL, sys_used_ram_mb REAL,
+    sys_lost_ram_mb REAL, zram_used_mb REAL,
+    psi_some_avg10 REAL, psi_full_avg10 REAL,
     UNIQUE(session_id, device, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_samples_session ON samples(session_id, ts);
@@ -135,7 +174,9 @@ CREATE TABLE IF NOT EXISTS assignments (
     assigned_at REAL, due_at REAL,
     state INTEGER NOT NULL DEFAULT 0,
     version_id INTEGER DEFAULT 0,
-    station_id INTEGER DEFAULT 0
+    station_id INTEGER DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'case',
+    bug_id INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -167,7 +208,8 @@ CREATE TABLE IF NOT EXISTS runs (
     log_state TEXT DEFAULT 'none',
     log_segments INTEGER DEFAULT 0,
     log_bytes INTEGER DEFAULT 0,
-    log_error TEXT DEFAULT ''
+    log_error TEXT DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'case'
 );
 CREATE INDEX IF NOT EXISTS idx_runs_case ON runs(case_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_assignment ON runs(assignment_id);
@@ -242,6 +284,79 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_vcc_case
     WHERE baseline_case_id <> 0;
 CREATE INDEX IF NOT EXISTS idx_vcc_version ON version_case_changes(version_id, op);
 CREATE INDEX IF NOT EXISTS idx_vcc_case_id ON version_case_changes(case_id);
+
+-- ---- accounts / login (M1) ------------------------------------------------
+-- One account per person: login fields live on persons, sessions live here.
+-- Only the SHA-256 of a session token is stored; plaintext exists only in the
+-- login response.
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    person_id INTEGER NOT NULL,
+    created_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    absolute_expires_at REAL NOT NULL DEFAULT 0,
+    last_seen_at REAL DEFAULT 0,
+    client TEXT DEFAULT 'web',
+    user_agent TEXT DEFAULT '',
+    ip TEXT DEFAULT '',
+    revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_person ON auth_sessions(person_id);
+
+-- Global key/value settings. `skip_semantics_cutoff` is written once so that
+-- historical skip records keep the old meaning (scheme B).
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at REAL
+);
+
+-- ---- defects (M2) ---------------------------------------------------------
+CREATE TABLE IF NOT EXISTS bugs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bug_no TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'major',
+    state TEXT NOT NULL DEFAULT 'pending',
+    source TEXT NOT NULL DEFAULT 'manual',
+    run_id TEXT DEFAULT '',
+    case_id INTEGER DEFAULT 0,
+    version_id INTEGER DEFAULT 0,
+    project_id INTEGER DEFAULT 0,
+    case_no_snapshot TEXT DEFAULT '',
+    case_title_snapshot TEXT DEFAULT '',
+    module_snapshot TEXT DEFAULT '',
+    reporter_person_id INTEGER DEFAULT 0,
+    assignee_person_id INTEGER DEFAULT 0,
+    client_uid TEXT DEFAULT '',
+    resolution TEXT DEFAULT '',
+    probability TEXT DEFAULT '',
+    probability_detail TEXT DEFAULT '',
+    environment TEXT DEFAULT '',
+    created_at REAL, updated_at REAL,
+    closed_at REAL DEFAULT 0,
+    deleted_at REAL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bugs_no ON bugs(bug_no) WHERE bug_no <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bugs_client
+    ON bugs(run_id, client_uid) WHERE run_id <> '' AND client_uid <> '';
+CREATE INDEX IF NOT EXISTS idx_bugs_state ON bugs(state, created_at);
+CREATE INDEX IF NOT EXISTS idx_bugs_case ON bugs(case_id);
+CREATE INDEX IF NOT EXISTS idx_bugs_run ON bugs(run_id);
+
+CREATE TABLE IF NOT EXISTS bug_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bug_id INTEGER NOT NULL,
+    from_state TEXT DEFAULT '',
+    to_state TEXT DEFAULT '',
+    actor_person_id INTEGER DEFAULT 0,
+    comment TEXT DEFAULT '',
+    created_at REAL,
+    event_type TEXT NOT NULL DEFAULT 'state',
+    run_id TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_bug_events_bug ON bug_events(bug_id, created_at);
 """
 
 # Indexes on columns that older DBs only get through _ensure_column, so they
@@ -255,6 +370,13 @@ CREATE INDEX IF NOT EXISTS idx_assignments_version ON assignments(version_id, st
 CREATE INDEX IF NOT EXISTS idx_runs_version ON runs(version_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_cases_module
     ON cases(version_id, module_l1, module_l2, module_l3);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_persons_username
+    ON persons(username COLLATE NOCASE) WHERE username <> '';
+CREATE INDEX IF NOT EXISTS idx_bugs_reporter ON bugs(reporter_person_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_bugs_assignee ON bugs(assignee_person_id, state);
+CREATE INDEX IF NOT EXISTS idx_bugs_version ON bugs(version_id, state);
+CREATE INDEX IF NOT EXISTS idx_assignments_kind
+    ON assignments(kind, bug_id, state);
 """
 
 BASELINE_KIND = "baseline"
@@ -280,6 +402,35 @@ NEW_CASE_COLUMNS = (
     ("overlap_refs", "TEXT DEFAULT ''"),
     ("requirement_ref", "TEXT DEFAULT ''"),
 )
+
+ACCOUNT_COLUMNS = (
+    ("username", "TEXT DEFAULT ''"),
+    ("password_hash", "TEXT DEFAULT ''"),
+    ("role", "TEXT DEFAULT 'tester'"),
+    ("must_change_password", "INTEGER DEFAULT 0"),
+    ("password_updated_at", "REAL DEFAULT 0"),
+    ("last_login_at", "REAL DEFAULT 0"),
+    ("session_version", "INTEGER DEFAULT 0"),
+    ("failed_logins", "INTEGER DEFAULT 0"),
+    ("locked_until", "REAL DEFAULT 0"),
+)
+ROLES = ("admin", "lead", "tester")
+BUG_STATES = ("pending", "confirmed", "fixing", "verifying", "closed", "rejected")
+BUG_STATE_LABELS = {
+    "pending": "待确认", "confirmed": "已确认", "fixing": "修复中",
+    "verifying": "待验证", "closed": "已关闭", "rejected": "已拒绝",
+}
+BUG_TERMINAL_STATES = ("closed", "rejected")
+BUG_SEVERITIES = ("blocker", "critical", "major", "minor", "trivial")
+# 出现概率：空串表示「未标注」，老数据一律留空，不臆测。
+BUG_PROBABILITIES = ("always", "high", "occasional", "rare", "once")
+BUG_PROBABILITY_LABELS = {
+    "always": "必现", "high": "高概率", "occasional": "偶现",
+    "rare": "极低", "once": "仅遇到一次", "": "未标注",
+}
+BLOCK_TYPES = ("env_not_ready", "device_issue", "prerequisite_failed",
+               "data_missing", "version_issue", "requirement_unclear", "other")
+SKIP_CUTOFF_KEY = "skip_semantics_cutoff"
 
 CASE_TYPES = ("func", "perf", "other")
 TYPE_LABELS = {"all": "全部", "func": "功能用例", "perf": "性能用例", "other": "其他"}
@@ -331,6 +482,9 @@ class Store:
             # errors.evidence was added after first deploy; older DBs need it.
             # Same PRAGMA-probe migration for the test-platform columns.
             self._ensure_column("errors", "evidence", "TEXT")
+            self._ensure_column("samples", "mem_total_mb", "REAL")
+            for column, decl in SAMPLE_NEW_COLUMNS:
+                self._ensure_column("samples", column, decl)
             self._ensure_column("sessions", "case_run_id", "TEXT DEFAULT ''")
             self._ensure_column("runs", "pkg", "TEXT DEFAULT ''")
             self._ensure_column("runs", "video_started_at", "REAL DEFAULT 0")
@@ -355,6 +509,24 @@ class Store:
             self._ensure_column("runs", "log_segments", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "log_bytes", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "log_error", "TEXT DEFAULT ''")
+            # ---- M1/M2/M3 additive columns (old code ignores them) ----------
+            for column, decl in ACCOUNT_COLUMNS:
+                self._ensure_column("persons", column, decl)
+            self._ensure_column("runs", "block_type", "TEXT DEFAULT ''")
+            self._ensure_column("runs", "skip_reason", "TEXT DEFAULT ''")
+            self._ensure_column("runs", "client_version", "TEXT DEFAULT ''")
+            # 缺陷字段（出现概率 / 具体次数 / 测试环境）。老库补列时留空，
+            # 不回填：历史缺陷确实没有这些信息，空串在界面上显示「未标注」。
+            self._ensure_column("bugs", "probability", "TEXT DEFAULT ''")
+            self._ensure_column("bugs", "probability_detail", "TEXT DEFAULT ''")
+            self._ensure_column("bugs", "environment", "TEXT DEFAULT ''")
+            # 缺陷回归任务（P1）。assignments/runs 用 kind 区分用例与回归，
+            # 老库补列默认 'case'，历史行语义不变；不回填任何历史数据。
+            self._ensure_column("assignments", "kind", "TEXT NOT NULL DEFAULT 'case'")
+            self._ensure_column("assignments", "bug_id", "INTEGER DEFAULT 0")
+            self._ensure_column("runs", "kind", "TEXT NOT NULL DEFAULT 'case'")
+            self._ensure_column("bug_events", "event_type", "TEXT NOT NULL DEFAULT 'state'")
+            self._ensure_column("bug_events", "run_id", "TEXT DEFAULT ''")
             self.db.executescript(POST_MIGRATION_INDEXES)
             self._seed_station_heartbeats()
             self.db.commit()
@@ -362,12 +534,69 @@ class Store:
         # A run left "running" across a server restart would lock its station
         # forever; the design reuses the 12 h session-restore window for this.
         self.expire_stale_runs(12)
+        # Scheme B: freeze the skip semantics switch-over instant. Written once
+        # on the first start of the new build; never derived from a flag.
+        self.skip_cutoff = self._ensure_skip_cutoff()
 
     def _ensure_column(self, table, column, decl):
         """Auto-migrate an older DB. Caller must hold self.lock."""
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}
         if column not in cols:
             self.db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
+
+    # ---- global meta / skip cutoff (scheme B) ------------------------------
+    def meta_get(self, key, default=None):
+        with self.lock:
+            row = self.db.execute("SELECT value FROM app_meta WHERE key=?",
+                                  (key,)).fetchone()
+        return default if row is None else row["value"]
+
+    def meta_set(self, key, value):
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO app_meta(key,value,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                "updated_at=excluded.updated_at", (key, str(value), now))
+            self.db.commit()
+
+    def _ensure_skip_cutoff(self):
+        """Freeze the skip semantics switch-over instant (design §3.4).
+
+        Written exactly once, on the first start of a build that understands
+        scheme B. `runs.ended_at < T0` keeps the old meaning (skip counted as
+        executed); later skips are deferrals. Returns 0 when the value is
+        unreadable so callers fall back to the old semantics and warn.
+        """
+        try:
+            with self.lock:
+                row = self.db.execute(
+                    "SELECT value FROM app_meta WHERE key=?",
+                    (SKIP_CUTOFF_KEY,)).fetchone()
+                if row and row["value"]:
+                    return float(row["value"])
+                now = time.time()
+                self.db.execute(
+                    "INSERT OR IGNORE INTO app_meta(key,value,updated_at) "
+                    "VALUES(?,?,?)", (SKIP_CUTOFF_KEY, "%.3f" % now, now))
+                self.db.commit()
+                return now
+        except (sqlite3.Error, TypeError, ValueError) as exc:
+            print("[storage] skip cutoff unavailable, old semantics kept: %s" % exc)
+            return 0.0
+
+    def skip_counts_as_executed(self, ended_at, status="skip"):
+        """Scheme B: only skips ended before T0 keep counting as executed.
+
+        An unknown cutoff (0) falls back to the old semantics on purpose, so a
+        missing T0 never silently turns every historical skip into a deferral.
+        """
+        if status != "skip":
+            return status not in ("running", "cancelled")
+        cutoff = float(getattr(self, "skip_cutoff", 0) or 0)
+        if cutoff <= 0:
+            return True
+        return float(ended_at or 0) < cutoff
 
     def _seed_station_heartbeats(self):
         """Backfill old `stations.app_seen` into the heartbeat table once.
@@ -672,15 +901,18 @@ class Store:
             # 也没有执行记录（run）。只有已取消 state=2 记录且从未跑过的用例，
             # 会回到未分配；被物理删除分配行但确实跑过的用例仍留在已分配。
             where.append("id NOT IN (SELECT case_id FROM assignments "
-                         "WHERE version_id=? AND state IN (0,1)) AND id NOT IN "
-                         "(SELECT case_id FROM runs WHERE COALESCE(version_id,0)=?)")
+                         "WHERE version_id=? AND state IN (0,1) AND kind='case') AND id NOT IN "
+                         "(SELECT case_id FROM runs WHERE COALESCE(version_id,0)=? "
+                         "AND kind='case')")
             args += [int(unassigned_version)] * 2
         if assigned_version:
             # 已分配 = 有有效分配（state=0/1）或有执行记录，二者满足其一。
             # 取消分配（state=2）不再占用已分配，除非别人仍有待办/已完成或已执行。
+            # 回归任务与回归 run 都不算"该用例已分配"。
             where.append("(id IN (SELECT case_id FROM assignments WHERE version_id=? "
-                         "AND state IN (0,1)) OR id IN (SELECT case_id FROM runs "
-                         "WHERE COALESCE(version_id,0)=?))")
+                         "AND state IN (0,1) AND kind='case') OR id IN "
+                         "(SELECT case_id FROM runs WHERE COALESCE(version_id,0)=? "
+                         "AND kind='case'))")
             args += [int(assigned_version)] * 2
         paths = [p for p in (nodes or []) if isinstance(p, (list, tuple))]
         if paths:
@@ -1285,6 +1517,377 @@ class Store:
         """Soft delete: runs/assignments keep pointing at a readable row."""
         return self._update("persons", pid, {"active": 0}, {"active"})
 
+    # ---- accounts (M1) -----------------------------------------------------
+    def person_by_username(self, username):
+        name = str(username or "").strip()
+        if not name:
+            return {}
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM persons WHERE username=? COLLATE NOCASE",
+                (name,)).fetchone()
+        return dict(row) if row else {}
+
+    def username_taken(self, username, exclude_pid=0):
+        row = self.person_by_username(username)
+        return bool(row) and int(row["id"]) != int(exclude_pid or 0)
+
+    def set_account(self, pid, fields):
+        """Admin-side account write: password hash, role, must-change..."""
+        allowed = {"username", "password_hash", "role", "must_change_password",
+                   "password_updated_at", "session_version", "active",
+                   "failed_logins", "locked_until"}
+        return self._update("persons", pid, fields, allowed)
+
+    def account_view(self, row):
+        """Person row without secrets, plus derived display fields.
+
+        Whitelist on purpose: account management only renders id/name/code/
+        username/role/active plus the derived flags. Password hash, password
+        timestamps, lock counters and session_version must never leave the
+        server, not even to an admin session (nothing in the UI reads them).
+        """
+        row = dict(row)
+        out = {k: row.get(k) for k in
+               ("id", "name", "code", "username", "active")}
+        out["role"] = row.get("role") or "tester"
+        out["must_change_password"] = bool(row.get("must_change_password"))
+        out["last_login_at"] = row.get("last_login_at") or 0
+        out["has_account"] = bool(row.get("username"))
+        out["locked"] = float(row.get("locked_until") or 0) > time.time()
+        return out
+
+    def list_accounts(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM persons ORDER BY active DESC, "
+                "CASE role WHEN 'admin' THEN 0 WHEN 'lead' THEN 1 ELSE 2 END, "
+                "name COLLATE NOCASE").fetchall()
+        return [self.account_view(r) for r in rows]
+
+    def note_login_result(self, pid, ok, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            if ok:
+                self.db.execute(
+                    "UPDATE persons SET last_login_at=?, failed_logins=0, "
+                    "locked_until=0 WHERE id=?", (now, int(pid)))
+            else:
+                self.db.execute(
+                    "UPDATE persons SET failed_logins=COALESCE(failed_logins,0)+1 "
+                    "WHERE id=?", (int(pid),))
+            self.db.commit()
+
+    def bump_session_version(self, pid):
+        with self.lock:
+            self.db.execute(
+                "UPDATE persons SET session_version=COALESCE(session_version,0)+1 "
+                "WHERE id=?", (int(pid),))
+            self.db.commit()
+
+    def create_auth_session(self, token_hash, person_id, expires_at,
+                            absolute_expires_at, client="web", user_agent="",
+                            ip="", now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO auth_sessions(token_hash,person_id,created_at,"
+                "expires_at,absolute_expires_at,last_seen_at,client,user_agent,ip,"
+                "revoked) VALUES(?,?,?,?,?,?,?,?,?,0)",
+                (token_hash, int(person_id), now, float(expires_at),
+                 float(absolute_expires_at), now, str(client or "web")[:16],
+                 str(user_agent or "")[:300], str(ip or "")[:64]))
+            self.db.commit()
+
+    def auth_session(self, token_hash):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM auth_sessions WHERE token_hash=?",
+                (token_hash,)).fetchone()
+        return dict(row) if row else {}
+
+    def touch_auth_session(self, token_hash, expires_at, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "UPDATE auth_sessions SET last_seen_at=?, expires_at=? "
+                "WHERE token_hash=?", (now, float(expires_at), token_hash))
+            self.db.commit()
+
+    def revoke_auth_session(self, token_hash):
+        with self.lock:
+            self.db.execute("UPDATE auth_sessions SET revoked=1 WHERE token_hash=?",
+                            (token_hash,))
+            self.db.commit()
+
+    def revoke_person_sessions(self, pid):
+        with self.lock:
+            self.db.execute(
+                "UPDATE auth_sessions SET revoked=1 WHERE person_id=? AND revoked=0",
+                (int(pid),))
+            self.db.commit()
+
+    def purge_auth_sessions(self, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "DELETE FROM auth_sessions WHERE absolute_expires_at < ? "
+                "OR (revoked=1 AND last_seen_at < ?)",
+                (now - 86400, now - 7 * 86400))
+            self.db.commit()
+
+    # ---- defects (M2) ------------------------------------------------------
+    def _insert_bug_row(self, fields, actor_person_id, now):
+        """Insert one bug + its creation event. Caller holds lock and tx."""
+        data = {
+            "title": str(fields.get("title") or "").strip()[:200],
+            "description": str(fields.get("description") or "")[:8000],
+            "severity": str(fields.get("severity") or "major"),
+            "state": str(fields.get("state") or "pending"),
+            "source": str(fields.get("source") or "manual"),
+            "run_id": str(fields.get("run_id") or ""),
+            "case_id": int(fields.get("case_id") or 0),
+            "version_id": int(fields.get("version_id") or 0),
+            "project_id": int(fields.get("project_id") or 0),
+            "case_no_snapshot": str(fields.get("case_no_snapshot") or "")[:100],
+            "case_title_snapshot": str(fields.get("case_title_snapshot") or "")[:200],
+            "module_snapshot": str(fields.get("module_snapshot") or "")[:300],
+            "reporter_person_id": int(fields.get("reporter_person_id")
+                                      or actor_person_id or 0),
+            "assignee_person_id": int(fields.get("assignee_person_id") or 0),
+            "client_uid": str(fields.get("client_uid") or "")[:100],
+            "resolution": str(fields.get("resolution") or "")[:2000],
+            "probability": str(fields.get("probability") or "")[:16],
+            "probability_detail": str(fields.get("probability_detail") or "")[:200],
+            "environment": str(fields.get("environment") or "")[:500],
+        }
+        cur = self.db.execute(
+            "INSERT INTO bugs(title,description,severity,state,source,run_id,"
+            "case_id,version_id,project_id,case_no_snapshot,case_title_snapshot,"
+            "module_snapshot,reporter_person_id,assignee_person_id,client_uid,"
+            "resolution,probability,probability_detail,environment,"
+            "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (data["title"], data["description"], data["severity"], data["state"],
+             data["source"], data["run_id"], data["case_id"], data["version_id"],
+             data["project_id"], data["case_no_snapshot"],
+             data["case_title_snapshot"], data["module_snapshot"],
+             data["reporter_person_id"], data["assignee_person_id"],
+             data["client_uid"], data["resolution"], data["probability"],
+             data["probability_detail"], data["environment"], now, now))
+        bug_id = int(cur.lastrowid)
+        self.db.execute("UPDATE bugs SET bug_no=? WHERE id=?",
+                        ("BUG-%06d" % bug_id, bug_id))
+        self.db.execute(
+            "INSERT INTO bug_events(bug_id,from_state,to_state,actor_person_id,"
+            "comment,created_at) VALUES(?,?,?,?,?,?)",
+            (bug_id, "", data["state"], int(actor_person_id or 0),
+             "创建" if data["source"] == "manual" else "执行中发现", now))
+        return bug_id
+
+    def create_bug(self, fields, actor_person_id=0, now=None):
+        """Insert one bug and its first state event inside one transaction."""
+        now = time.time() if now is None else float(now)
+        with self.lock, self.db:
+            bug_id = self._insert_bug_row(fields, actor_person_id, now)
+        return self.get_bug(bug_id)
+
+    def get_bug(self, bug_id, include_deleted=False):
+        sql = "SELECT * FROM bugs WHERE id=?"
+        if not include_deleted:
+            sql += " AND COALESCE(deleted_at,0)=0"
+        with self.lock:
+            row = self.db.execute(sql, (int(bug_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def list_bugs(self, state="", severity="", probability="", project_id=0,
+                  version_id=0, case_id=0, run_id="", assignee_person_id=0,
+                  reporter_person_id=0, source="", q="", person_id=0,
+                  regression="", module="", limit=50, offset=0):
+        where, args = ["COALESCE(b.deleted_at,0)=0"], []
+        if state:
+            where.append("b.state=?")
+            args.append(state)
+        if severity:
+            where.append("b.severity=?")
+            args.append(severity)
+        if probability:
+            where.append("b.probability=?")
+            args.append(probability)
+        if project_id:
+            where.append("b.project_id=?")
+            args.append(int(project_id))
+        if version_id:
+            where.append("b.version_id=?")
+            args.append(int(version_id))
+        if case_id:
+            where.append("b.case_id=?")
+            args.append(int(case_id))
+        if run_id:
+            where.append("b.run_id=?")
+            args.append(run_id)
+        if assignee_person_id:
+            where.append("b.assignee_person_id=?")
+            args.append(int(assignee_person_id))
+        if reporter_person_id:
+            where.append("b.reporter_person_id=?")
+            args.append(int(reporter_person_id))
+        if source:
+            where.append("b.source=?")
+            args.append(source)
+        if person_id:
+            where.append("(b.reporter_person_id=? OR b.assignee_person_id=?)")
+            args.extend([int(person_id), int(person_id)])
+        if module:
+            # 模块快照形如「一级 / 二级 / 三级」；选中上级时把下级一并包含。
+            where.append("(b.module_snapshot=? OR b.module_snapshot LIKE ?)")
+            args.extend([module, module + " / %"])
+        if q:
+            needle = "%" + q.lower() + "%"
+            where.append("(LOWER(b.title) LIKE ? OR LOWER(b.description) LIKE ? "
+                         "OR LOWER(b.case_no_snapshot) LIKE ? OR LOWER(b.bug_no) LIKE ?)")
+            args.extend([needle] * 4)
+        if regression:
+            # 回归状态筛选：unassigned / todo / doing / passed / failed
+            if regression == "unassigned":
+                where.append("NOT EXISTS (SELECT 1 FROM assignments a "
+                             "WHERE a.kind='regression' AND a.bug_id=b.id "
+                             "AND a.state IN (0,1))")
+            elif regression in ("todo", "doing"):
+                st = 0 if regression == "todo" else 1
+                where.append("EXISTS (SELECT 1 FROM assignments a "
+                             "WHERE a.kind='regression' AND a.bug_id=b.id "
+                             "AND a.state=?)")
+                args.append(st)
+            elif regression in ("passed", "failed"):
+                ev = "closed" if regression == "passed" else "fixing"
+                where.append("b.state=? AND EXISTS (SELECT 1 FROM bug_events e "
+                             "WHERE e.bug_id=b.id AND e.event_type='regression' "
+                             "AND e.to_state=?)")
+                args.extend([ev, ev])
+        base = ("FROM bugs b LEFT JOIN persons rp ON rp.id=b.reporter_person_id "
+                "LEFT JOIN persons ap ON ap.id=b.assignee_person_id "
+                "LEFT JOIN project_versions v ON v.id=b.version_id ")
+        where_sql = " WHERE " + " AND ".join(where)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT b.*, COALESCE(rp.name,'') AS reporter_name, "
+                "COALESCE(ap.name,'') AS assignee_name, "
+                "COALESCE(v.name,'') AS version_name " + base + where_sql +
+                " ORDER BY b.created_at DESC, b.id DESC LIMIT ? OFFSET ?",
+                args + [int(limit), int(offset)]).fetchall()
+            total = self.db.execute("SELECT COUNT(*) " + base + where_sql,
+                                    args).fetchone()[0]
+        return [dict(r) for r in rows], int(total)
+
+    def bug_modules(self, reporter_person_id=0, project_id=0, version_id=0):
+        """我提交的缺陷里出现过的模块（module_snapshot 去重），供执行端筛选。"""
+        where, args = ["COALESCE(deleted_at,0)=0", "module_snapshot<>''"], []
+        if reporter_person_id:
+            where.append("reporter_person_id=?")
+            args.append(int(reporter_person_id))
+        if project_id:
+            where.append("project_id=?")
+            args.append(int(project_id))
+        if version_id:
+            where.append("version_id=?")
+            args.append(int(version_id))
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT module_snapshot FROM bugs WHERE " + " AND ".join(where) +
+                " GROUP BY module_snapshot ORDER BY module_snapshot", args).fetchall()
+        return [r[0] for r in rows]
+
+    def update_bug(self, bug_id, fields):
+        allowed = {"title", "description", "severity", "assignee_person_id",
+                   "resolution", "probability", "probability_detail",
+                   "environment"}
+        sets, args = [], []
+        for key, value in fields.items():
+            if key in allowed:
+                sets.append("%s=?" % key)
+                args.append(value)
+        if not sets:
+            return False
+        sets.append("updated_at=?")
+        args.append(time.time())
+        args.append(int(bug_id))
+        with self.lock:
+            self.db.execute("UPDATE bugs SET %s WHERE id=?" % ", ".join(sets), args)
+            self.db.commit()
+        return True
+
+    def change_bug_state(self, bug_id, to_state, actor_person_id, comment=""):
+        """Move a bug to another state + write the timeline event, atomically."""
+        now = time.time()
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM bugs WHERE id=?",
+                                  (int(bug_id),)).fetchone()
+            if not row:
+                return {}
+            cur = row["state"]
+            if cur == to_state:
+                return {"duplicate": True, "bug": dict(row)}
+            self.db.execute(
+                "UPDATE bugs SET state=?, updated_at=?, closed_at=? WHERE id=?",
+                (to_state, now, now if to_state in BUG_TERMINAL_STATES else 0,
+                 int(bug_id)))
+            self.db.execute(
+                "INSERT INTO bug_events(bug_id,from_state,to_state,actor_person_id,"
+                "comment,created_at) VALUES(?,?,?,?,?,?)",
+                (int(bug_id), cur, to_state, int(actor_person_id or 0),
+                 str(comment or "")[:2000], now))
+        return {"duplicate": False, "bug": self.get_bug(bug_id)}
+
+    def bug_events(self, bug_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT e.*, COALESCE(p.name,'') AS actor_name "
+                "FROM bug_events e LEFT JOIN persons p ON p.id=e.actor_person_id "
+                "WHERE e.bug_id=? ORDER BY e.created_at, e.id",
+                (int(bug_id),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def bugs_for_run(self, run_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM bugs WHERE run_id=? AND COALESCE(deleted_at,0)=0 "
+                "ORDER BY id", (str(run_id),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def bug_counts_by_run(self, run_ids):
+        ids = [str(r) for r in (run_ids or []) if r]
+        if not ids:
+            return {}
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT run_id, COUNT(*) AS n FROM bugs WHERE run_id IN (%s) "
+                "AND COALESCE(deleted_at,0)=0 GROUP BY run_id"
+                % ",".join("?" * len(ids)), ids).fetchall()
+        return {r["run_id"]: int(r["n"]) for r in rows}
+
+    def count_bugs(self, project_id=0, version_id=0, date_from=None, date_to=None,
+                   source=""):
+        where, args = ["COALESCE(deleted_at,0)=0"], []
+        if project_id:
+            where.append("project_id=?")
+            args.append(int(project_id))
+        if version_id:
+            where.append("version_id=?")
+            args.append(int(version_id))
+        if source:
+            where.append("source=?")
+            args.append(source)
+        if date_from is not None:
+            where.append("created_at>=?")
+            args.append(float(date_from))
+        if date_to is not None:
+            where.append("created_at<?")
+            args.append(float(date_to))
+        with self.lock:
+            row = self.db.execute("SELECT COUNT(*) FROM bugs WHERE " +
+                                  " AND ".join(where), args).fetchone()
+        return int(row[0])
+
     # ---- test platform: stations -------------------------------------------
     def list_stations(self):
         with self.lock:
@@ -1829,7 +2432,8 @@ class Store:
 
     # ---- test platform: assignments ----------------------------------------
     @staticmethod
-    def _assignment_where(person_id=None, state=None, version_id=0, station_id=None):
+    def _assignment_where(person_id=None, state=None, version_id=0, station_id=None,
+                          kind=None, bug_id=None, station_lenient=False):
         where, args = [], []
         if person_id:
             where.append("a.person_id=?")
@@ -1841,13 +2445,28 @@ class Store:
             where.append("a.version_id=?")
             args.append(int(version_id))
         if station_id is not None:
-            where.append("COALESCE(a.station_id,0)=?")
+            if station_lenient:
+                # 回归任务可以没有工位（station_id=0，网页/手工分配或原工位
+                # 已不可用）：没有工位的回归仍下发给本人，不能被工位过滤掉。
+                where.append("(COALESCE(a.station_id,0)=? OR "
+                             "(a.kind='regression' AND COALESCE(a.station_id,0)=0))")
+            else:
+                where.append("COALESCE(a.station_id,0)=?")
             args.append(int(station_id))
+        if kind:
+            where.append("a.kind=?")
+            args.append(str(kind))
+        if bug_id:
+            where.append("a.bug_id=?")
+            args.append(int(bug_id))
         return ((" WHERE " + " AND ".join(where)) if where else ""), args
 
     def list_assignments(self, person_id=None, state=None, limit=1000, version_id=0,
-                         station_id=None):
-        clause, args = self._assignment_where(person_id, state, version_id, station_id)
+                         station_id=None, kind=None, bug_id=None,
+                         station_lenient=False):
+        clause, args = self._assignment_where(person_id, state, version_id, station_id,
+                                              kind=kind, bug_id=bug_id,
+                                              station_lenient=station_lenient)
         sql = ("SELECT a.*, c.title AS case_title, c.suite AS case_suite, "
                "c.case_no AS case_no, c.case_type AS case_type, "
                "c.priority AS case_priority, c.enabled AS case_enabled, "
@@ -1877,8 +2496,9 @@ class Store:
         return [dict(r) for r in rows]
 
     def count_assignments(self, person_id=None, state=None, version_id=0,
-                          station_id=None):
-        clause, args = self._assignment_where(person_id, state, version_id, station_id)
+                          station_id=None, kind=None, bug_id=None):
+        clause, args = self._assignment_where(person_id, state, version_id, station_id,
+                                              kind=kind, bug_id=bug_id)
         with self.lock:
             return int(self.db.execute(
                 "SELECT COUNT(*) FROM assignments a" + clause, args).fetchone()[0])
@@ -1905,13 +2525,14 @@ class Store:
         now = time.time()
         with self.lock:
             rows = self.db.execute(
-                "SELECT a.case_id, a.state, a.person_id, "
+                "SELECT a.id, a.case_id, a.state, a.person_id, "
                 "COALESCE(p.name,'') AS person_name, a.due_at "
                 "FROM assignments a LEFT JOIN persons p ON p.id=a.person_id "
-                "WHERE a.version_id=? AND a.state IN (0,1)",
+                "WHERE a.version_id=? AND a.state IN (0,1) AND a.kind='case'",
                 (int(version_id),)).fetchall()
         assigned, pending, done, overdue = set(), set(), set(), set()
         people = {}
+        state_one = []  # assignments marked done at start; confirmed by runs below
         for row in rows:
             cid = row["case_id"]
             if cid not in ids:
@@ -1930,24 +2551,40 @@ class Store:
                     overdue.add(cid)
                     person["overdue"].add(cid)
             elif row["state"] == 1:
-                done.add(cid)
-                person["done"].add(cid)
+                state_one.append(row)
         # 有执行记录但分配记录已被物理删除的用例：仍然算已分配，并计入已执行。
+        # 方案 B：切点后的 skip 是暂缓，不算“已执行”；切点前的 skip 仍算。
         with self.lock:
             run_rows = self.db.execute(
-                "SELECT r.case_id, r.person_id, "
-                "COALESCE(p.name,'') AS person_name, "
-                "MAX(CASE WHEN r.status<>'cancelled' THEN 1 ELSE 0 END) AS effective "
+                "SELECT r.case_id, r.person_id, r.assignment_id, r.status, "
+                "r.ended_at, COALESCE(p.name,'') AS person_name "
                 "FROM runs r LEFT JOIN persons p ON p.id=r.person_id "
-                "WHERE COALESCE(r.version_id,0)=? "
-                "GROUP BY r.case_id, r.person_id",
+                "WHERE COALESCE(r.version_id,0)=? AND r.kind='case'",
                 (int(version_id),)).fetchall()
+        runs_by_assignment = {}
+        for row in run_rows:
+            aid = int(row["assignment_id"] or 0)
+            if aid:
+                runs_by_assignment.setdefault(aid, []).append(row)
+        for row in state_one:
+            aid = int(row["id"] or 0)
+            r_runs = runs_by_assignment.get(aid)
+            if r_runs is None:
+                r_runs = [r for r in run_rows
+                          if r["case_id"] == row["case_id"]
+                          and r["person_id"] == row["person_id"]]
+            effective = any(self.skip_counts_as_executed(r["ended_at"], r["status"])
+                            for r in r_runs)
+            if effective or not r_runs:
+                cid = row["case_id"]
+                done.add(cid)
+                people[int(row["person_id"])]["done"].add(cid)
         for row in run_rows:
             cid = row["case_id"]
             if cid not in ids:
                 continue  # 停用/移出版本的执行记录同样不计入
             assigned.add(cid)
-            effective = bool(row["effective"])
+            effective = self.skip_counts_as_executed(row["ended_at"], row["status"])
             if effective:
                 done.add(cid)
             pid = int(row["person_id"] or 0)
@@ -2073,7 +2710,8 @@ class Store:
                 vid = int(version_id or (row["v"] if row else 0))
                 dup = self.db.execute(
                     "SELECT id FROM assignments WHERE version_id=? AND case_id=? "
-                    "AND person_id=? AND COALESCE(station_id,0)=? AND state=0",
+                    "AND person_id=? AND COALESCE(station_id,0)=? AND state=0 "
+                    "AND kind='case'",
                     (vid, cid, person_id, int(station_id or 0))).fetchone()
                 if dup:
                     skipped.append(dup["id"])
@@ -2084,6 +2722,7 @@ class Store:
                     "LEFT JOIN persons p ON p.id=a.person_id "
                     "LEFT JOIN stations s ON s.id=a.station_id "
                     "WHERE a.version_id=? AND a.case_id=? AND a.state=0 "
+                    "AND a.kind='case' "
                     "AND a.person_id<>? ORDER BY a.id",
                     (vid, cid, person_id)).fetchall()
                 if holders:
@@ -2094,7 +2733,8 @@ class Store:
                     continue
                 old = self.db.execute(
                     "SELECT id FROM assignments WHERE version_id=? AND case_id=? "
-                    "AND person_id=? AND state=0 AND COALESCE(station_id,0)<>?",
+                    "AND person_id=? AND state=0 AND kind='case' "
+                    "AND COALESCE(station_id,0)<>?",
                     (vid, cid, person_id, int(station_id or 0))).fetchall()
                 busy = any(self.db.execute(
                     "SELECT 1 FROM runs WHERE assignment_id=? AND status='running' LIMIT 1",
@@ -2124,12 +2764,180 @@ class Store:
             self.db.commit()
             return "cancelled" if cur.rowcount else ""
 
+    # ---- defect regression tasks (P1) --------------------------------------
+    REGRESSION_KIND = "regression"
+
+    def active_regression(self, bug_id):
+        """该缺陷当前 active（state 0/1）的回归任务；同一时刻至多一条。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT a.*, COALESCE(p.name,'') AS person_name, "
+                "COALESCE(s.name,'') AS station_name "
+                "FROM assignments a LEFT JOIN persons p ON p.id=a.person_id "
+                "LEFT JOIN stations s ON s.id=a.station_id "
+                "WHERE a.kind='regression' AND a.bug_id=? AND a.state IN (0,1) "
+                "ORDER BY a.id DESC LIMIT 1", (int(bug_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def person_station_hint(self, person_id):
+        """该人最近一次带工位的任务工位；用来给没填工位的回归兜底。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT station_id FROM assignments WHERE person_id=? "
+                "AND COALESCE(station_id,0)>0 ORDER BY id DESC LIMIT 1",
+                (int(person_id),)).fetchone()
+        return int(row[0]) if row else 0
+
+    def default_regression_station(self, bug, person_id):
+        """回归任务默认工位：缺陷来源 run 的工位 → 该人最近任务工位 → 0。"""
+        run = self.get_run(bug.get("run_id")) if bug.get("run_id") else {}
+        st = int((run or {}).get("station_id") or 0)
+        if st:
+            return st
+        return self.person_station_hint(person_id)
+
+    def create_regression_task(self, bug, person_id, station_id=0, due_at=None):
+        """分配/改派回归任务。
+
+        规则：同一 bug 同一时刻只允许一条 active 回归；改派时把旧行置 state=2。
+        返回 (assignment, moved_ids)。调用方负责校验 bug 状态与权限。
+        """
+        now = time.time()
+        bug_id = int(bug["id"])
+        case_id = int(bug.get("case_id") or 0)
+        version_id = int(bug.get("version_id") or 0)
+        moved = []
+        with self.lock, self.db:
+            rows = self.db.execute(
+                "SELECT id FROM assignments WHERE kind='regression' AND bug_id=? "
+                "AND state IN (0,1)", (bug_id,)).fetchall()
+            for row in rows:
+                self.db.execute("UPDATE assignments SET state=2 WHERE id=?",
+                                (row["id"],))
+                moved.append(row["id"])
+            cur = self.db.execute(
+                "INSERT INTO assignments(case_id,person_id,assigned_at,due_at,state,"
+                "version_id,station_id,kind,bug_id) VALUES(?,?,?,?,0,?,?,'regression',?)",
+                (case_id, int(person_id), now, due_at, version_id,
+                 int(station_id or 0), bug_id))
+            aid = int(cur.lastrowid)
+        return self.get_assignment_with_names(aid), moved
+
+    def get_assignment_with_names(self, aid):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT a.*, COALESCE(p.name,'') AS person_name, "
+                "COALESCE(s.name,'') AS station_name "
+                "FROM assignments a LEFT JOIN persons p ON p.id=a.person_id "
+                "LEFT JOIN stations s ON s.id=a.station_id WHERE a.id=?",
+                (int(aid),)).fetchone()
+        return dict(row) if row else {}
+
+    def last_regression_event(self, bug_id):
+        """最近一条回归结论事件（用于「未分配时显示上次通过/不通过」）。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM bug_events WHERE bug_id=? AND event_type='regression' "
+                "ORDER BY created_at DESC, id DESC LIMIT 1", (int(bug_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def regression_assigned_to(self, bug_id, person_id):
+        """该缺陷是否曾/正分配给这个人做回归（含已完成、已取消）。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT 1 FROM assignments WHERE kind='regression' AND bug_id=? "
+                "AND person_id=? LIMIT 1", (int(bug_id), int(person_id))).fetchone()
+        return bool(row)
+
+    def regression_runs(self, bug_id):
+        """该缺陷已完成的回归执行（含结论）。"""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT r.id, r.status, r.note, r.started_at, r.ended_at, "
+                "r.person_id, COALESCE(p.name,'') AS person_name, "
+                "r.assignment_id, r.video, r.video_state, r.session_id "
+                "FROM runs r LEFT JOIN persons p ON p.id=r.person_id "
+                "WHERE r.kind='regression' AND r.assignment_id IN "
+                "(SELECT id FROM assignments WHERE kind='regression' AND bug_id=?) "
+                "ORDER BY r.started_at DESC, r.created_at DESC LIMIT 20",
+                (int(bug_id),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_regressions(self, state="", person_id=0, project_id=0, version_id=0,
+                         limit=100, offset=0):
+        """回归任务列表（服务端 UI / 看板）。"""
+        where = ["a.kind='regression'"]
+        args = []
+        if state == "todo":
+            where.append("a.state=0")
+        elif state == "doing":
+            where.append("a.state=1")
+        elif state == "cancelled":
+            where.append("a.state=2")
+        elif state == "active":
+            where.append("a.state IN (0,1)")
+        if person_id:
+            where.append("a.person_id=?")
+            args.append(int(person_id))
+        if project_id:
+            where.append("COALESCE(b.project_id,0)=?")
+            args.append(int(project_id))
+        if version_id:
+            where.append("a.version_id=?")
+            args.append(int(version_id))
+        base = ("FROM assignments a JOIN bugs b ON b.id=a.bug_id "
+                "LEFT JOIN persons p ON p.id=a.person_id "
+                "LEFT JOIN stations s ON s.id=a.station_id "
+                "LEFT JOIN project_versions v ON v.id=a.version_id ")
+        where_sql = " WHERE " + " AND ".join(where)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT a.*, b.bug_no, b.title AS bug_title, b.state AS bug_state, "
+                "b.severity AS bug_severity, b.probability AS bug_probability, "
+                "b.environment AS bug_environment, COALESCE(p.name,'') AS person_name, "
+                "COALESCE(s.name,'') AS station_name, COALESCE(v.name,'') AS version_name "
+                + base + where_sql +
+                " ORDER BY a.id DESC LIMIT ? OFFSET ?",
+                args + [int(limit), int(offset)]).fetchall()
+            total = self.db.execute("SELECT COUNT(*) " + base + where_sql,
+                                    args).fetchone()[0]
+        return [dict(r) for r in rows], int(total)
+
+    def regression_result(self, bug, assignment_id, result, comment="",
+                          actor_person_id=0, run_id=""):
+        """回写回归结论：pass→closed / fail→fixing，并写 bug_events 留痕。
+
+        不自动挂子缺陷（甲方决定）；不通过原因写在 comment 里。
+        返回 (bug, event_id)。
+        """
+        now = time.time()
+        to_state = "closed" if result == "pass" else "fixing"
+        bug_id = int(bug["id"])
+        with self.lock, self.db:
+            row = self.db.execute("SELECT state FROM bugs WHERE id=?",
+                                  (bug_id,)).fetchone()
+            from_state = row["state"] if row else ""
+            self.db.execute(
+                "UPDATE bugs SET state=?, updated_at=?, closed_at=? WHERE id=?",
+                (to_state, now, now if to_state in BUG_TERMINAL_STATES else 0,
+                 bug_id))
+            cur = self.db.execute(
+                "INSERT INTO bug_events(bug_id,from_state,to_state,actor_person_id,"
+                "comment,created_at,event_type,run_id) VALUES(?,?,?,?,?,?,'regression',?)",
+                (bug_id, from_state, to_state, int(actor_person_id or 0),
+                 str(comment or "")[:2000], now, str(run_id or "")))
+            if assignment_id:
+                self.db.execute(
+                    "UPDATE assignments SET state=2 WHERE id=? AND kind='regression'",
+                    (int(assignment_id),))
+        return self.get_bug(bug_id), int(cur.lastrowid)
+
     # ---- test platform: runs -----------------------------------------------
     def create_run(self, run_id, case_id, person_id, station_id, device="",
                    assignment_id=None, session_id="", pkg="", version_id=0,
                    executor_version="", executor_code=0,
                    recorder_version="", recorder_code=0, rerun_of="",
-                   recorder_uid="", recorder_name=""):
+                   recorder_uid="", recorder_name="", kind="case"):
         now = time.time()
         with self.lock:
             if not version_id:
@@ -2140,14 +2948,15 @@ class Store:
                 "INSERT INTO runs(id,case_id,person_id,assignment_id,station_id,device,"
                 "session_id,pkg,status,note,started_at,video,video_state,"
                 "uploaded_bytes,created_at,version_id,executor_version,executor_code,"
-                "recorder_version,recorder_code,rerun_of,recorder_uid,recorder_name) "
-                "VALUES(?,?,?,?,?,?,?,?,'running','',?, '', 'none',0,?,?,?,?,?,?,?,?,?)",
+                "recorder_version,recorder_code,rerun_of,recorder_uid,recorder_name,kind) "
+                "VALUES(?,?,?,?,?,?,?,?,'running','',?, '', 'none',0,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, case_id, person_id, assignment_id, station_id, device,
                  session_id, pkg, now, now, int(version_id),
                  str(executor_version or "")[:32], int(executor_code or 0),
                  str(recorder_version or "")[:32], int(recorder_code or 0),
                  str(rerun_of or ""), str(recorder_uid or "")[:120],
-                 str(recorder_name or "")[:80]))
+                 str(recorder_name or "")[:80],
+                 "regression" if str(kind) == "regression" else "case"))
             if assignment_id:
                 self.db.execute("UPDATE assignments SET state=1 WHERE id=?",
                                 (assignment_id,))
@@ -2174,6 +2983,74 @@ class Store:
                 (status, note, time.time(), video_state, rid))
             self.db.commit()
             return cur.rowcount > 0
+
+    def finish_run_with_bugs(self, rid, status, note="", video_state="none",
+                             bugs=None, block_type="", skip_reason="",
+                             client_version="", actor_person_id=0):
+        """Close a run, persist its defects and move the assignment atomically.
+
+        One transaction covers: defect inserts, the run UPDATE and the skip
+        rollback of `assignments.state`. Any failure leaves the run `running`
+        so the App can retry safely. Duplicate (run_id, client_uid) defects are
+        skipped instead of inserted twice.
+        """
+        now = time.time()
+        inserted = []
+        with self.lock, self.db:
+            run = self.db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+            if not run or run["status"] != "running":
+                return {"ok": False, "run": dict(run) if run else {},
+                        "bugs": [], "duplicates": 0}
+            snap = {}
+            if run["case_id"]:
+                row = self.db.execute(
+                    "SELECT c.case_no, c.title, c.module_l1, c.module_l2, "
+                    "c.module_l3, c.version_id, c.project_id, v.name AS version_name "
+                    "FROM cases c LEFT JOIN project_versions v ON v.id=c.version_id "
+                    "WHERE c.id=?", (int(run["case_id"]),)).fetchone()
+                if row:
+                    snap = dict(row)
+            duplicates = 0
+            for item in bugs or []:
+                uid = str(item.get("client_uid") or "")[:100]
+                if uid:
+                    dup = self.db.execute(
+                        "SELECT id FROM bugs WHERE run_id=? AND client_uid=?",
+                        (rid, uid)).fetchone()
+                    if dup:
+                        duplicates += 1
+                        continue
+                fields = dict(item)
+                fields.update({
+                    "source": "run", "run_id": rid,
+                    "case_id": int(run["case_id"] or 0),
+                    "version_id": int(snap.get("version_id") or 0),
+                    "project_id": int(snap.get("project_id") or 0),
+                    "case_no_snapshot": snap.get("case_no") or "",
+                    "case_title_snapshot": snap.get("title") or "",
+                    "module_snapshot": " / ".join(
+                        [x for x in (snap.get("module_l1"), snap.get("module_l2"),
+                                     snap.get("module_l3")) if x]),
+                    "reporter_person_id": int(run["person_id"] or 0),
+                })
+                fields.setdefault("client_uid", uid)
+                inserted.append(self._insert_bug_row(fields, actor_person_id, now))
+            cur = self.db.execute(
+                "UPDATE runs SET status=?, note=?, ended_at=?, video_state=?, "
+                "block_type=?, skip_reason=?, client_version=? "
+                "WHERE id=? AND status='running'",
+                (status, note, now, video_state, str(block_type or "")[:40],
+                 str(skip_reason or "")[:1000], str(client_version or "")[:32], rid))
+            if cur.rowcount and status == "skip" and run["assignment_id"]:
+                other = self.db.execute(
+                    "SELECT 1 FROM runs WHERE assignment_id=? AND status='running' "
+                    "AND id<>? LIMIT 1", (int(run["assignment_id"]), rid)).fetchone()
+                if not other:
+                    self.db.execute("UPDATE assignments SET state=0 WHERE id=?",
+                                    (int(run["assignment_id"]),))
+        out = {"ok": True, "run": self.get_run(rid), "duplicates": duplicates,
+               "bugs": [self.get_bug(bid) for bid in inserted]}
+        return out
 
     def cancel_run(self, rid, note="cancelled"):
         """Void a running run: status='cancelled', assignment back to todo.
@@ -2389,8 +3266,16 @@ class Store:
                      day_start=None, day_end=None, limit=50, offset=0,
                      version_id=0, latest=False, ended_start=None, ended_end=None,
                      include_voided=False, project_id=0, q="",
-                     station_id=0, log_state="", video_state=""):
+                     station_id=0, log_state="", video_state="", kind=None):
         where, args = [], []
+        # kind: None → 只看用例执行（默认，回归 run 不进「最新一次」与列表）；
+        # 'regression' → 只看回归 run；'all' → 全部。
+        if kind == "regression":
+            where.append("r.kind='regression'")
+        elif kind == "all":
+            pass
+        else:
+            where.append("r.kind='case'")
         if q:
             # 用例标题 / 用例编号 / 备注；转义 % _ \，ASCII 大小写不敏感（SQLite LIKE 默认）
             like = "%" + (q.replace("\\", "\\\\").replace("%", "\\%")
@@ -2464,35 +3349,192 @@ class Store:
         return [dict(r) for r in rows], int(total)
 
     def count_finished_runs(self, person_id, day_start, day_end):
-        """今天跑完了哪些：按结束时间落在当天，作废 run 不计。"""
+        """今天跑完了哪些：按结束时间落在当天，作废 run 不计。
+
+        方案 B：切点后的 skip 是暂缓，不算完成；切点前的 skip 仍算。
+        """
+        cutoff = float(getattr(self, "skip_cutoff", 0) or 0)
         with self.lock:
             row = self.db.execute(
-                "SELECT COUNT(*) FROM runs WHERE person_id=? "
-                "AND status NOT IN ('running','cancelled') "
+                "SELECT COUNT(*) FROM runs WHERE kind='case' AND person_id=? "
+                "AND (status IN ('pass','fail','blocked','error') "
+                "     OR (status='skip' AND (? <= 0 OR ended_at < ?))) "
+                "AND ended_at IS NOT NULL AND ended_at>=? AND ended_at<?",
+                (person_id, cutoff, cutoff, day_start, day_end)).fetchone()
+        return int(row[0])
+
+    def count_regression_runs(self, person_id, day_start, day_end):
+        """某人今天完成的回归数（单独计数，不混入执行数）。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT COUNT(*) FROM runs WHERE kind='regression' AND person_id=? "
+                "AND status IN ('pass','fail','blocked','error','skip') "
                 "AND ended_at IS NOT NULL AND ended_at>=? AND ended_at<?",
                 (person_id, day_start, day_end)).fetchone()
         return int(row[0])
 
     def today_counts(self, day_start, day_end):
-        """今日账：按结束时间落天，作废 run 不算；进行中单列。"""
+        """今日账：按结束时间落天，作废 run 不算；进行中单列。
+
+        方案 B：切点后的 skip 单列 `deferred`，不进 `done`；切点前的 skip
+        仍算完成（`skip` 字段保留全部 skip 数，便于页面展示）。
+        """
+        cutoff = float(getattr(self, "skip_cutoff", 0) or 0)
         with self.lock:
             rows = self.db.execute(
-                "SELECT status, COUNT(*) AS n FROM runs "
-                "WHERE status NOT IN ('running','cancelled') "
+                "SELECT status, COUNT(*) AS n, "
+                "SUM(CASE WHEN status='skip' AND ended_at >= ? THEN 1 ELSE 0 END) "
+                "AS deferred FROM runs "
+                "WHERE kind='case' AND status NOT IN ('running','cancelled') "
                 "AND ended_at IS NOT NULL AND ended_at>=? AND ended_at<? "
-                "GROUP BY status", (day_start, day_end)).fetchall()
+                "GROUP BY status", (cutoff, day_start, day_end)).fetchall()
             running = self.db.execute(
                 "SELECT COUNT(*) FROM runs WHERE status='running'").fetchone()[0]
+            reg = self.db.execute(
+                "SELECT COUNT(*) FROM runs WHERE kind='regression' "
+                "AND status IN ('pass','fail','blocked','error','skip') "
+                "AND ended_at IS NOT NULL AND ended_at>=? AND ended_at<?",
+                (day_start, day_end)).fetchone()[0]
         counts = {r["status"]: int(r["n"]) for r in rows}
+        deferred = sum(int(r["deferred"] or 0) for r in rows if r["status"] == "skip")
+        done = sum(counts.values()) - deferred
         return {
             "date": time.strftime("%Y-%m-%d", time.localtime(day_start)),
-            "done": sum(counts.values()),
+            "done": done,
             "pass": counts.get("pass", 0),
             "fail": counts.get("fail", 0),
             "skip": counts.get("skip", 0),
+            "deferred": deferred,
             "blocked": counts.get("blocked", 0),
             "error": counts.get("error", 0),
             "running": int(running),
+            "regression_done_today": int(reg),
+            "pass_rate": (round(counts.get("pass", 0) /
+                                float(counts.get("pass", 0) + counts.get("fail", 0)), 4)
+                          if (counts.get("pass", 0) + counts.get("fail", 0)) else 0),
+            "skip_cutoff": cutoff,
+        }
+
+    def stats_summary(self, project_id=0, version_id=0, date_from=None,
+                      date_to=None):
+        """Unified counters for the stats page (design §6.5).
+
+        执行数 = pass/fail/blocked + 切点前 skip；通过率 = pass/(pass+fail)，
+        block/skip 都不进分母；完成率沿用 assignment_summary 的口径。
+        """
+        cutoff = float(getattr(self, "skip_cutoff", 0) or 0)
+        where, args = ["r.status NOT IN ('running','cancelled')", "r.kind='case'"], []
+        if version_id:
+            where.append("COALESCE(r.version_id,0)=?")
+            args.append(int(version_id))
+        if project_id:
+            where.append("COALESCE(c.project_id,0)=?")
+            args.append(int(project_id))
+        if date_from is not None:
+            where.append("r.ended_at>=?")
+            args.append(float(date_from))
+        if date_to is not None:
+            where.append("r.ended_at<?")
+            args.append(float(date_to))
+        base = " FROM runs r LEFT JOIN cases c ON c.id=r.case_id WHERE "
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT r.status, COUNT(*) AS n" + base +
+                " AND ".join(where) + " GROUP BY r.status", args).fetchall()
+        counts = {r["status"]: int(r["n"]) for r in rows}
+        pass_n = counts.get("pass", 0)
+        fail_n = counts.get("fail", 0)
+        blocked_n = counts.get("blocked", 0)
+        old_skip = counts.get("skip", 0) if cutoff <= 0 else 0
+        new_skip = 0
+        if cutoff > 0:
+            with self.lock:
+                old_skip = self.db.execute(
+                    "SELECT COUNT(*) FROM runs r LEFT JOIN cases c ON c.id=r.case_id "
+                    "WHERE r.status='skip' AND r.ended_at < ? AND " +
+                    " AND ".join(where),
+                    [cutoff] + args).fetchone()[0]
+            new_skip = counts.get("skip", 0) - int(old_skip)
+        executed = pass_n + fail_n + blocked_n + int(old_skip)
+        done_cases = None
+        assigned_cases = None
+        completion_rate = None
+        if version_id:
+            try:
+                summary = self.assignment_summary(version_id)
+                done_cases = summary["done"]
+                assigned_cases = summary["assigned"]
+                completion_rate = summary["rate"]
+            except ValueError:
+                pass
+        bug_where = ["COALESCE(deleted_at,0)=0"]
+        bug_args = []
+        if project_id:
+            bug_where.append("project_id=?")
+            bug_args.append(int(project_id))
+        if version_id:
+            bug_where.append("version_id=?")
+            bug_args.append(int(version_id))
+        if date_from is not None:
+            bug_where.append("created_at>=?")
+            bug_args.append(float(date_from))
+        if date_to is not None:
+            bug_where.append("created_at<?")
+            bug_args.append(float(date_to))
+        with self.lock:
+            bugs_total = self.db.execute(
+                "SELECT COUNT(*) FROM bugs WHERE " + " AND ".join(bug_where),
+                bug_args).fetchone()[0]
+        # 回归单独统计：不进执行数/通过率/完成率，只在这里单列。
+        reg_where = ["r.kind='regression'",
+                     "r.status IN ('pass','fail','blocked','error','skip')"]
+        reg_args = []
+        if version_id:
+            reg_where.append("COALESCE(r.version_id,0)=?")
+            reg_args.append(int(version_id))
+        if date_from is not None:
+            reg_where.append("r.ended_at>=?")
+            reg_args.append(float(date_from))
+        if date_to is not None:
+            reg_where.append("r.ended_at<?")
+            reg_args.append(float(date_to))
+        with self.lock:
+            reg_rows = self.db.execute(
+                "SELECT r.status, COUNT(*) AS n FROM runs r WHERE " +
+                " AND ".join(reg_where) + " GROUP BY r.status", reg_args).fetchall()
+            reg_active = self.db.execute(
+                "SELECT COUNT(*) FROM assignments WHERE kind='regression' "
+                "AND state IN (0,1)" + (" AND version_id=?" if version_id else ""),
+                ([int(version_id)] if version_id else [])).fetchone()[0]
+        reg_counts = {r["status"]: int(r["n"]) for r in reg_rows}
+        reg_pass = reg_counts.get("pass", 0)
+        reg_fail = reg_counts.get("fail", 0)
+        denom = pass_n + fail_n
+        return {
+            "executed": executed,
+            "pass": pass_n,
+            "fail": fail_n,
+            "blocked": blocked_n,
+            "skipped": counts.get("skip", 0),
+            "deferred": new_skip,
+            "legacy_skipped": int(old_skip),
+            "pass_rate": round(pass_n / float(denom), 4) if denom else 0,
+            "block_rate": (round(blocked_n / float(pass_n + fail_n + blocked_n), 4)
+                           if (pass_n + fail_n + blocked_n) else 0),
+            "done_cases": done_cases,
+            "assigned_cases": assigned_cases,
+            "completion_rate": completion_rate,
+            "bugs": int(bugs_total),
+            "defect_density": (round(bugs_total / float(executed), 4)
+                               if executed else 0),
+            "regression_runs": reg_pass + reg_fail + reg_counts.get("blocked", 0)
+                               + reg_counts.get("error", 0) + reg_counts.get("skip", 0),
+            "regression_pass": reg_pass,
+            "regression_fail": reg_fail,
+            "regression_pass_rate": (round(reg_pass / float(reg_pass + reg_fail), 4)
+                                     if (reg_pass + reg_fail) else 0),
+            "regression_active": int(reg_active),
+            "skip_cutoff": cutoff,
         }
 
     def running_runs(self):
@@ -2540,10 +3582,11 @@ class Store:
         """run_id -> {attempt, attempts, is_latest}，按 (用例, 版本, 执行人) 编号。
 
         attempt 是「某人第几次跑这条用例」：作废 run 不参与、不占号；
-        不同人互不影响，各自都有第 1 次。
+        skip（暂缓）不占号，重新做仍算同一轮的第 N 次；不同人互不影响。
         """
         sql = ("SELECT id, case_id, person_id, COALESCE(version_id,0) AS vid, "
-               "started_at, created_at FROM runs WHERE status<>'cancelled'")
+               "started_at, created_at FROM runs "
+               "WHERE kind='case' AND status NOT IN ('cancelled','skip')")
         args = []
         ids = [int(c) for c in (case_ids or [])]
         if ids:

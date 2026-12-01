@@ -55,7 +55,7 @@
 | `agent/adb_shell.py` | — | 长连交互式 `adb shell`（省掉每次起进程的开销） | adb 交互性能 |
 | `agent/spool.py` | — | JSONL spool 读写、原子重写、seq 持久化 | 断线补传 |
 | `tools/make_bundle.py` | 479 | 生成 `dist/perfbox-executor.zip`：注入 LAN IP、打进 `bin/adb.exe`、写 `AGENT_PROMPT.md` | 改部署包内容 |
-| `tools/selftest.py` | 2472 | **157 项**端到端自测（起真 server + mock agent + viewer + recorder；测试平台用独立临库与临时 artifacts/apks/logs 目录；stdout 分线程抽干，防 PIPE 满导致假挂死） | 加断言。改完功能必须补一条 |
+| `tools/selftest.py` | 2530 | **162 项**端到端自测（起真 server + mock agent + viewer + recorder；测试平台用独立临库与临时 artifacts/apks/exports/logs 目录；stdout 分线程抽干，防 PIPE 满导致假挂死） | 加断言。改完功能必须补一条 |
 | `tools/publish_apk.py` | 132 | 发布执行端/录制端 APK：校验 `x.y.z` 只增、算 SHA-256、原子写 `index.json`、留 5 版并删旧包 | 发布入口；不要手工改 index.json |
 | `tools/reset_cases.py` | 97 | 一次性清库：备份后只删 cases/assignments/runs，保留性能会话与采样；默认 dry run | 清测试数据、不要扩表范围 |
 | `tools/viewer_check.py` | 108 | 看板链路校验 10 项（快照/设备条/select 切换/回放） | 改前端后跑一遍 |
@@ -92,7 +92,7 @@
 24. **分配只认版本、基线不可分配、一人一条**：`POST /assignments` 与 `/preview` 必须带发布 `version_id`（基线 400 `baseline_cannot_assign`），只接受该版本生效集内的 id（其余进 `invalid`）。**同一版本内一条用例只归一个人**：他人仍持 `state=0` → preview 计入 `taken/taken_by`、create 进 `conflicts` 且不写库；同人同工位重复进 `skipped`；换工位重分时同人同用例的旧待办自动置 `state=2` 并列入 `moved`。`/api/test/tasks` 带 `station_id` 时只返回该工位待办，并按用例去重。三级模块树（`cases.module_l1/l2/l3`，缺级补「未分类」）与类型筛选（`func/perf/other`，由原「测试项」归一）是「并且」关系；切换任一条件前端重算计数、清空勾选、回第 1 页；勾选是前端 id 集合，跨页保留。
 25. **App 更新必须 fail-open**：`/app/version` 只在「清单完整且 APK 文件大小匹配」时给 `update/mandatory`；清单缺失 → `policy=no_release`、损坏/文件缺失 → `policy=degraded`，都是 200 + `update=false` + `mandatory=false`，App 拿到即放行，不要让它自己猜异常。`app` 参数非法才 404。版本码 `x*10000+y*100+z` 只增不减，发布只走 `tools/publish_apk.py`（原子写 index，留 5 版）。下载只服务 `server/apks/<app>/` 下 `<app>-<code>-<x.y.z>.apk`，支持 Range；`server/apks/` 不参与 artifacts 保留清理。
 26. **复测只追加、不覆盖**：`rerun` 在旧 run 之后新开一条，`runs.rerun_of` 指向上一条有效 run；旧的 run/视频/会话一律不动。结果列表默认 `latest=1`，去重键是 **（version_id, case_id, person_id）**，同用例不同人各一行；`attempt/attempts/is_latest` 同键编号。`cancelled` 的 run 不占号、不进历史、不计入「今天跑完」，`tasks.done_today` 与 `runs/completed` 统一按 `ended_at`。复测前置：分配至少有一次已结束的有效 run（否则 400 `rerun_not_ready`），同分配还有 `running` 的 run 则 409 `run_running`。
-27. **项目/版本只停用、只归档，绝不删除**：`projects.active=0` 与 `project_versions.state='archived'` 都是软状态，默认下拉隐藏、`all=1` 仍可查，历史 run 与结果不受影响；基线不可归档。新建项目在一个事务里同时建「基线」和 `v1.0`，不允许留下没有可分配版本的空项目。用例页顶部的项目/版本是**全局唯一范围**，分配页与结果页不得各存一份：选基线时结果按 `project_id` 看整个项目，选发布版本时按 `version_id` 只看本版。
+27. **项目/版本只停用、只归档，绝不删除**：`projects.active=0` 与 `project_versions.state='archived'` 都是软状态，默认下拉隐藏、`all=1` 仍可查，历史 run 与结果不受影响；基线不可归档。新建项目在一个事务里同时建「基线」和 `v1.0`，不允许留下没有可分配版本的空项目。用例页顶部的项目/版本是**全局唯一范围**，分配页与结果页不得各存一份：结果页按具体 `version_id` 严格过滤，选基线时只看基线自己的执行，选发布版本时只看本版，不跨版本混结果。
 
 ---
 
@@ -163,7 +163,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 6. 验证清单（改完照打勾）
 
-- [ ] `python tools/selftest.py` → `157/157 checks passed`
+- [ ] `python tools/selftest.py` → `162/162 checks passed`
 - [ ] `python tools/viewer_check.py` → 10/10 PASS
 - [ ] 无头截图看板：7 个 KPI、6 组曲线、错误面板、设备卡无 `N/A` 异常
 - [ ] 无头截图测试管理页：用例 / 分配 / 结果 / 工位人员四个 Tab 都能渲染（结果页有视频时点开可播）
@@ -224,7 +224,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 9. 协作约定
 
-- 改完功能**先跑 selftest**，加功能就加断言（157 项是当前基线，只增不减）。
+- 改完功能**先跑 selftest**，加功能就加断言（162 项是当前基线，只增不减）。
 - 前端**不引 CDN / 外部字体 / 图标库**，内网可能无外网。
 - 提交信息用中文、写清「改了什么 + 为什么」，一次提交一件事。
 - 用户偏好：**先分析再动手**，改动前说清楚影响范围；涉及多台真机的操作要说明需要他手动做什么。

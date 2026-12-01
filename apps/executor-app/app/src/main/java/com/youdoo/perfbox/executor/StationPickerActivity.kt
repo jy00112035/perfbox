@@ -17,11 +17,11 @@ class StationPickerActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val root = Ui.screen(this)
-        root.addView(Ui.header(this, "选择工位", "第 2 步 / 共 3 步 · 决定跑哪台设备、录哪路视频"))
+        root.addView(Ui.header(this, "选择工位", "第 3 步 / 共 3 步 · 决定跑哪台设备、录哪路视频"))
 
         val body = Ui.body(this)
         body.addView(
-            Ui.stepBanner(this, 2, 3, "选这台手机所在的工位：它决定执行机（Agent）和该工位的录制端。")
+            Ui.stepBanner(this, 3, 3, "选这台手机所在的工位：它决定执行机（Agent）和该工位的录制端。")
         )
         connHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(connHost)
@@ -157,7 +157,7 @@ class StationPickerActivity : Activity() {
 
     private fun choose(id: Int, name: String) {
         Config.setStation(this, id, name)
-        val next = if (Config.personId(this) > 0) TaskActivity::class.java else PersonPickerActivity::class.java
+        val next = if (Config.isLoggedIn(this)) TaskActivity::class.java else LoginActivity::class.java
         startActivity(
             Intent(this, next).addFlags(
                 Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NEW_TASK

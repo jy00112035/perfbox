@@ -957,13 +957,13 @@ class Hub:
             device = str(msg.get("device") or self.viewer_focus.get(conn)
                          or self._primary_unlocked() or "")
             st = self._state(device)
-            # Every control command needs a real device; acting on an empty
-            # key would create a phantom session with no device attached.
+            # Control commands need a live device, but `load` only reads
+            # history and must work after a restart when no device is online.
             if cmd != "select" and device:
                 self._ensure_session(st)
             conn_agent = st.conn
             sid = st.session_id
-        if cmd != "select" and not device:
+        if cmd not in ("select", "load") and not device:
             return
         if cmd == "select":
             with self.lock:
@@ -1094,8 +1094,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.hub.session_for_device(device) or self.hub.session_id
 
     def _maybe_test(self, method, path, query):
-        """All /api/test/* and the management page live in testapi.py."""
-        if path.startswith("/api/test/") or path in ("/test.html", "/test.js"):
+        """All /api/test/*, /api/auth/* and the management pages live in testapi.py."""
+        if path.startswith("/api/test/") or path.startswith("/api/auth/") \
+                or path in ("/test.html", "/test.js", "/login.html", "/login.js"):
             testapi.handle(self, method, path, query)
             return True
         return False
@@ -1329,9 +1330,18 @@ def main():
                     help="where app install packages + index.json live "
                          "(default server/apks, or PERFBOX_APKS; never touched "
                          "by artifact retention)")
+    ap.add_argument("--init-admin", action="store_true",
+                    help="create the first administrator account if none exists, "
+                         "then exit (safe to run repeatedly)")
+    ap.add_argument("--init-admin-password", default="",
+                    help="initial password for --init-admin; empty prints a "
+                         "generated one once (user must change it at first login)")
+    ap.add_argument("--admin-username", default="admin")
+    ap.add_argument("--admin-name", default="管理员")
     args = ap.parse_args()
 
-    if _port_listening(args.host, args.port):
+    store = Store(args.db)
+    if not args.init_admin and _port_listening(args.host, args.port):
         sys.stderr.write(
             "PerfBox: cannot start, port %d already has a listener on this "
             "machine.\nAnother PerfBox instance (or another program) is using "
@@ -1340,7 +1350,19 @@ def main():
         sys.stderr.flush()
         raise SystemExit(2)
 
-    store = Store(args.db)
+    if args.init_admin:
+        outcome = testapi.bootstrap_admin(
+            store, args.admin_username, args.init_admin_password, args.admin_name)
+        if outcome.get("error"):
+            print("[init-admin] failed: %s" % outcome["error"])
+            raise SystemExit(1)
+        if outcome.get("created"):
+            print("[init-admin] created %s / %s (must change password on first login)"
+                  % (outcome["username"], outcome["password"]))
+        else:
+            print("[init-admin] account %s already exists, nothing changed"
+                  % outcome.get("username", args.admin_username))
+        return
     if args.apk_dir:
         testapi.APK_DIR = Path(args.apk_dir)
     testapi.LOG_MAX_UPLOAD = max(1, args.log_max_mb) * 1024 * 1024
@@ -1369,6 +1391,7 @@ def main():
     ip = lan_ip()
     print("PerfBox server listening on %s:%d" % (args.host, args.port))
     print("  dashboard : http://127.0.0.1:%d/?token=%s" % (args.port, args.token))
+    print("  test page : http://127.0.0.1:%d/login.html" % args.port)
     print("  agent url : ws://%s:%d/ws?role=agent&token=%s" % (ip, args.port, args.token))
     print("             (put this exact url in config.json on EVERY executor PC)")
     print("  agent code: %s (executors auto-update against this hash)" % agent_hash())

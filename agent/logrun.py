@@ -5,9 +5,17 @@ Driven by two server messages (protocol.md v1.1):
   log_stop  {run_id, discard, server_time}
 
 Design points:
-  - two streams: main/system/crash at W+ (I/D/V are dropped), plus the events
-    buffer for ANR/crash/kill tags -- those are I level and would be lost by
-    *:W;
+  - two streams: main/system/crash at *:V, plus the events buffer for
+    ANR/crash/kill tags -- those are I level and would be lost by *:W;
+    _keep() then keeps every level of the target pid and only W+ for the
+    key system tags (other processes stay out of the segment),
+    so engine/business Info/Debug lines survive without flooding the segment;
+  - capture starts LOOKBACK_SECONDS before the device clock at log_start
+    (logcat -T), so a stale ring buffer is not replayed as "this run's log";
+  - every segment opens with a "# PerfBox run log | ..." header carrying
+    model/android/build/apk, so a log is self-describing for developers;
+  - a fail/cancel run appends one diagnostic segment (dumpsys audio +
+    gfxinfo) after the run's own segments;
   - segments roll every segment_seconds (agent-timed from log_start) or when
     max_segment_bytes of text has been written; each is gzipped on close;
   - a finished segment is uploaded as multipart POST to
@@ -31,7 +39,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 LEVEL_RANK = {"V": 0, "D": 1, "I": 2, "W": 3, "E": 4, "F": 5, "A": 6}
-MIN_RANK = 3                      # W and above
+MIN_RANK = 3                      # 非目标进程只留 W 及以上；目标进程全级别保留
+LOOKBACK_SECONDS = 10.0           # 抓取起点回溯，避免漏掉 run 开始前后几秒
+DIAG_TIMEOUT = 12.0
 UPLOAD_ATTEMPTS = 10
 UPLOAD_BACKOFF = 30.0             # 30 s x 10 per spec
 UPLOAD_TIMEOUT = 60.0
@@ -41,16 +51,38 @@ MISSING_GIVEUP_SECONDS = 600.0    # still no process after 10 min: stop capture
 MAX_SEGMENTS = 99
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
 
-# Same header shape as logprobe: `11-10 16:38:59.123 E/Tag( 1234): message`.
+# threadtime: `11-10 16:38:59.123  1234  1300 I ActivityManager: message`
+_LINE_TT_RE = re.compile(
+    r"^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\s+"
+    r"(\d+)\s+(\d+)\s+([VDIWEF])\s+([^:]{1,40}?)\s*:\s?(.*)$"
+)
+# time: `11-10 16:38:59.123 E/Tag( 1234): message`（旧格式，保留兼容）
 _LINE_RE = re.compile(
     r"^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\s+"
     r"([VDIWEF])/?\s*([^(]{1,40}?)\s*\(\s*(\d+)\s*\)\s*:\s?(.*)$"
 )
 
+
+def parse_line(line):
+    """logcat 行 -> (level, tag, pid, message)；非日志行返回 None。"""
+    m = _LINE_TT_RE.match(line)
+    if m:
+        return m.group(4), m.group(5).strip(), int(m.group(2)), m.group(6)
+    m = _LINE_RE.match(line)
+    if m:
+        return m.group(2), m.group(3).strip(), int(m.group(4)), m.group(5)
+    return None
+
 # System tags kept even when their pid differs from the app's.
 _SYS_TAGS = {"ActivityManager", "AndroidRuntime", "DEBUG", "tombstoned",
              "lowmemorykiller", "am_anr", "am_crash", "am_proc_died",
              "am_kill", "am_wtf"}
+# 体感/引擎/音频链路：日志可能落在伴生进程或系统进程，按 tag 兜底保留。
+_ENGINE_TAGS = {"SdtGameCamera", "NnsdkYoloPose", "Unity", "Tuanjie",
+                "AudioFlinger", "AudioTrack", "MediaPlayer", "libEGL",
+                "OpenGLRenderer", "Choreographer"}
+# 伴生包：体感识别跑在独立进程里，只按主包 pid 过滤会把关键日志丢掉。
+COMPANION_PKGS = ("com.sdt.game.service",)
 # Events-buffer tags (I level by design, so they need their own stream).
 _EVENT_TAGS = {"am_anr", "am_crash", "am_proc_died", "am_kill", "am_wtf",
                "am_low_memory", "am_proc_start"}
@@ -100,6 +132,9 @@ class RunLogCapture(threading.Thread):
         self.max_segment_bytes = max(1024 * 1024, int(max_segment_bytes or 50 * 1024 * 1024))
         self.send_event = send_event
         self.mock = mock
+        self.header = []            # 段首注释行：设备/版本/抓取口径
+        self.device_info = {}
+        self.capture_window = ""
 
         self.stop_event = threading.Event()
         self.discard_event = threading.Event()
@@ -174,13 +209,30 @@ class RunLogCapture(threading.Thread):
             self._finalize()
 
     def _capture(self):
+        self.device_info = self._probe_device()
+        start = self._start_window()
+        self.capture_window = start or "未启用（取设备时间失败）"
+        self.header = self._header_lines()
         with self.lock:
             self._open_segment_locked()
-        self._spawn("main", ["-b", "main", "-b", "system", "-b", "crash", "*:W"])
-        self._spawn("events", ["-b", "events",
-                               "am_anr:V", "am_crash:V", "am_proc_died:V",
-                               "am_kill:V", "am_wtf:V", "am_low_memory:V",
-                               "am_proc_start:V", "*:S"])
+        # 全缓冲区 + 全级别：目标包与伴生进程的 D/V 都要留，否则引擎与业务日志全被砍掉。
+        # 整条命令作为字符串下发：-T 的时间戳带空格，拆成 argv 会被设备 shell 截断。
+        spec = "-b main -b system -b crash '*:V'"
+        window = ("-T '%s' " % start) if start else ""
+        main = self._spawn("main", "logcat -v threadtime " + window + spec)
+        if start and main is not None:
+            time.sleep(1.0)
+            if main.poll() not in (None, 0):
+                # 老盒子 logcat 不认 -T：退回不带起点，宁可带回历史也别不采
+                try:
+                    self.procs.remove(main)
+                except ValueError:
+                    pass
+                print("[runlog] %s logcat -T unsupported, fallback" % self.run_id)
+                self._spawn("main", "logcat -v threadtime " + spec)
+        self._spawn("events", "logcat -v threadtime -b events "
+                    "am_anr:V am_crash:V am_proc_died:V am_kill:V am_wtf:V "
+                    "am_low_memory:V am_proc_start:V '*:S'")
         threading.Thread(target=self._pid_loop, daemon=True).start()
         if not self.procs:
             self._event({"kind": "failed", "reason": "logcat_unavailable"})
@@ -227,15 +279,15 @@ class RunLogCapture(threading.Thread):
         with self.lock:
             self._close_segment_locked()
 
-    def _spawn(self, name, args):
-        cmd = [self.adb, "-s", self.serial, "shell", "logcat", "-v", "time"] + args
+    def _spawn(self, name, remote):
+        cmd = [self.adb, "-s", self.serial, "shell", remote]
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL)
         except OSError as exc:
             self.last_error = "logcat %s: %s" % (name, exc)
             print("[runlog] %s %s unavailable: %s" % (self.run_id, name, exc))
-            return
+            return None
         self.procs.append(proc)
 
         def pump(p=proc):
@@ -247,6 +299,7 @@ class RunLogCapture(threading.Thread):
             finally:
                 self.q.put(None)
         threading.Thread(target=pump, daemon=True).start()
+        return proc
 
     def _kill_procs(self):
         for proc in self.procs:
@@ -264,11 +317,12 @@ class RunLogCapture(threading.Thread):
             if not pkg:
                 continue
             pids = self._pidof(pkg)
+            related = pids | self._pids_matching(COMPANION_PKGS)
             if pids:
                 with self.lock:
-                    changed = bool(self.app_pids) and pids != self.app_pids
-                    first = not self.app_pids
-                    self.app_pids = pids
+                    changed = bool(self.app_pids) and related != self.app_pids
+                    first = not self.started_sent
+                    self.app_pids = related
                 if changed:
                     with self.lock:
                         if self.fh:
@@ -292,7 +346,22 @@ class RunLogCapture(threading.Thread):
                 self.stop_event.set()
                 return
 
+    def _pids_matching(self, prefixes):
+        out = self._shell("ps -A -o PID,NAME", timeout=6)
+        pids = set()
+        for line in out.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            name = parts[1].strip()
+            if any(name == p or name.startswith(p + ":") for p in prefixes):
+                pids.add(int(parts[0]))
+        return pids
+
     def _pidof(self, pkg):
+        pids = self._pids_matching((pkg,))
+        if pids:
+            return pids
         try:
             done = subprocess.run(
                 [self.adb, "-s", self.serial, "shell", "pidof", pkg],
@@ -301,19 +370,104 @@ class RunLogCapture(threading.Thread):
             return set()
         return {int(p) for p in (done.stdout or "").split() if p.isdigit()}
 
+    # ---- device info / capture window --------------------------------------
+    def _shell(self, cmd, timeout=DIAG_TIMEOUT):
+        try:
+            done = subprocess.run(
+                [self.adb, "-s", self.serial, "shell", cmd],
+                capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return (done.stdout or "").strip()
+
+    def _probe_device(self):
+        """段首头信息：机型/系统版本/构建号/APK 版本，开发拿到不用再问。"""
+        info = {"device": self.serial}
+        for key, prop in (("model", "ro.product.model"),
+                          ("brand", "ro.product.brand"),
+                          ("android", "ro.build.version.release"),
+                          ("sdk", "ro.build.version.sdk"),
+                          ("build", "ro.build.display.id")):
+            value = self._shell("getprop %s" % prop, timeout=5)
+            if value:
+                info[key] = value.splitlines()[0].strip()
+        if self.pkg:
+            dump = self._shell("dumpsys package %s" % self.pkg, timeout=8)
+            m = re.search(r"versionName=(\S+)", dump)
+            if m:
+                info["apk"] = m.group(1)
+        return info
+
+    def _start_window(self):
+        """设备本地时间 - LOOKBACK_SECONDS；拿不到就返回空，退回不带 -T。"""
+        text = self._shell("date +'%m-%d %H:%M:%S'", timeout=5)
+        now = time.localtime()
+        for line in text.splitlines():
+            try:
+                t = time.strptime(line.strip(), "%m-%d %H:%M:%S")
+                # strptime 缺年份会给 1900，Windows 上 mktime 直接越界
+                ts = time.mktime((now.tm_year, t.tm_mon, t.tm_mday,
+                                  t.tm_hour, t.tm_min, t.tm_sec, 0, 0, -1))
+            except (ValueError, OverflowError, OSError):
+                continue
+            if ts - time.time() > 86400:      # 跨年：设备 1 月、主机 12 月
+                ts -= 366 * 86400
+            return (time.strftime("%m-%d %H:%M:%S",
+                                  time.localtime(ts - LOOKBACK_SECONDS)) + ".000")
+        return ""
+
+    def _header_lines(self):
+        d = self.device_info
+        meta = [
+            "run=%s" % self.run_id,
+            "pkg=%s" % (self.pkg or "?"),
+            "model=%s" % d.get("model", "?"),
+            "brand=%s" % d.get("brand", "?"),
+            "android=%s(sdk %s)" % (d.get("android", "?"), d.get("sdk", "?")),
+            "build=%s" % d.get("build", "?"),
+            "apk=%s" % d.get("apk", "?"),
+            "device=%s" % self.serial,
+            "window=%s" % (self.capture_window or "-"),
+            "capture=main+system+crash+events; 目标包及伴生进程 V~F 全留，引擎/音频/系统关键 tag 兜底",
+            "started=%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+        ]
+        return ["# PerfBox run log | " + " | ".join(meta),
+                "# 时间均为设备本地时间；本行起以 # 开头的是注释，可直接忽略"]
+
+    def _collect_diag(self):
+        """fail/cancel 保留时补一诊断段：音频与渲染状态，便于按问题类型定位。"""
+        pkg = self.pkg or self.seg_pkg
+        if not pkg or self.seg_no >= MAX_SEGMENTS:
+            return
+        blocks = []
+        for label, cmd in (("dumpsys audio", "dumpsys audio"),
+                           ("gfxinfo", "dumpsys gfxinfo %s" % pkg)):
+            out = self._shell(cmd)
+            if out:
+                blocks.append("# ---- %s ----\n%s" % (label, out[:200000]))
+        if not blocks:
+            return
+        with self.lock:
+            self.seg_no += 1
+            self._open_segment_locked()
+            for line in "\n".join(blocks).splitlines():
+                if self.fh:
+                    self._write_locked(line)
+            self._close_segment_locked()
+
     # ---- parsing / filtering ----------------------------------------------
     def _consume(self, stream, line):
         line = line.rstrip("\r\n")
         if not line:
             return
-        m = _LINE_RE.match(line)
-        if not m:
+        parsed = parse_line(line)
+        if parsed is None:
             # continuation of a crash stack (some ROMs omit the header)
             with self.lock:
                 if self._stack_ok and self.fh:
                     self._write_locked(line)
             return
-        level, tag, pid, msg = m.group(2), m.group(3).strip(), int(m.group(4)), m.group(5)
+        level, tag, pid, msg = parsed
         if stream == "events":
             keep = tag in _EVENT_TAGS
         else:
@@ -326,19 +480,21 @@ class RunLogCapture(threading.Thread):
 
     def _keep(self, level, tag, pid, msg):
         rank = LEVEL_RANK.get(level, 0)
-        if rank < MIN_RANK:
-            return False
         if tag == "libc":
             return bool(_LIBC_CRASH_RE.search(msg))
         known = self.app_pids
         if known and pid in known:
+            # 目标进程全级别保留：引擎 Info/Debug 与业务日志往往就在这里
+            return True
+        if tag in _ENGINE_TAGS:
+            # 体感识别/音频在伴生进程里打，pid 命中不了也要留
             return True
         if tag in _SYS_TAGS:
-            return True
+            return rank >= MIN_RANK
         if not known:
             # pid unknown (app still starting / just restarted): keep the app's
             # own W+ lines by package hint instead of everything.
-            return bool(self.pkg and self.pkg in msg)
+            return rank >= MIN_RANK and bool(self.pkg and self.pkg in msg)
         return False
 
     # ---- segments ----------------------------------------------------------
@@ -377,6 +533,8 @@ class RunLogCapture(threading.Thread):
         self.seg_start = time.time()
         self.seg_bytes = 0
         self.seg_lines = 0
+        for line in self.header:
+            self._write_locked(line)
 
     def _write_locked(self, line):
         try:
@@ -516,6 +674,11 @@ class RunLogCapture(threading.Thread):
     def _finalize(self):
         with self.lock:
             self._close_segment_locked()
+        if not self.discard:
+            try:
+                self._collect_diag()
+            except Exception as exc:  # noqa: BLE001 - 诊断段失败不影响主日志
+                self.last_error = "diag: %s" % exc
         self.upload_q.put(None)
         deadline = time.time() + 300
         while self.uploader.is_alive() and time.time() < deadline:

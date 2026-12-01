@@ -19,8 +19,20 @@ from adb_shell import AdbShell, AdbShellError
 
 METRIC_KEYS = [
     "fps", "jank", "frame_p95_ms", "frame_max_ms",
-    "cpu_app", "cpu_total", "mem_pss_mb", "mem_avail_mb", "temp_c",
+    "cpu_app", "cpu_total", "mem_pss_mb", "mem_avail_mb", "mem_total_mb", "temp_c",
+    # dumpsys meminfo 分项（与 PSS 同一条命令，3 s 周期）
+    "java_heap_mb", "native_heap_mb", "graphics_mb", "code_mb", "stack_mb",
+    "private_other_mb", "system_mb", "swap_pss_mb", "views", "activities",
+    "mem_free_mb", "mem_cached_mb", "swap_used_mb",
+    # 整机视角，单独 10 s 探针
+    "sys_total_ram_mb", "sys_free_ram_mb", "sys_used_ram_mb", "sys_lost_ram_mb",
+    "zram_used_mb", "psi_some_avg10", "psi_full_avg10",
 ]
+
+
+def _mb(kb):
+    """kB -> MB，缺值保持 None（页面显示 N/A，不做估算）。"""
+    return None if kb is None else round(kb / 1024.0, 1)
 
 
 class Snapshot:
@@ -450,7 +462,27 @@ class CpuProbe(Probe):
 class MemProbe(Probe):
     name = "mem"
     interval = 3.0
-    keys = ("mem_pss_mb", "mem_avail_mb")
+    keys = ("mem_pss_mb", "mem_avail_mb", "mem_total_mb",
+            "java_heap_mb", "native_heap_mb", "graphics_mb", "code_mb",
+            "stack_mb", "private_other_mb", "system_mb", "swap_pss_mb",
+            "views", "activities", "mem_free_mb", "mem_cached_mb", "swap_used_mb")
+
+    # App Summary / Objects 分项。明细表里的同名行不带冒号，所以这些正则都以
+    # ":" 收尾，避免把 MEMINFO in pid 的明细误当成分项。
+    SUMMARY = (
+        ("java_heap_mb", re.compile(r"^\s*(?:Java|Dalvik) Heap:\s+(\d+)")),
+        ("native_heap_mb", re.compile(r"^\s*Native Heap:\s+(\d+)")),
+        ("graphics_mb", re.compile(r"^\s*(?:Graphics|Gfx dev):\s+(\d+)")),
+        ("code_mb", re.compile(r"^\s*Code:\s+(\d+)")),
+        ("stack_mb", re.compile(r"^\s*Stack:\s+(\d+)")),
+        ("private_other_mb", re.compile(r"^\s*Private Other:\s+(\d+)")),
+        ("system_mb", re.compile(r"^\s*System:\s+(\d+)")),
+        ("swap_pss_mb", re.compile(r"TOTAL SWAP PSS:\s+(\d+)")),
+        ("views", re.compile(r"^\s*Views:\s+(\d+)")),
+        ("activities", re.compile(r"(?:^|\s)Activities:\s+(\d+)")),
+    )
+    MB_KEYS = ("java_heap_mb", "native_heap_mb", "graphics_mb", "code_mb",
+               "stack_mb", "private_other_mb", "system_mb", "swap_pss_mb")
 
     def tick(self, shell, pkg):
         out = shell.run(
@@ -461,26 +493,106 @@ class MemProbe(Probe):
             cut = next(i for i, l in enumerate(out) if l.strip() == "__PB_SPLIT__")
         except StopIteration:
             raise ValueError("meminfo output missing split marker")
+        head, tail = out[:cut], out[cut + 1:]
+
+        found = {}
+        for line in head:
+            for key, pat in self.SUMMARY:
+                if key not in found:
+                    m = pat.search(line)
+                    if m:
+                        found[key] = int(m.group(1))
+
         pss_kb = None
-        for line in out[:cut]:
+        for line in head:
             m = re.match(r"^\s*TOTAL:?\s+(\d+)", line)
             if m:
                 pss_kb = int(m.group(1))
                 break
         if pss_kb is None:
-            for line in out[:cut]:
+            for line in head:
                 m = re.search(r"TOTAL PSS:\s+(\d+)", line)
                 if m:
                     pss_kb = int(m.group(1))
                     break
-        avail_mb = None
+
+        mem = {}
+        for line in tail:
+            for name in ("MemAvailable", "MemTotal", "MemFree", "Cached",
+                         "SwapTotal", "SwapFree"):
+                if name in mem:
+                    continue
+                m = re.match(r"^%s:\s+(\d+)\s+kB" % name, line)
+                if m:
+                    mem[name] = int(m.group(1))
+
+        swap_used = None
+        if "SwapTotal" in mem and "SwapFree" in mem:
+            swap_used = max(0, mem["SwapTotal"] - mem["SwapFree"])
+
+        self.snap.set("mem_pss_mb", _mb(pss_kb))
+        self.snap.set("mem_avail_mb", _mb(mem.get("MemAvailable")))
+        self.snap.set("mem_total_mb", _mb(mem.get("MemTotal")))
+        self.snap.set("mem_free_mb", _mb(mem.get("MemFree")))
+        self.snap.set("mem_cached_mb", _mb(mem.get("Cached")))
+        self.snap.set("swap_used_mb", _mb(swap_used))
+        for key in self.MB_KEYS:
+            self.snap.set(key, _mb(found.get(key)))
+        self.snap.set("views", found.get("views"))
+        self.snap.set("activities", found.get("activities"))
+
+
+class SystemMemProbe(Probe):
+    """整机内存水位，单独慢跑（10 s）。
+
+    `dumpsys meminfo`（不带包名）在 TV 盒子上要 1~2 s，放进 3 s 的 MemProbe
+    会拖慢应用 PSS，所以单独一条低频探针；PSI 与它在同一个 adb shell 往返里
+    取回，老系统没有 /proc/pressure/memory 时留空。
+    """
+
+    name = "sysmem"
+    interval = 10.0
+    keys = ("sys_total_ram_mb", "sys_free_ram_mb", "sys_used_ram_mb",
+            "sys_lost_ram_mb", "zram_used_mb",
+            "psi_some_avg10", "psi_full_avg10")
+    ROWS = (
+        ("sys_total_ram_mb", r"^\s*Total RAM:\s+([\d,]+)K"),
+        ("sys_free_ram_mb", r"^\s*Free RAM:\s+([\d,]+)K"),
+        ("sys_used_ram_mb", r"^\s*Used RAM:\s+([\d,]+)K"),
+        ("sys_lost_ram_mb", r"^\s*Lost RAM:\s+([\d,]+)K"),
+        ("zram_used_mb", r"^\s*ZRAM:\s+([\d,]+)K physical used"),
+    )
+
+    def tick(self, shell, pkg):
+        out = shell.run(
+            "dumpsys meminfo; echo __PB_SPLIT__; "
+            "cat /proc/pressure/memory 2>/dev/null",
+            timeout=20,
+        )
+        try:
+            cut = next(i for i, l in enumerate(out) if l.strip() == "__PB_SPLIT__")
+        except StopIteration:
+            raise ValueError("meminfo output missing split marker")
+
+        vals = {key: None for key, _ in self.ROWS}
+        for line in out[:cut]:
+            for key, pat in self.ROWS:
+                if vals[key] is not None:
+                    continue
+                m = re.match(pat, line)
+                if m:
+                    vals[key] = round(int(m.group(1).replace(",", "")) / 1024.0, 1)
+
+        psi = {"some": None, "full": None}
         for line in out[cut + 1:]:
-            m = re.match(r"^MemAvailable:\s+(\d+)\s+kB", line)
+            m = re.match(r"^(some|full)\s+avg10=([\d.]+)", line.strip())
             if m:
-                avail_mb = int(m.group(1)) / 1024.0
-                break
-        self.snap.set("mem_pss_mb", round(pss_kb / 1024.0, 1) if pss_kb else None)
-        self.snap.set("mem_avail_mb", round(avail_mb, 1) if avail_mb else None)
+                psi[m.group(1)] = round(float(m.group(2)), 2)
+
+        for key, value in vals.items():
+            self.snap.set(key, value)
+        self.snap.set("psi_some_avg10", psi["some"])
+        self.snap.set("psi_full_avg10", psi["full"])
 
 
 class ThermalProbe(Probe):
@@ -623,6 +735,27 @@ class MockProbe(threading.Thread):
             self.snap.set("cpu_total", round(36 + 8 * math.sin(t / 9) + 7 * dip, 1))
             self.snap.set("mem_pss_mb", round(520 + t * 0.35 + 6 * math.sin(t / 20), 1))
             self.snap.set("mem_avail_mb", round(1850 - t * 0.2, 1))
+            self.snap.set("mem_total_mb", 3900.0)
+            self.snap.set("java_heap_mb", round(180 + 4 * math.sin(t / 17), 1))
+            self.snap.set("native_heap_mb", round(320 + 6 * math.sin(t / 23) + 4 * dip, 1))
+            self.snap.set("graphics_mb", 110.0)
+            self.snap.set("code_mb", 85.0)
+            self.snap.set("stack_mb", 3.2)
+            self.snap.set("private_other_mb", 70.0)
+            self.snap.set("system_mb", 42.0)
+            self.snap.set("swap_pss_mb", 0.0)
+            self.snap.set("views", 48 + int(4 * math.sin(t / 15)))
+            self.snap.set("activities", 1)
+            self.snap.set("mem_free_mb", round(940 - t * 0.1, 1))
+            self.snap.set("mem_cached_mb", 1180.0)
+            self.snap.set("swap_used_mb", 128.0)
+            self.snap.set("sys_total_ram_mb", 3900.0)
+            self.snap.set("sys_free_ram_mb", round(1850 - t * 0.2, 1))
+            self.snap.set("sys_used_ram_mb", round(1900 + t * 0.2, 1))
+            self.snap.set("sys_lost_ram_mb", 150.0)
+            self.snap.set("zram_used_mb", 128.0)
+            self.snap.set("psi_some_avg10", round(0.4 + 0.3 * math.sin(t / 13), 2))
+            self.snap.set("psi_full_avg10", round(max(0.0, 0.1 * math.sin(t / 13)), 2))
             self.snap.set("temp_c", round(41.0 + 2.0 * math.sin(t / 40), 1))
             self.stop_event.wait(1.0 / self.hz)
 
@@ -637,5 +770,6 @@ def build_probes(cfg, snap, adb, serial, mock=False):
         FrameProbe(cfg, snap, adb, serial),
         CpuProbe(cfg, snap, adb, serial),
         MemProbe(cfg, snap, adb, serial),
+        SystemMemProbe(cfg, snap, adb, serial),
         ThermalProbe(cfg, snap, adb, serial),
     ]

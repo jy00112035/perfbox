@@ -13,7 +13,12 @@ from pathlib import Path
 
 FIELDS = [
     "fps", "jank", "frame_p95_ms", "frame_max_ms",
-    "cpu_app", "cpu_total", "mem_pss_mb", "mem_avail_mb", "temp_c",
+    "cpu_app", "cpu_total", "mem_pss_mb", "mem_avail_mb", "mem_total_mb", "temp_c",
+    "java_heap_mb", "native_heap_mb", "graphics_mb", "code_mb", "stack_mb",
+    "private_other_mb", "system_mb", "swap_pss_mb", "views", "activities",
+    "mem_free_mb", "mem_cached_mb", "swap_used_mb",
+    "sys_total_ram_mb", "sys_free_ram_mb", "sys_used_ram_mb", "sys_lost_ram_mb",
+    "zram_used_mb", "psi_some_avg10", "psi_full_avg10",
 ]
 
 

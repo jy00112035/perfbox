@@ -31,6 +31,7 @@ FILES = [
     "agent/spool.py",
     "agent/apk_label.py",
     "agent/logprobe.py",
+    "agent/logrun.py",
     "agent/crashkit.py",
     "agent/update.py",
 ]
@@ -275,6 +276,14 @@ README = r"""PerfBox 执行机部署包
 
 把这个 executor 文件夹整个拷贝到执行机（Windows PC），与本机 Server 保持同一局域网。
 
+本包默认服务器地址（2026-11-24 打包时的服务端局域网 IP）
+--------------------------------------------------------
+ws://10.218.196.226:8765/ws?role=agent&token=perfbox
+
+服务端换机或 DHCP 换了 IP 后，双击 start.bat 在「服务端配置」里改 IP/端口/token，
+点「测试连接」全绿再启动；不开界面也可改 agent\config.json 的 server，或启动前设
+环境变量 PERFBOX_SERVER。这里只影响执行端连哪台服务端，不会改动服务端任何配置。
+
 前置条件
 --------
 1. 安装 Python 3.8+（官方安装包，保留默认勾选的「tcl/tk and IDLE」，界面需要它），
@@ -294,7 +303,7 @@ README = r"""PerfBox 执行机部署包
 2. 双击 start.bat，出现「PerfBox 执行端」窗口：
    - 顶部大圆点是状态：灰=未启动，绿=已连接正在采集，红=断开重连中。
    - 在「服务端配置」里填服务端 IP、端口、token 三项（也可以整段粘贴
-     ws://192.168.20.192:8765/ws?role=agent&token=perfbox 后按回车自动拆分）。
+     ws://10.218.196.226:8765/ws?role=agent&token=perfbox 后按回车自动拆分）。
    - 「被测设备」USB 直连就留空（自动选 adb 第一台，也就是列表里 state=device 的那台）；
      盒子走 WiFi 才填 192.168.20.91:5555。留空会把残留的旧盒子地址一并清掉。
    - 先点「测试连接」，三项全绿再点「启动采集」。配置会自动存进 agent/config.json。
@@ -385,7 +394,7 @@ DEPLOY_PROMPT = r"""# 交给执行机 AI 助手的部署指令
    - 缺的话装：`winget install -e --id Python.Python.3.12`，装完重开终端再验；PATH 没生效就用 python.exe 绝对路径
 3. **连通性自检**（在解压目录执行）：`python check_connectivity.py`
    必须出现 `4/4 checks passed`。哪一项 FAIL 就按提示处理：
-   - TCP 不通 → 本机 IP 应为 `192.168.20.x`，确认与服务端同网段；并在**服务端那台机器**放行 8765 入站
+   - TCP 不通 → 本机 IP 应与服务端 `10.218.196.226` 同网段；并在**服务端那台机器**放行 8765 入站
    - HTTP 403 → 本机开着 Clash 类代理，脚本已绕过代理；仍失败说明服务端没启动
    - adb FAIL → 执行 `bin\adb.exe connect <盒子IP>:5555`，再 `bin\adb.exe devices`，状态必须是 `device`
 4. **核对配置** `agent\config.json`：

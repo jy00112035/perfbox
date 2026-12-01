@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PerfBox · 登录</title>
+<link rel="stylesheet" href="/style.css?v=20261115-12">
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center;
+    justify-content: center; background: linear-gradient(135deg, #eef4ff, #f8fafc 55%, #eefaf5);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  .login-card { width: min(420px, 92vw); background: #fff; border: 1px solid #e2e8f0;
+    border-radius: 16px; box-shadow: 0 24px 60px rgba(15,23,42,.12); padding: 26px 28px 22px; }
+  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+  .brand .dot { width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, #2563eb, #0d9488); }
+  .brand h1 { margin: 0; font-size: 17px; color: #0f172a; }
+  .brand p { margin: 2px 0 0; font-size: 12px; color: #64748b; }
+  .field { display: block; margin-bottom: 14px; }
+  .field span { display: block; font-size: 12px; color: #475569; margin-bottom: 5px; }
+  .field input { width: 100%; box-sizing: border-box; padding: 9px 11px; font-size: 14px;
+    border: 1px solid #d8e0ea; border-radius: 9px; outline: none; background: #fff; color: #1e293b; }
+  .field input:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37,99,235,.12); }
+  .btn { width: 100%; padding: 10px 14px; border-radius: 9px; border: 1px solid #d8e0ea;
+    background: #fff; color: #1e293b; font-size: 14px; cursor: pointer; }
+  .btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; font-weight: 600; }
+  .btn.primary:disabled { opacity: .6; cursor: default; }
+  .msg { min-height: 18px; margin: 10px 0 0; font-size: 12px; color: #b91c1c; line-height: 1.5; }
+  .msg.ok { color: #15803d; }
+  .hint { margin: 14px 0 0; font-size: 11.5px; color: #94a3b8; line-height: 1.6; }
+  .panel[hidden] { display: none; }
+</style>
+</head>
+<body>
+<div class="login-card">
+  <div class="brand">
+    <span class="dot"></span>
+    <div>
+      <h1>PerfBox · 测试平台</h1>
+      <p>账号登录后可执行测试、提交与跟踪缺陷</p>
+    </div>
+  </div>
+
+  <section class="panel" id="login-panel">
+    <form id="login-form" autocomplete="on">
+      <label class="field"><span>账号</span>
+        <input id="login-username" name="username" autocomplete="username"
+               placeholder="请输入账号" required>
+      </label>
+      <label class="field"><span>密码</span>
+        <input id="login-password" name="password" type="password"
+               autocomplete="current-password" placeholder="请输入密码" required>
+      </label>
+      <button class="btn primary" id="login-submit" type="submit">登录</button>
+      <p class="msg" id="login-msg"></p>
+    </form>
+    <p class="hint">首次登录会要求修改初始密码；忘记密码请联系管理员重置。</p>
+  </section>
+
+  <section class="panel" id="change-panel" hidden>
+    <form id="change-form" autocomplete="off">
+      <p class="hint" style="margin-top:0">为了账号安全，请先设置新密码。</p>
+      <label class="field"><span>新密码</span>
+        <input id="change-new" type="password" autocomplete="new-password"
+               placeholder="至少 8 位" required>
+      </label>
+      <label class="field"><span>确认新密码</span>
+        <input id="change-confirm" type="password" autocomplete="new-password"
+               placeholder="再次输入新密码" required>
+      </label>
+      <button class="btn primary" id="change-submit" type="submit">保存并进入</button>
+      <p class="msg" id="change-msg"></p>
+    </form>
+  </section>
+</div>
+<script src="/login.js"></script>
+</body>
+</html>

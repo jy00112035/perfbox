@@ -314,6 +314,40 @@
   @media (max-width: 1100px) { .split, .assign-layout { grid-template-columns: 1fr; }
     .ledger { grid-template-columns: repeat(2, 1fr); } }
   @media (max-width: 760px) { .map-grid { grid-template-columns: 1fr; } }
+  /* M1/M4/M5: account chip, defect page, stats cards */
+  .side-user { display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #eef2f7;
+    font-size: 12px; color: #475569; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px; margin-bottom: 14px; }
+  .kpi-card { background: #fff; border: 1px solid #e8edf5; border-radius: 11px;
+    padding: 12px 14px; }
+  .kpi-card small { display: block; font-size: 11.5px; color: #64748b; margin-bottom: 5px; }
+  .kpi-card strong { font-size: 22px; color: #0f172a; font-variant-numeric: tabular-nums; }
+  .kpi-card strong.warn { color: #d97706; }
+  .kpi-card strong.bad { color: #dc2626; }
+  .kpi-card strong.good { color: #15803d; }
+  .kpi-card em { font-style: normal; font-size: 11px; color: #94a3b8; margin-left: 5px; }
+  .bug-title { font-weight: 600; color: #1e293b; }
+  .bug-desc { white-space: pre-wrap; font-size: 12.5px; line-height: 1.65;
+    color: #334155; background: #f8fafc; border: 1px solid #eef2f7;
+    border-radius: 8px; padding: 10px 12px; }
+  .event-list { margin: 0; padding: 0; list-style: none; }
+  .event-list li { padding: 7px 0; border-bottom: 1px dashed #e2e8f0; font-size: 12px;
+    color: #334155; line-height: 1.55; }
+  .event-list li:last-child { border-bottom: 0; }
+  .event-list .ev-meta { color: #94a3b8; font-size: 11px; }
+  .severity-tag { display: inline-block; padding: 1px 7px; border-radius: 999px;
+    font-size: 11px; border: 1px solid #e2e8f0; background: #f8fafc; color: #475569; }
+  .severity-tag.blocker, .severity-tag.critical { background: #fef2f2; color: #b91c1c;
+    border-color: #fecaca; }
+  .severity-tag.major { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+  .bug-state.pending { background: #f1f5f9; color: #475569; }
+  .bug-state.confirmed { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+  .bug-state.fixing { background: #fff7ed; color: #c2410c; border-color: #fed7aa; }
+  .bug-state.verifying { background: #f5f3ff; color: #6d28d9; border-color: #ddd6fe; }
+  .bug-state.closed { background: #f0fdf4; color: #15803d; border-color: #bbf7d0; }
+  .bug-state.rejected { background: #f8fafc; color: #94a3b8; }
 </style>
 </head>
 <body>
@@ -328,7 +362,7 @@
       </div>
     </div>
     <nav class="side-nav" role="tablist" aria-label="主导航">
-      <button class="tab side-link active" data-tab="home" role="tab">
+      <button class="tab side-link active" data-tab="home" role="tab" data-perm="view_board">
         <span class="side-ico">⌂</span><span>首页</span>
       </button>
       <span class="nav-divider"></span>
@@ -338,14 +372,26 @@
           <span class="nav-caret">▶</span>
         </summary>
         <div class="nav-sub">
-          <button class="tab side-link" data-tab="cases" role="tab">测试用例管理</button>
-          <button class="tab side-link" data-tab="assign" role="tab">测试任务分配</button>
+          <button class="tab side-link" data-tab="cases" role="tab" data-perm="manage_cases">测试用例管理</button>
+          <button class="tab side-link" data-tab="assign" role="tab" data-perm="assign_tasks">测试任务分配</button>
           <button class="tab side-link" data-tab="results" role="tab">测试结果</button>
         </div>
       </details>
+      <button class="tab side-link" data-tab="bugs" role="tab">
+        <span class="side-ico">⚠</span><span>缺陷管理</span>
+      </button>
+      <button class="tab side-link" data-tab="regressions" role="tab">
+        <span class="side-ico">↺</span><span>回归任务</span>
+      </button>
+      <button class="tab side-link" data-tab="stats" role="tab" data-perm="view_board">
+        <span class="side-ico">∑</span><span>统计报表</span>
+      </button>
       <span class="nav-divider"></span>
-      <button class="tab side-link" data-tab="stations" role="tab">
+      <button class="tab side-link" data-tab="stations" role="tab" data-perm="manage_stations">
         <span class="side-ico">▦</span><span>工位配置</span>
+      </button>
+      <button class="tab side-link" data-tab="accounts" role="tab" data-perm="manage_accounts">
+        <span class="side-ico">☺</span><span>账号管理</span>
       </button>
       <a class="tab side-link tab-link" id="nav-monitor" href="/">
         <span class="side-ico">◎</span><span>PerfBox 监控台</span>
@@ -353,6 +399,10 @@
     </nav>
     <div class="side-status">
       <span class="pill" id="pill-live"><i></i><span id="pill-text">连接中…</span></span>
+      <div class="side-user" id="side-user">
+        <span id="side-user-name">—</span>
+        <button class="op-link" id="logout-btn" type="button">退出</button>
+      </div>
     </div>
   </aside>
 
@@ -574,6 +624,8 @@
   <section class="sheet" id="sheet-results">
     <div class="controls">
       <label class="field compact"><span>日期</span><input type="date" id="result-date"></label>
+      <label class="field narrow"><span>项目</span><select id="result-project"></select></label>
+      <label class="field narrow"><span>版本</span><select id="result-version"></select></label>
       <label class="field narrow"><span>执行人</span><select id="result-person"></select></label>
       <label class="field narrow"><span>结果</span>
         <select id="result-status">
@@ -584,6 +636,13 @@
           <option value="blocked">阻塞</option>
           <option value="running">执行中</option>
           <option value="error">异常</option>
+        </select>
+      </label>
+      <label class="field narrow"><span>类型</span>
+        <select id="result-kind">
+          <option value="">用例执行</option>
+          <option value="regression">仅回归执行</option>
+          <option value="all">全部（含回归）</option>
         </select>
       </label>
       <label class="field"><span>关键字</span>
@@ -606,9 +665,11 @@
             <th>执行人<button class="th-filter" data-col="person" title="按执行人筛选">▾</button></th>
             <th>工位<button class="th-filter" data-col="station" title="按工位筛选">▾</button></th>
             <th>结果 / 备注<button class="th-filter" data-col="status" title="按结果筛选">▾</button></th>
+            <th>缺陷</th>
             <th>耗时</th><th>执行次数</th><th>性能摘要</th>
             <th>视频<button class="th-filter" data-col="video" title="按视频状态筛选">▾</button></th>
             <th>日志<button class="th-filter" data-col="log" title="按日志状态筛选">▾</button></th>
+            <th>操作</th>
           </tr></thead>
           <tbody id="result-rows"></tbody>
         </table>
@@ -677,6 +738,176 @@
             <tbody id="station-rows"></tbody>
           </table>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 缺陷管理（M4） -->
+  <section class="sheet" id="sheet-bugs">
+    <div class="controls">
+      <label class="field narrow"><span>状态</span>
+        <select id="bug-state-filter">
+          <option value="">全部</option>
+          <option value="pending">待确认</option>
+          <option value="confirmed">已确认</option>
+          <option value="fixing">修复中</option>
+          <option value="verifying">待验证</option>
+          <option value="closed">已关闭</option>
+          <option value="rejected">已拒绝</option>
+        </select>
+      </label>
+      <label class="field narrow"><span>严重级</span>
+        <select id="bug-severity-filter">
+          <option value="">全部</option>
+          <option value="blocker">致命</option>
+          <option value="critical">严重</option>
+          <option value="major">一般</option>
+          <option value="minor">轻微</option>
+          <option value="trivial">提示</option>
+        </select>
+      </label>
+      <label class="field narrow"><span>出现概率</span>
+        <select id="bug-probability-filter">
+          <option value="">全部</option>
+          <option value="always">必现</option>
+          <option value="high">高概率</option>
+          <option value="occasional">偶现</option>
+          <option value="rare">极低</option>
+          <option value="once">仅遇到一次</option>
+        </select>
+      </label>
+      <label class="field narrow"><span>回归</span>
+        <select id="bug-regression-filter">
+          <option value="">全部</option>
+          <option value="unassigned">未分配回归</option>
+          <option value="todo">待回归</option>
+          <option value="doing">回归中</option>
+          <option value="passed">回归通过</option>
+          <option value="failed">回归不通过</option>
+        </select>
+      </label>
+      <label class="field narrow"><span>项目</span><select id="bug-project"></select></label>
+      <label class="field narrow"><span>版本</span><select id="bug-version"></select></label>
+      <label class="field"><span>关键字</span>
+        <input id="bug-q" placeholder="标题 / 描述 / 编号" autocomplete="off">
+      </label>
+      <button class="btn" id="bug-search">查询</button>
+      <button class="btn primary" id="bug-new">手工新建缺陷</button>
+      <span class="err-meta" id="bug-meta">—</span>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>缺陷列表</h2>
+        <span class="hint">失败用例必须带缺陷；其余可手工补录</span></div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr><th>编号</th><th>标题</th><th>严重级</th><th>出现概率</th><th>状态</th>
+            <th>回归</th><th>用例</th><th>版本</th><th>提交人</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody id="bug-rows"></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button class="btn" id="bug-prev">上一页</button>
+        <span id="bug-page-info">第 1 / 1 页</span>
+        <button class="btn" id="bug-next">下一页</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 回归任务（缺陷回归 P2） -->
+  <section class="sheet" id="sheet-regressions">
+    <div class="controls">
+      <label class="field narrow"><span>状态</span>
+        <select id="reg-state-filter">
+          <option value="">全部</option>
+          <option value="active">进行中（待做 + 回归中）</option>
+          <option value="todo">待回归</option>
+          <option value="doing">回归中</option>
+          <option value="cancelled">已取消</option>
+        </select>
+      </label>
+      <label class="field narrow"><span>负责人</span><select id="reg-person-filter"></select></label>
+      <label class="field narrow"><span>项目</span><select id="reg-project"></select></label>
+      <label class="field narrow"><span>版本</span><select id="reg-version"></select></label>
+      <button class="btn" id="reg-search">查询</button>
+      <span class="err-meta" id="reg-meta">—</span>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>回归任务</h2>
+        <span class="hint">同一缺陷同一时刻只有一条进行中的回归；改派会把旧任务置为已取消</span></div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr><th>缺陷</th><th>标题</th><th>严重级</th><th>缺陷状态</th>
+            <th>回归状态</th><th>负责人</th><th>工位</th><th>版本</th>
+            <th>截止</th><th>操作</th></tr></thead>
+          <tbody id="reg-rows"></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button class="btn" id="reg-prev">上一页</button>
+        <span id="reg-page-info">第 1 / 1 页</span>
+        <button class="btn" id="reg-next">下一页</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 统计报表（M5） -->
+  <section class="sheet" id="sheet-stats">
+    <div class="controls">
+      <label class="field compact"><span>开始日期</span><input type="date" id="stat-from"></label>
+      <label class="field compact"><span>结束日期</span><input type="date" id="stat-to"></label>
+      <label class="field narrow"><span>项目</span><select id="stat-project"></select></label>
+      <label class="field narrow"><span>版本</span><select id="stat-version"></select></label>
+      <button class="btn primary" id="stat-query">统计</button>
+      <span class="err-meta" id="stat-meta">—</span>
+    </div>
+    <div class="kpi-grid" id="stat-cards"></div>
+    <div class="panel">
+      <div class="panel-head"><h2>口径说明</h2></div>
+      <p class="hint" id="stat-note">—</p>
+    </div>
+  </section>
+
+  <!-- 账号管理（M1） -->
+  <section class="sheet" id="sheet-accounts">
+    <div class="panel">
+      <div class="panel-head"><h2>批量开号</h2>
+        <span class="hint">给还没有账号的人员统一开通，首次登录强制改密</span></div>
+      <div class="controls" style="padding:0;border:0;margin:0 0 10px">
+        <label class="field compact"><span>初始密码</span>
+          <input id="acct-batch-password" type="text" value="Perfbox@2026" autocomplete="off"></label>
+        <label class="field narrow"><span>默认角色</span>
+          <select id="acct-batch-role">
+            <option value="tester">测试员</option>
+            <option value="lead">测试负责人</option>
+          </select>
+        </label>
+        <button class="btn primary" id="acct-batch">为未开号人员批量开号</button>
+        <span class="err-meta" id="acct-batch-meta">—</span>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>账号列表</h2><span class="err-meta" id="acct-meta">—</span></div>
+      <div class="controls" style="padding:0;border:0;margin:0 0 10px">
+        <label class="field compact"><span>姓名</span><input id="acct-name" placeholder="新人员姓名"></label>
+        <label class="field compact"><span>工号</span><input id="acct-code" placeholder="可选"></label>
+        <label class="field compact"><span>账号</span><input id="acct-username" placeholder="登录账号"></label>
+        <label class="field compact"><span>初始密码</span>
+          <input id="acct-password" type="text" value="Perfbox@2026" autocomplete="off"></label>
+        <label class="field narrow"><span>角色</span>
+          <select id="acct-role">
+            <option value="tester">测试员</option>
+            <option value="lead">测试负责人</option>
+            <option value="admin">管理员</option>
+          </select>
+        </label>
+        <button class="btn primary" id="acct-create">新增人员并开号</button>
+      </div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr><th>ID</th><th>姓名</th><th>工号</th><th>账号</th><th>角色</th>
+            <th>状态</th><th>最近登录</th><th>操作</th></tr></thead>
+          <tbody id="acct-rows"></tbody>
+        </table>
       </div>
     </div>
   </section>
@@ -898,7 +1129,112 @@
   </div>
 </div>
 
+<!-- 缺陷详情 / 流转 -->
+<div class="modal-backdrop" id="bug-modal" hidden>
+  <div class="modal wide">
+    <h2 id="bug-modal-title">缺陷详情</h2>
+    <div class="case-view-body">
+      <div class="form-grid">
+        <label class="field full"><span>标题</span><input id="bm-title"></label>
+        <label class="field"><span>严重级</span>
+          <select id="bm-severity">
+            <option value="blocker">致命</option>
+            <option value="critical">严重</option>
+            <option value="major">一般</option>
+            <option value="minor">轻微</option>
+            <option value="trivial">提示</option>
+          </select>
+        </label>
+        <label class="field"><span>负责人</span><select id="bm-assignee"></select></label>
+        <label class="field"><span>出现概率</span>
+          <select id="bm-probability">
+            <option value="">未标注</option>
+            <option value="always">必现</option>
+            <option value="high">高概率</option>
+            <option value="occasional">偶现</option>
+            <option value="rare">极低</option>
+            <option value="once">仅遇到一次</option>
+          </select>
+        </label>
+        <label class="field"><span>具体次数</span>
+          <input id="bm-probability-detail" placeholder="例如：10 次中 3 次" maxlength="200"></label>
+        <label class="field full"><span>测试环境</span>
+          <textarea id="bm-environment" rows="2" placeholder="机型 / 系统版本 / 包名版本" maxlength="500"></textarea></label>
+        <label class="field full"><span>描述</span><textarea id="bm-description" rows="5"></textarea></label>
+        <label class="field full"><span>处理说明 / 结论</span>
+          <textarea id="bm-resolution" rows="2"></textarea></label>
+      </div>
+      <div class="case-field"><label>关联信息</label>
+        <div class="mono" id="bm-meta">—</div></div>
+      <div class="case-field" id="bm-run-box" hidden><label>执行记录</label>
+        <div class="mono" id="bm-run-meta">—</div>
+        <div class="row-actions" id="bm-run-links"></div></div>
+      <div class="case-field" id="bm-regression-box"><label>回归</label>
+        <div class="mono" id="bm-regression-meta">—</div>
+        <div class="form-grid" id="bm-regression-form">
+          <label class="field"><span>回归人</span><select id="bm-regression-person"></select></label>
+        </div>
+        <div class="row-actions" id="bm-regression-actions"></div>
+        <ul class="event-list" id="bm-regression-runs"></ul>
+      </div>
+      <div class="case-field"><label>流转记录</label>
+        <ul class="event-list" id="bm-events"></ul></div>
+      <div class="case-field"><label>状态流转</label>
+        <div class="controls" style="padding:0;border:0;margin:0">
+          <label class="field full"><span>说明（可选）</span>
+            <input id="bm-comment" placeholder="例如：已修复，等待回归"></label>
+          <span id="bm-actions" class="row-actions"></span>
+        </div>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="bm-save">保存</button>
+      <button class="btn" id="bm-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 手工新建缺陷 -->
+<div class="modal-backdrop" id="bug-new-modal" hidden>
+  <div class="modal">
+    <h2>手工新建缺陷</h2>
+    <div class="form-grid">
+      <label class="field full"><span>标题</span><input id="bn-title" placeholder="一句话描述问题"></label>
+      <label class="field"><span>严重级</span>
+        <select id="bn-severity">
+          <option value="blocker">致命</option>
+          <option value="critical">严重</option>
+          <option value="major" selected>一般</option>
+          <option value="minor">轻微</option>
+          <option value="trivial">提示</option>
+        </select>
+      </label>
+      <label class="field"><span>关联用例（可选）</span><select id="bn-case"></select></label>
+      <label class="field"><span>出现概率</span>
+        <select id="bn-probability">
+          <option value="">未标注</option>
+          <option value="always">必现</option>
+          <option value="high">高概率</option>
+          <option value="occasional">偶现</option>
+          <option value="rare">极低</option>
+          <option value="once">仅遇到一次</option>
+        </select>
+      </label>
+      <label class="field"><span>具体次数（可选）</span>
+        <input id="bn-probability-detail" placeholder="例如：10 次中 3 次" maxlength="200"></label>
+      <label class="field full"><span>测试环境（可选）</span>
+        <textarea id="bn-environment" rows="2" placeholder="机型 / 系统版本 / 包名版本" maxlength="500"></textarea></label>
+      <label class="field full"><span>问题描述</span>
+        <textarea id="bn-description" rows="12"></textarea></label>
+    </div>
+    <div class="modal-actions">
+      <button class="btn primary" id="bn-save">创建</button>
+      <button class="btn" id="bn-cancel">取消</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261118-07"></script>
+<script src="/test.js?v=20261130-02"></script>
 </body>
 </html>

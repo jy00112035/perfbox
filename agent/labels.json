@@ -8,7 +8,12 @@
     "com.youdoo.yd1071": "太空沙狐球-Demo",
     "com.android.tv.settings": "設定",
     "com.youdoo.yms": "LobbyYms",
-    "com.youdoo.perfbox.executor": "PerfBox 执行"
+    "com.youdoo.perfbox.executor": "PerfBox 执行",
+    "com.android.intentresolver": "",
+    "com.google.android.packageinstaller": "",
+    "com.android.vending": "Google Play Store",
+    "com.android.launcher3": "系統桌面",
+    "com.android.settings": ""
   },
   "overrides": {}
 }

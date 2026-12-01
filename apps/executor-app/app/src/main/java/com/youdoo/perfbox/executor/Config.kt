@@ -3,7 +3,7 @@ package com.youdoo.perfbox.executor
 import android.content.Context
 import android.content.SharedPreferences
 
-/** Local state: server address, token, chosen station and person. */
+/** Local state: server address, machine token, account session, station and person. */
 object Config {
     private const val FILE = "executor"
     private const val KEY_BASE = "server_base"
@@ -16,6 +16,15 @@ object Config {
     private const val KEY_RECORDER_ID = "recorder_id"
     private const val KEY_RECORDER_NAME = "recorder_name"
 
+    // 账号会话（登录一次长期保持；工位选择保持独立）
+    private const val KEY_SESSION_TOKEN = "session_token"
+    private const val KEY_SESSION_BASE = "session_base"
+    private const val KEY_SESSION_EXPIRES = "session_expires_at"
+    private const val KEY_SESSION_ABSOLUTE = "session_absolute_expires_at"
+    private const val KEY_USERNAME = "username"
+    private const val KEY_ROLE = "role"
+    private const val KEY_MUST_CHANGE = "must_change_password"
+
     const val DEFAULT_TOKEN = "perfbox"
 
     private fun prefs(ctx: Context): SharedPreferences =
@@ -27,6 +36,71 @@ object Config {
     fun stationName(ctx: Context): String = prefs(ctx).getString(KEY_STATION_NAME, "") ?: ""
     fun personId(ctx: Context): Int = prefs(ctx).getInt(KEY_PERSON_ID, 0)
     fun personName(ctx: Context): String = prefs(ctx).getString(KEY_PERSON_NAME, "") ?: ""
+
+    // ---- 账号会话 ---------------------------------------------------------
+    fun sessionToken(ctx: Context): String = prefs(ctx).getString(KEY_SESSION_TOKEN, "") ?: ""
+    fun username(ctx: Context): String = prefs(ctx).getString(KEY_USERNAME, "") ?: ""
+    fun role(ctx: Context): String = prefs(ctx).getString(KEY_ROLE, "tester") ?: "tester"
+    fun mustChangePassword(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_MUST_CHANGE, false)
+
+    /** 本地只做提前提示，最终以服务端 expires/absolute_expires 为准。 */
+    fun isLoggedIn(ctx: Context): Boolean {
+        val p = prefs(ctx)
+        val token = p.getString(KEY_SESSION_TOKEN, "") ?: ""
+        if (token.isEmpty()) return false
+        if ((p.getString(KEY_SESSION_BASE, "") ?: "") != baseUrl(ctx)) return false
+        val absolute = p.getLong(KEY_SESSION_ABSOLUTE, 0L)
+        return absolute <= 0L || System.currentTimeMillis() < absolute * 1000
+    }
+
+    fun setSession(
+        ctx: Context,
+        token: String,
+        expiresAt: Double,
+        absoluteExpiresAt: Double,
+        personId: Int,
+        personName: String,
+        username: String,
+        role: String,
+        mustChangePassword: Boolean
+    ) {
+        prefs(ctx).edit()
+            .putString(KEY_SESSION_TOKEN, token)
+            .putString(KEY_SESSION_BASE, baseUrl(ctx))
+            .putLong(KEY_SESSION_EXPIRES, expiresAt.toLong())
+            .putLong(KEY_SESSION_ABSOLUTE, absoluteExpiresAt.toLong())
+            .putString(KEY_USERNAME, username)
+            .putString(KEY_ROLE, role)
+            .putBoolean(KEY_MUST_CHANGE, mustChangePassword)
+            .putInt(KEY_PERSON_ID, personId)
+            .putString(KEY_PERSON_NAME, personName)
+            .apply()
+    }
+
+    /** 服务端每次响应都会带新的滑动过期时间，本地跟着更新即可。 */
+    fun updateSessionExpiry(ctx: Context, expiresAt: Double) {
+        if (expiresAt <= 0) return
+        prefs(ctx).edit().putLong(KEY_SESSION_EXPIRES, expiresAt.toLong()).apply()
+    }
+
+    fun setMustChangePassword(ctx: Context, value: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_MUST_CHANGE, value).apply()
+    }
+
+    /** 只清身份，不清服务器与工位（文档 4.6 第 8 条）。 */
+    fun clearSession(ctx: Context) {
+        prefs(ctx).edit()
+            .remove(KEY_SESSION_TOKEN)
+            .remove(KEY_SESSION_BASE)
+            .remove(KEY_SESSION_EXPIRES)
+            .remove(KEY_SESSION_ABSOLUTE)
+            .remove(KEY_USERNAME)
+            .remove(KEY_ROLE)
+            .remove(KEY_MUST_CHANGE)
+            .remove(KEY_PERSON_ID)
+            .remove(KEY_PERSON_NAME)
+            .apply()
+    }
 
     /**
      * 录制手机选择：null = 跟随服务端默认（沿用上次 → 工位默认 → 不录）；

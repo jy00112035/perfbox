@@ -245,11 +245,9 @@ class RecordDetailActivity : Activity() {
         val card = Ui.card(this)
         val hint = Ui.text(this, "", 11f, Ui.MUTED)
         restartButton = Ui.button(this, "再测一次")
-        restartButton.isEnabled = assignmentId > 0 && !running
-        restartButton.alpha = if (restartButton.isEnabled) 1f else 0.5f
         when {
-            running -> hint.text = "这条还在跑，结束后才能复测。"
-            assignmentId <= 0 -> hint.text = "这条记录没有关联分配，无法发起复测。"
+            running -> hint.text = "这条还在跑，结束后才能复测；点按钮会给出提示。"
+            assignmentId <= 0 -> hint.text = "这条记录没有关联分配，无法发起复测；点按钮会给出提示。"
             else -> hint.text = "复测会新增一条记录，旧的判定、性能、视频都会保留；列表里能看到「已复测 N 次」。"
         }
         card.addView(restartButton)
@@ -259,7 +257,16 @@ class RecordDetailActivity : Activity() {
         body.addView(card)
         body.addView(Ui.spacer(this, 10))
 
+        // 按钮始终可点；不能复测时就地说明原因，避免点了没反应。
         restartButton.setOnClickListener {
+            if (running) {
+                Toast.makeText(this, "这条还在跑，结束后才能复测", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (assignmentId <= 0) {
+                Toast.makeText(this, "这条记录没有关联分配，无法发起复测", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             AlertDialog.Builder(this)
                 .setTitle("再测一次")
                 .setMessage("将为这条用例新开一次执行，旧记录保留。确认现在开始？")

@@ -164,9 +164,14 @@
         <div class="hint">App 为单核归一化口径，多核满载可超过 100%</div>
       </article>
       <article class="panel" data-chart="mem">
-        <div class="panel-head"><h2>内存</h2><span class="legend"><i style="background:#16a34a"></i>PSS</span><span class="legend"><i style="background:#94a3b8"></i>可用</span></div>
+        <div class="panel-head"><h2>内存</h2><span class="legend"><i style="background:#16a34a"></i>PSS</span><span class="legend"><i style="background:#94a3b8"></i>可用</span><span class="legend"><i style="background:#f59e0b"></i>Native</span><span class="legend"><i style="background:#0284c7"></i>Java</span></div>
         <canvas></canvas>
-        <div class="hint">dumpsys meminfo 约 3 秒刷新一次 · 纵轴随波动自适应</div>
+        <div class="hint">dumpsys meminfo 约 3 秒刷新一次 · 纵轴随波动自适应 · <span id="mem-objects">Views — · Activities —</span></div>
+      </article>
+      <article class="panel" data-chart="sysmem">
+        <div class="panel-head"><h2>整机内存</h2><span class="legend"><i style="background:#ea580c"></i>已用</span><span class="legend"><i style="background:#a1a1aa"></i>Lost</span><span class="legend"><i style="background:#0891b2"></i>ZRAM</span></div>
+        <canvas></canvas>
+        <div class="hint">整机视角单独 10 秒采样 · <span id="sys-psi">PSI some — · full —</span></div>
       </article>
       <article class="panel" data-chart="temp">
         <div class="panel-head"><h2>温度</h2><span class="legend"><i style="background:#dc2626"></i>°C</span></div>

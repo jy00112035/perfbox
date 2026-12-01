@@ -8,6 +8,7 @@ control commands and spool acknowledgement. No adb or real device required.
     python tools/selftest.py
 """
 
+import base64
 import collections
 import gzip
 import hashlib
@@ -35,7 +36,7 @@ sys.path.insert(0, str(ROOT / "agent"))
 from common.ws import WSClient  # noqa: E402
 from storage import Store  # noqa: E402
 from logprobe import normalize  # noqa: E402
-from logrun import build_multipart  # noqa: E402
+from logrun import build_multipart, parse_line, RunLogCapture  # noqa: E402
 import testapi  # noqa: E402
 import caseimport  # noqa: E402
 
@@ -45,6 +46,14 @@ import caseimport  # noqa: E402
 PORT = 0
 TOKEN = "selftest"
 BASE = ""
+# 缺陷接口拒绝旧共享 token（403），自测用真实会话跑这部分。
+AUTH = {"token": ""}
+
+
+def api_auth(method, path, body=None):
+    """Call an endpoint with the admin session bearer token."""
+    return api(method, path, body,
+               headers={"Authorization": "Bearer " + AUTH["token"]})
 
 
 def pick_port():
@@ -179,6 +188,7 @@ def main():
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             env=dict(os.environ, PERFBOX_ARTIFACTS=str(tmp / "artifacts"),
                      PERFBOX_APKS=str(tmp / "apks"),
+                     PERFBOX_EXPORTS=str(tmp / "exports"),
                      PERFBOX_LOGS=str(tmp / "logs")))
         pump(proc, server_log)
         return proc
@@ -186,6 +196,14 @@ def main():
     if port_in_use(PORT):
         raise SystemExit("selftest: port %d is already taken; refusing to run "
                          "against a foreign server" % PORT)
+    # 先建一个已知密码的管理员：缺陷接口只认真实会话，旧的共享 token 会被 403。
+    admin_user, admin_pass = "selftest-admin", "Selftest-" + TOKEN
+    seed_store = Store(str(db))
+    seeded = testapi.bootstrap_admin(seed_store, admin_user, admin_pass, "自测管理员")
+    if seeded.get("person_id"):
+        seed_store.set_account(int(seeded["person_id"]),
+                               {"must_change_password": 0, "session_version": 1})
+    seed_store.db.close()
     server = start_server()
     agent = None
     agent2 = None
@@ -201,6 +219,11 @@ def main():
         check("server health", wait_health())
         if not checks[-1][1]:
             return 1
+        st_login, _, login_body = api("POST", "/api/auth/login",
+                                      {"username": admin_user, "password": admin_pass})
+        AUTH["token"] = (json.loads(login_body) or {}).get("token") or ""
+        check("admin session login for role-gated endpoints",
+              st_login == 200 and bool(AUTH["token"]), "status=%s" % st_login)
         frame = normalize("at f123.a(Unknown Source:42)")
         check("fingerprint keeps obfuscated class names",
               frame != normalize("at f456.a(Unknown Source:42)") and ":<n>" in frame,
@@ -305,7 +328,8 @@ def main():
         with urllib.request.urlopen(BASE + "/api/csv?session=" + sessions[0]["id"], timeout=3) as resp:
             csv_text = resp.read().decode("utf-8-sig")
         rows = [l for l in csv_text.strip().splitlines() if l]
-        check("csv export", len(rows) >= 6 and rows[0].startswith("time,ts_ms"),
+        check("csv export", len(rows) >= 6 and rows[0].startswith("time,ts_ms")
+              and "psi_full_avg10" in rows[0] and "java_heap_mb" in rows[0],
               "%d lines" % len(rows))
 
         with urllib.request.urlopen(BASE + "/api/errors?session=" + sessions[0]["id"],
@@ -349,6 +373,22 @@ def main():
               st == 200 and no_token == 401
               and {"persons", "stations", "server_time", "projects", "versions"} <= set(boot),
               "status=%s no_token=%s" % (st, no_token))
+
+        # Shared-token endpoints must never echo account state. The recorder
+        # App additionally reads only the first 4096 chars, so the bootstrap
+        # payload has to stay below that or its JSON gets truncated.
+        SECRET_PERSON_KEYS = {"password_hash", "password_updated_at",
+                              "session_version", "failed_logins", "locked_until"}
+        check("test bootstrap persons carry no account secrets",
+              not any(SECRET_PERSON_KEYS & set(p) for p in boot.get("persons") or []),
+              "%d persons" % len(boot.get("persons") or []))
+        st_pp, _, pp_body = api("GET", "/api/test/persons")
+        pp = json.loads(pp_body).get("persons") or []
+        check("test persons list carries no account secrets",
+              st_pp == 200 and not any(SECRET_PERSON_KEYS & set(p) for p in pp),
+              "status=%s persons=%d" % (st_pp, len(pp)))
+        check("test bootstrap fits recorder client's 4096-char read cap",
+              len(body) < 4096, "chars=%d" % len(body))
 
         projects = boot.get("projects") or []
         versions = boot.get("versions") or []
@@ -406,6 +446,73 @@ def main():
               and view.get("priority") == 1
               and st_view_bad == 404,
               "status=%s bad=%s keys=%s" % (st_view, st_view_bad, len(view)))
+
+        # ---- 缺陷新字段：出现概率 / 具体次数 / 测试环境 -------------------
+        st_bug, _, bug_body = api_auth("POST", "/api/test/bugs", {
+            "title": "概率字段自测 " + tag, "severity": "major",
+            "probability": "always", "probability_detail": "10 次中 3 次",
+            "environment": "Pixel 8 / Android 14 / com.example.game 1.2.3",
+            "case_id": cid})
+        bug = json.loads(bug_body).get("bug") or {}
+        check("bug create stores probability/detail/environment",
+              st_bug == 201 and bug.get("probability") == "always"
+              and bug.get("probability_detail") == "10 次中 3 次"
+              and bug.get("environment", "").startswith("Pixel 8"),
+              "status=%s probability=%r" % (st_bug, bug.get("probability")))
+
+        st_bad_prob, _, bad_prob_body = api_auth("POST", "/api/test/bugs", {
+            "title": "非法概率 " + tag, "probability": "sometimes"})
+        check("bug create rejects an unknown probability with 400",
+              st_bad_prob == 400
+              and json.loads(bad_prob_body).get("error") == "probability_invalid",
+              "status=%s body=%s" % (st_bad_prob, bad_prob_body[:80]))
+
+        st_long, _, long_body = api_auth("POST", "/api/test/bugs", {
+            "title": "超长字段 " + tag, "probability": "rare",
+            "probability_detail": "x" * 250, "environment": "y" * 600})
+        long_bug = json.loads(long_body).get("bug") or {}
+        check("bug fields truncate at 200/500 chars",
+              st_long == 201 and len(long_bug.get("probability_detail") or "") == 200
+              and len(long_bug.get("environment") or "") == 500,
+              "detail=%d env=%d" % (len(long_bug.get("probability_detail") or ""),
+                                    len(long_bug.get("environment") or "")))
+
+        _, _, filtered_body = api_auth("GET", "/api/test/bugs?probability=always")
+        filtered = json.loads(filtered_body)
+        check("bug list filters by probability and returns the new fields",
+              (filtered.get("total") or 0) >= 1
+              and any(b.get("id") == bug.get("id") and b.get("probability") == "always"
+                      for b in filtered.get("bugs") or [])
+              and any(p.get("value") == "always"
+                      for p in filtered.get("probabilities") or []),
+              "total=%s" % filtered.get("total"))
+
+        st_prob_bad_list, _, prob_bad_list = api_auth(
+            "GET", "/api/test/bugs?probability=bogus")
+        check("bug list rejects an unknown probability filter",
+              st_prob_bad_list == 400
+              and json.loads(prob_bad_list).get("error") == "probability_invalid",
+              "status=%s" % st_prob_bad_list)
+        st_upd_prob, _, upd_prob_body = api_auth(
+            "PUT", "/api/test/bugs/%s" % bug.get("id"),
+            {"probability": "high", "probability_detail": "5 次中 4 次",
+             "environment": "Mi 11 / Android 12"})
+        upd_bug = json.loads(upd_prob_body).get("bug") or {}
+        st_detail, _, detail_body = api_auth("GET", "/api/test/bugs/%s" % bug.get("id"))
+        detail_bug = json.loads(detail_body).get("bug") or {}
+        check("bug update + detail round-trip the three new fields",
+              st_upd_prob == 200 and st_detail == 200
+              and detail_bug.get("probability") == "high"
+              and detail_bug.get("probability_detail") == "5 次中 4 次"
+              and detail_bug.get("environment") == "Mi 11 / Android 12"
+              and any(p.get("value") == "once"
+                      for p in json.loads(detail_body).get("probabilities") or []),
+              "update=%s detail=%s" % (st_upd_prob, st_detail))
+
+        st_upd_bad, _, _ = api_auth("PUT", "/api/test/bugs/%s" % bug.get("id"),
+                                   {"probability": "often"})
+        check("bug update rejects an unknown probability",
+              st_upd_bad == 400, "status=%s" % st_upd_bad)
 
         _, _, scoped_body = api("GET", "/api/test/cases?q=%s&version_id=%s" %
                                 (tag, base_ver.get("id")))
@@ -481,6 +588,18 @@ def main():
 
         st, _, body = api("POST", "/api/test/persons", {"name": "自测张三-" + tag, "code": "ST"})
         pid = json.loads(body).get("id")
+        created_keys = set((json.loads(body) or {}).get("person") or {})
+        check("test person create response carries no account secrets",
+              not (SECRET_PERSON_KEYS & created_keys),
+              "keys=%s" % sorted(created_keys))
+        _, _, boot_person_body = api("GET", "/api/test/bootstrap")
+        check("test bootstrap still fits recorder cap after person create",
+              len(boot_person_body) < 4096, "chars=%d" % len(boot_person_body))
+        st_pu, _, pu_body = api("PUT", "/api/test/persons/%s" % pid, {"code": "ST2"})
+        updated_keys = set((json.loads(pu_body) or {}).get("person") or {})
+        check("test person update response carries no account secrets",
+              st_pu == 200 and not (SECRET_PERSON_KEYS & updated_keys),
+              "status=%s keys=%s" % (st_pu, sorted(updated_keys)))
 
         # 基线再补两条带三级模块/类型的用例，供 P2 版本内维护断言使用
         st_b, _, b_body = api("POST", "/api/test/cases", {
@@ -879,6 +998,50 @@ def main():
                row.get("executor_version"), row.get("executor_code"),
                perf.get("samples")))
 
+        # 回放数据也能走 HTTP：结果页「打包」靠它在前端重绘快照。
+        st_hist, _, body_hist = api("GET", "/api/test/history/%s" % run_session)
+        hist = json.loads(body_hist or "{}")
+        check("test history endpoint returns samples for a finished run",
+              st_hist == 200 and hist.get("session_id") == run_session
+              and len(hist.get("samples") or []) >= 2
+              and any((s.get("mem_total_mb") or 0) > 0 for s in hist["samples"])
+              and any(s.get("java_heap_mb") is not None for s in hist["samples"])
+              and any(s.get("sys_used_ram_mb") is not None for s in hist["samples"]),
+              "status=%s samples=%s" %
+              (st_hist, len(hist.get("samples") or [])))
+
+        # 打包：还没打过时「打开文件夹」必须明确返回 not_packaged（不弹资源管理器）。
+        st_rev0, _, body_rev0 = api("POST", "/api/test/runs/%s/reveal" % rid)
+        rev0 = json.loads(body_rev0 or "{}")
+        check("test reveal before packaging returns not_packaged",
+              st_rev0 == 404 and rev0.get("error") == "not_packaged",
+              "status=%s body=%s" % (st_rev0, rev0))
+
+        shot = base64.b64encode(b"fake-png").decode("ascii")
+        st_pkg, _, body_pkg = api("POST", "/api/test/runs/%s/package" % rid,
+                                  {"screenshot": "data:image/png;base64," + shot})
+        pkg = json.loads(body_pkg or "{}")
+        pkg_path = Path(pkg.get("path") or "")
+        pkg_names = []
+        if pkg_path.is_file():
+            with zipfile.ZipFile(pkg_path) as zf:
+                pkg_names = zf.namelist()
+        pkg_contents = pkg.get("contents") or {}
+        check("test package bundles video and replay snapshot",
+              st_pkg == 200 and pkg.get("ok")
+              and pkg_contents.get("video") == [rid + ".mp4", rid + "-01.mp4"]
+              and pkg_contents.get("logs") == [] and pkg_contents.get("replay") is True
+              and "replay.png" in pkg_names and "README.txt" in pkg_names
+              and ("video/" + rid + ".mp4") in pkg_names,
+              "status=%s names=%s" % (st_pkg, pkg_names))
+
+        # 重复点击不能生成一堆包：同名覆盖，目录里始终只有一个 zip。
+        api("POST", "/api/test/runs/%s/package" % rid, {"screenshot": shot})
+        pkg_zips = list((tmp / "exports").glob("*_run%s_*.zip" % rid))
+        check("test package is idempotent (one zip per run)",
+              len(pkg_zips) == 1 and pkg_zips[0].is_file(),
+              "zips=%s" % [p.name for p in pkg_zips])
+
         st_vdel, _, body_vdel = api("DELETE", "/api/test/runs/%s/video" % rid)
         vdel = json.loads(body_vdel)
         st_vdel_again, _, body_vdel_again = api(
@@ -1229,6 +1392,223 @@ def main():
               st_k2_del == 200 and keep2_id in _scope_ids("assigned")
               and keep2_id not in _scope_ids("unassigned"),
               "cancel=%s keep_row=%s" % (st_k2_del, keep2_a1))
+
+        # ---- 缺陷回归（P1）：默认人 / 互斥 / 改派 / 回写 / 统计隔离 ----------
+        def _bug_verifying(bug_id):
+            for step in ("confirmed", "fixing", "verifying"):
+                api_auth("POST", "/api/test/bugs/%s/state" % bug_id,
+                         {"state": step})
+
+        _bug_verifying(bug["id"])
+        # 让缺陷挂上来源 run（工位 sid），用来验证「没指定工位时按来源 run 兜底」。
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("UPDATE bugs SET run_id=? WHERE id=?", (rid, bug["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+        st_reg, _, reg_body = api_auth(
+            "POST", "/api/test/bugs/%s/regression" % bug["id"], {})
+        reg = json.loads(reg_body).get("assignment") or {}
+        check("regression defaults to the bug reporter",
+              st_reg == 201
+              and reg.get("person_id") == bug.get("reporter_person_id")
+              and reg.get("kind") == "regression"
+              and reg.get("bug_id") == bug["id"]
+              and reg.get("assignment_id") == reg.get("id"),
+              "status=%s person=%s reporter=%s" %
+              (st_reg, reg.get("person_id"), bug.get("reporter_person_id")))
+        check("regression station falls back to the source run station",
+              int(reg.get("station_id") or 0) == sid,
+              "station=%s expected=%s" % (reg.get("station_id"), sid))
+        reg_aid = reg.get("id")
+
+        # 「没工位的回归仍下发本人」放到文件末尾验证：带 station_id 的请求
+        # 会记成 app 心跳，提前做会污染 connections 的离线断言。
+
+        st_par, _, par_body = api_auth(
+            "POST", "/api/test/bugs/%s/regression" % bug["id"],
+            {"person_id": pid2})
+        check("parallel regression on one bug is refused with 409",
+              st_par == 409
+              and json.loads(par_body).get("error") == "regression_exists",
+              "status=%s body=%s" % (st_par, par_body[:80]))
+
+        st_re, _, re_body = api_auth(
+            "POST", "/api/test/bugs/%s/regression" % bug["id"],
+            {"person_id": pid2, "reassign": True})
+        re = json.loads(re_body)
+        new_aid = (re.get("assignment") or {}).get("id")
+        conn = sqlite3.connect(str(db))
+        try:
+            old_state = conn.execute("SELECT state FROM assignments WHERE id=?",
+                                     (reg_aid,)).fetchone()[0]
+            active_reg = conn.execute(
+                "SELECT COUNT(*) FROM assignments WHERE kind='regression' "
+                "AND bug_id=? AND state IN (0,1)", (bug["id"],)).fetchone()[0]
+        finally:
+            conn.close()
+        check("reassign cancels the old regression and keeps one active task",
+              st_re == 201 and reg_aid in (re.get("moved") or [])
+              and old_state == 2 and active_reg == 1
+              and new_aid != reg_aid
+              and (re.get("assignment") or {}).get("person_id") == pid2,
+              "status=%s moved=%s old_state=%s active=%s" %
+              (st_re, re.get("moved"), old_state, active_reg))
+
+        st_rr, _, rr_body = api("POST", "/api/test/assignments/%s/rerun" % new_aid,
+                                {"station_id": sid})
+        reg_rid = json.loads(rr_body).get("run_id")
+        check("regression rerun creates a regression run without old history",
+              st_rr == 201 and bool(reg_rid)
+              and json.loads(rr_body).get("kind") == "regression",
+              "status=%s run=%s" % (st_rr, reg_rid))
+
+        stats_before = json.loads(api_auth("GET", "/api/test/stats/summary")[2])
+        st_pass, _, pass_body = api_auth(
+            "POST", "/api/test/bugs/%s/regression/result" % bug["id"],
+            {"assignment_id": new_aid, "run_id": reg_rid,
+             "result": "pass", "comment": "复测通过"})
+        passed_bug = json.loads(pass_body).get("bug") or {}
+        _, _, ev_body = api_auth("GET", "/api/test/bugs/%s" % bug["id"])
+        evs = json.loads(ev_body).get("events") or []
+        reg_ev = next((e for e in evs if e.get("event_type") == "regression"), {})
+        check("regression pass closes the bug with a regression event + run_id",
+              st_pass == 200 and passed_bug.get("state") == "closed"
+              and reg_ev.get("to_state") == "closed"
+              and reg_ev.get("run_id") == reg_rid,
+              "status=%s state=%s event=%s run=%s" %
+              (st_pass, passed_bug.get("state"), reg_ev.get("to_state"),
+               reg_ev.get("run_id")))
+
+        stats_after = json.loads(api_auth("GET", "/api/test/stats/summary")[2])
+        check("regression runs stay out of executed/pass-rate stats",
+              stats_after.get("executed") == stats_before.get("executed")
+              and stats_after.get("pass") == stats_before.get("pass")
+              and stats_after.get("regression_runs", 0) >= 1
+              and stats_after.get("regression_pass", 0) >= 1
+              and stats_after.get("regression_pass_rate") == 1.0,
+              "executed=%s/%s pass=%s/%s reg=%s" %
+              (stats_before.get("executed"), stats_after.get("executed"),
+               stats_before.get("pass"), stats_after.get("pass"),
+               stats_after.get("regression_runs")))
+
+        _, _, latest_body = api("GET", "/api/test/results?case_id=%s" % cid)
+        latest_rows = json.loads(latest_body).get("results") or []
+        _, _, kind_body = api("GET", "/api/test/results?case_id=%s&kind=regression" % cid)
+        kind_rows = json.loads(kind_body).get("results") or []
+        check("latest execution never becomes a regression run",
+              all(r.get("kind") == "case" for r in latest_rows)
+              and reg_rid not in [r.get("run_id") for r in latest_rows]
+              and {r.get("person_id") for r in latest_rows} == {pid, pid2}
+              and [r.get("run_id") for r in kind_rows] == [reg_rid],
+              "latest=%s kind_rows=%s" %
+              ([(r.get("person_id"), r.get("run_id"), r.get("kind"))
+                for r in latest_rows], [r.get("run_id") for r in kind_rows]))
+
+        # 不建 run 的纯验证回归：fail 直接回「修复中」，原因写事件备注。
+        _, _, b2_body = api_auth("POST", "/api/test/bugs", {
+            "title": "回归不通过自测 " + tag, "severity": "major", "case_id": cid})
+        bug2 = json.loads(b2_body).get("bug") or {}
+        _bug_verifying(bug2.get("id"))
+        _, _, a2_body = api_auth(
+            "POST", "/api/test/bugs/%s/regression" % bug2.get("id"),
+            {"person_id": pid3})
+        a2 = json.loads(a2_body).get("assignment") or {}
+        a2_id = a2.get("id")
+        _, _, t_old_body = api(
+            "GET", "/api/test/tasks?person_id=%s&client_version=0.3.1" % pid3)
+        _, _, t_new_body = api(
+            "GET", "/api/test/tasks?person_id=%s&client_version=0.3.16" % pid3)
+        old_regs = [t for t in (json.loads(t_old_body).get("todo") or [])
+                    if t.get("kind") == "regression"]
+        new_regs = [t for t in (json.loads(t_new_body).get("todo") or [])
+                    if t.get("kind") == "regression"]
+        check("old client versions never receive regression tasks",
+              st_reg == 201 and a2_id and not old_regs
+              and any(t.get("bug_id") == bug2.get("id")
+                      and (t.get("bug") or {}).get("id") == bug2.get("id")
+                      and (t.get("bug") or {}).get("bug_no")
+                      for t in new_regs),
+              "old=%s new=%s" % (len(old_regs), len(new_regs)))
+
+        st_fail, _, fail_body = api_auth(
+            "POST", "/api/test/bugs/%s/regression/result" % bug2.get("id"),
+            {"assignment_id": a2_id, "result": "fail",
+             "comment": "复测 10 次仍出现"})
+        failed_bug = json.loads(fail_body).get("bug") or {}
+        _, _, ev2_body = api_auth("GET", "/api/test/bugs/%s" % bug2.get("id"))
+        ev2 = next((e for e in json.loads(ev2_body).get("events") or []
+                    if e.get("event_type") == "regression"), {})
+        conn = sqlite3.connect(str(db))
+        try:
+            a2_state = conn.execute("SELECT state FROM assignments WHERE id=?",
+                                    (a2_id,)).fetchone()[0]
+        finally:
+            conn.close()
+        check("regression fail without a run returns the bug to fixing",
+              st_fail == 200 and failed_bug.get("state") == "fixing"
+              and ev2.get("to_state") == "fixing" and ev2.get("run_id") == ""
+              and "复测 10 次" in (ev2.get("comment") or "")
+              and a2_state == 2,
+              "status=%s state=%s assignment=%s" %
+              (st_fail, failed_bug.get("state"), a2_state))
+
+        _, _, mine_body = api_auth("GET", "/api/test/bugs/mine")
+        mine = json.loads(mine_body)
+        check("bugs/mine uses the bugs wrap key with a regression summary",
+              isinstance(mine.get("bugs"), list)
+              and any(b.get("id") == bug2.get("id")
+                      and isinstance(b.get("regression"), dict)
+                      for b in mine.get("bugs") or []),
+              "total=%s" % mine.get("total"))
+
+        # 我提的 bug 按项目 / 版本 / 模块筛选（执行端「缺陷管理」筛选条）
+        _, _, mb_body = api_auth("POST", "/api/test/bugs", {
+            "title": "模块筛选自测 " + tag, "severity": "minor", "case_id": cid2})
+        mbug = json.loads(mb_body).get("bug") or {}
+        mproj, mver = mbug.get("project_id"), mbug.get("version_id")
+        _, _, m_all_body = api_auth(
+            "GET", "/api/test/bugs/mine?project_id=%s&version_id=%s" % (mproj, mver))
+        m_all = json.loads(m_all_body)
+        _, _, m_hit_body = api_auth(
+            "GET", "/api/test/bugs/mine?project_id=%s&version_id=%s&module=%s"
+            % (mproj, mver, urllib.parse.quote("冷启动")))
+        m_hit = json.loads(m_hit_body)
+        check("bugs/mine filters by project/version and lists module options",
+              m_all.get("total", 0) >= 1
+              and "冷启动 / 登录" in (m_all.get("modules") or [])
+              and mbug.get("id") in [b.get("id") for b in m_hit.get("bugs") or []]
+              and all((b.get("module_snapshot") or "").startswith("冷启动")
+                      for b in m_hit.get("bugs") or []),
+              "project=%s version=%s modules=%s hit=%s" %
+              (mproj, mver, m_all.get("modules"), len(m_hit.get("bugs") or [])))
+        _, _, m_miss_body = api_auth(
+            "GET", "/api/test/bugs/mine?module=%s" % urllib.parse.quote("不存在的模块"))
+        check("bugs/mine module filter excludes non-matching modules",
+              json.loads(m_miss_body).get("total") == 0,
+              "total=%s" % json.loads(m_miss_body).get("total"))
+
+        # tester 权限：被指派的回归人可以看详情，但不能分配回归。
+        tuser = "sttester" + tag
+        tpass = "Tester-selftest"
+        st_acc, _, _ = api_auth("POST", "/api/auth/accounts", {
+            "username": tuser, "password": tpass, "role": "tester",
+            "person_id": pid3, "must_change_password": False})
+        st_tlogin, _, tlogin = api("POST", "/api/auth/login",
+                                   {"username": tuser, "password": tpass})
+        ttok = json.loads(tlogin).get("token") or ""
+        st_tdetail, _, _ = api("GET", "/api/test/bugs/%s" % bug2.get("id"),
+                               headers={"Authorization": "Bearer " + ttok})
+        st_tassign, _, _ = api("POST", "/api/test/bugs/%s/regression" % bug2.get("id"),
+                               {"person_id": pid3},
+                               headers={"Authorization": "Bearer " + ttok})
+        check("tester can read an assigned regression bug but cannot assign",
+              st_acc in (200, 201) and st_tlogin == 200 and bool(ttok)
+              and st_tdetail == 200 and st_tassign == 403,
+              "account=%s login=%s detail=%s assign=%s" %
+              (st_acc, st_tlogin, st_tdetail, st_tassign))
+
 
         conn = sqlite3.connect(str(db))
         linked = conn.execute("SELECT case_run_id FROM sessions WHERE id=?",
@@ -1678,7 +2058,8 @@ def main():
         conn = sqlite3.connect(str(db))
         try:
             eff_count = conn.execute(
-                "SELECT COUNT(*) FROM runs WHERE case_id=? AND status<>'cancelled'",
+                "SELECT COUNT(*) FROM runs WHERE case_id=? AND status<>'cancelled' "
+                "AND kind='case'",
                 (cid,)).fetchone()[0]
         finally:
             conn.close()
@@ -2293,8 +2674,43 @@ def main():
               state_ok == "uploaded" and state_part == "partial",
               "uploaded=%s partial=%s" % (state_ok, state_part))
 
+        # 打包必须容纳只有日志的 run：没有视频/截图也照常出包，不报错。
+        st_lpkg, _, body_lpkg = api("POST", "/api/test/runs/%s/package" % log_rid, {})
+        lpkg = json.loads(body_lpkg or "{}")
+        lcontents = lpkg.get("contents") or {}
+        lnames = []
+        if Path(lpkg.get("path") or "").is_file():
+            with zipfile.ZipFile(lpkg.get("path")) as zf:
+                lnames = zf.namelist()
+        check("test package works for a log-only run",
+              st_lpkg == 200 and lcontents.get("logs") == ["%s-01.log.gz" % log_rid,
+                                                           "%s-02.log.gz" % log_rid]
+              and lcontents.get("video") == [] and lcontents.get("replay") is False
+              and ("logs/%s-01.log.gz" % log_rid) in lnames,
+              "status=%s contents=%s names=%s" % (st_lpkg, lcontents, lnames))
+
         # 结束主 run（fail：日志按口径保留），释放工位后验证取消 run 拒收迟到段。
-        api("POST", "/api/test/runs/%s/result" % log_rid, {"status": "fail"})
+        # 「失败必须带缺陷」是现行规则，缺缺陷的旧写法会在建下一个 run 时
+        # 因工位仍被占用而 409，让本组日志用例整体失真。
+        st_fail_log, _, body_fail_log = api("POST", "/api/test/runs/%s/result" % log_rid, {
+            "status": "fail", "bugs": [
+                {"title": "日志用例自测缺陷", "severity": "major",
+                 "probability": "high", "probability_detail": "8 次中 5 次"},
+                {"title": "环境自动带入", "severity": "minor"},
+            ]})
+        fail_bugs = json.loads(body_fail_log).get("bugs") or []
+        run_bug_id = (fail_bugs[0] or {}).get("id") if fail_bugs else 0
+        _, _, run_bug_body = api_auth("GET", "/api/test/bugs/%s" % run_bug_id)
+        run_bug = json.loads(run_bug_body).get("bug") or {}
+        _, _, auto_bug_body = api_auth("GET", "/api/test/bugs/%s"
+                                      % ((fail_bugs[1] or {}).get("id") if len(fail_bugs) > 1 else 0))
+        auto_env = (json.loads(auto_bug_body).get("bug") or {}).get("environment") or ""
+        check("run-submitted bugs carry probability and auto-fill environment",
+              st_fail_log == 200 and run_bug.get("probability") == "high"
+              and run_bug.get("probability_detail") == "8 次中 5 次"
+              and ("设备：" in auto_env or "工位：" in auto_env),
+              "status=%s probability=%r env=%r" % (st_fail_log, run_bug.get("probability"),
+                                                   auto_env[:40]))
         st_cr, _, body_cr = api("POST", "/api/test/runs", {
             "case_id": cid, "person_id": pid, "station_id": log_sid})
         cancel_rid = json.loads(body_cr).get("run_id")
@@ -2377,6 +2793,24 @@ def main():
               and parsed.get("file", ("",))[0] == "agentlog-01.log.gz",
               "parts=%s" % {k: (v[0], bytes(v[1])[:40]) for k, v in parsed.items()})
 
+        # I) 采集端过滤：目标进程的 D/V 必须留下，其他进程只放行 W+。
+        tt = parse_line("11-21 11:05:56.123  4242  4300 D Unity   : native audio init")
+        legacy = parse_line("11-21 11:05:56.123 E/GameEngine( 4242): boom")
+        lg = RunLogCapture.__new__(RunLogCapture)
+        lg.app_pids = {4242}
+        lg.pkg = "com.example.game"
+        check("run log keeps target-pid verbose lines only",
+              tt == ("D", "Unity", 4242, "native audio init")
+              and legacy == ("E", "GameEngine", 4242, "boom")
+              and lg._keep("D", "Unity", 4242, "native audio init") is True
+              and lg._keep("V", "Unity", 4242, "frame") is True
+              and lg._keep("D", "SomeOtherApp", 9999, "noise") is False
+              and lg._keep("E", "SomeOtherApp", 9999, "noise") is False
+              and lg._keep("E", "AndroidRuntime", 9999, "FATAL EXCEPTION") is True
+              and lg._keep("D", "NnsdkYoloPose", 2819, "runCost:17") is True
+              and lg._keep("I", "ActivityManager", 999, "start com.x") is False,
+              "tt=%s legacy=%s" % (tt, legacy))
+
         # F) 保留策略：年龄与总量两条规则都按 run 整组删。
         rdb = Store(str(tmp / "logret.db"))
         ret_case = rdb.create_case("日志保留", "日志保留", "", json.dumps(["步骤"]), "结果", 2)
@@ -2447,6 +2881,46 @@ def main():
         check("storage report is warning-only (auto_delete=false, 3 lines)",
               st.get("auto_delete") is False and keys == ["videos", "logs", "disk_free"],
               "keys=%s warn=%s" % (keys, st.get("warn")))
+
+        # --- 回归任务 station_id=0（BUG-000005 线上情况）必须下发给本人 ------
+        # 放在所有 connections 用例之后：带 station_id 的 tasks 请求会记 app 心跳。
+        _, _, b4_body = api_auth("POST", "/api/test/bugs", {
+            "title": "无工位回归自测 " + tag, "severity": "major", "case_id": cid})
+        bug4 = json.loads(b4_body).get("bug") or {}
+        for step in ("confirmed", "fixing", "verifying"):
+            api_auth("POST", "/api/test/bugs/%s/state" % bug4.get("id"),
+                     {"state": step})
+        _, _, a4_body = api_auth(
+            "POST", "/api/test/bugs/%s/regression" % bug4.get("id"),
+            {"person_id": pid2})
+        a4 = json.loads(a4_body).get("assignment") or {}
+        a4_id = a4.get("id")
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("UPDATE assignments SET station_id=0 WHERE id=?", (a4_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        _, _, t_nostat_body = api(
+            "GET", "/api/test/tasks?person_id=%s&station_id=%s&client_version=0.3.16"
+            % (pid2, station_id))
+        t_nostat = json.loads(t_nostat_body)
+        regs_nostat = [t for t in (t_nostat.get("todo") or [])
+                       if t.get("kind") == "regression"]
+        check("regression without a station still reaches its owner",
+              any(t.get("bug_id") == bug4.get("id")
+                  and t.get("assignment_id", t.get("id")) == a4_id
+                  for t in regs_nostat),
+              "reg_todo=%s" % ([t.get("bug_id") for t in regs_nostat],))
+
+        st_a4run, _, a4run_body = api(
+            "POST", "/api/test/assignments/%s/rerun" % a4_id, {})
+        a4run = json.loads(a4run_body)
+        check("regression rerun without a station falls back to the owner's station",
+              st_a4run == 201 and a4run.get("kind") == "regression"
+              and bool(a4run.get("run_id")),
+              "status=%s run=%s" % (st_a4run, a4run.get("run_id")))
+        api("POST", "/api/test/runs/%s/cancel" % a4run.get("run_id"), {})
 
         return 0 if all(ok for _, ok, _ in checks) else 1
     finally:

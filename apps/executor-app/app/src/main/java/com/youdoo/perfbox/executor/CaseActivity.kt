@@ -6,8 +6,6 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.Editable
-import android.text.TextWatcher
 import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
@@ -36,6 +34,12 @@ class CaseActivity : Activity() {
     private var resultButtons: List<Button> = emptyList()
     private var failButton: Button? = null
     private var blockButton: Button? = null
+    private var bugHost: LinearLayout? = null
+    private var bugCountLabel: TextView? = null
+
+    /** 本次执行要随 fail 一起提交的缺陷（可多条，编辑时原位替换）。 */
+    private val bugs = ArrayList<PendingBug>()
+    private var blockType = ""
 
     private lateinit var caseJson: JSONObject
     private var caseId = 0
@@ -236,12 +240,21 @@ class CaseActivity : Activity() {
         card.addView(Ui.spacer(this, 4))
         card.addView(Ui.text(this, "run ${runId}", 11f, Ui.MUTED))
         card.addView(Ui.spacer(this, 12))
-        card.addView(Ui.text(this, "备注（fail / Block 必填，pass / 跳过可留空）", 13f, Ui.MUTED))
+        card.addView(Ui.text(this, "备注（选填；提交阻塞时在弹窗里填写说明）", 13f, Ui.MUTED))
         val note = Ui.editText(this, "")
         note.setSingleLine(false)
         note.minLines = 2
         noteInput = note
         card.addView(note)
+
+        card.addView(Ui.spacer(this, 14))
+        bugCountLabel = Ui.text(this, "缺陷（fail 必填，可提交多条）", 13f, Ui.MUTED)
+        bugCountLabel?.let { card.addView(it) }
+        bugHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        bugHost?.let { card.addView(it) }
+        val addBug = Ui.button(this, "添加一条缺陷", 0xFFECEFF3.toInt(), Ui.TEXT)
+        addBug.setOnClickListener { editBug(-1) }
+        card.addView(addBug)
         card.addView(Ui.spacer(this, 14))
 
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -256,7 +269,7 @@ class CaseActivity : Activity() {
         card.addView(row1)
         card.addView(Ui.spacer(this, 8))
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val skip = Ui.button(this, "skip 跳过", Ui.SKIP)
+        val skip = Ui.button(this, "skip 暂缓", Ui.SKIP)
         val block = Ui.button(this, "Block 阻塞", Ui.WARN)
         row2.addView(
             skip,
@@ -267,17 +280,14 @@ class CaseActivity : Activity() {
         card.addView(row2)
 
         pass.setOnClickListener { confirmSubmit("pass") }
-        fail.setOnClickListener { confirmSubmit("fail") }
-        skip.setOnClickListener { confirmSubmit("skip") }
-        block.setOnClickListener { confirmSubmit("blocked") }
+        // fail / block 始终可点：没缺陷时引导去填缺陷，没备注也不再置灰。
+        fail.setOnClickListener { onFail() }
+        skip.setOnClickListener { askSkip() }
+        block.setOnClickListener { askBlock() }
         resultButtons = listOf(pass, fail, skip, block)
         failButton = fail
         blockButton = block
-        note.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) = updateResultButtons()
-        })
+        renderBugs()
         updateResultButtons()
 
         card.addView(Ui.spacer(this, 10))
@@ -290,6 +300,86 @@ class CaseActivity : Activity() {
         )
         updateTimer()
         return card
+    }
+
+    /** 缺陷列表：每条可编辑 / 删除；fail 提交前至少要有 1 条。 */
+    private fun renderBugs() {
+        val host = bugHost ?: return
+        host.removeAllViews()
+        bugCountLabel?.text = if (bugs.isEmpty()) {
+            "缺陷（fail 必填，可提交多条）"
+        } else {
+            "本次执行已添加 ${bugs.size} 条缺陷"
+        }
+        if (bugs.isEmpty()) {
+            host.addView(
+                Ui.text(this, "还没有缺陷。提交 fail 前至少要添加 1 条。", 12f, Ui.MUTED).apply {
+                    setPadding(0, Ui.dp(this@CaseActivity, 6), 0, Ui.dp(this@CaseActivity, 6))
+                }
+            )
+            return
+        }
+        bugs.forEachIndexed { index, bug ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = Ui.rounded(0xFFF7F8FA.toInt(), Ui.dp(this@CaseActivity, 8), Ui.LINE)
+                setPadding(
+                    Ui.dp(this@CaseActivity, 10), Ui.dp(this@CaseActivity, 8),
+                    Ui.dp(this@CaseActivity, 10), Ui.dp(this@CaseActivity, 8)
+                )
+            }
+            val head = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            head.addView(
+                Ui.tag(this, Deficiencies.severityLabel(bug.severity), Deficiencies.severityColor(bug.severity))
+            )
+            head.addView(LinearLayout(this), LinearLayout.LayoutParams(Ui.dp(this, 6), 1))
+            head.addView(Ui.text(this, bug.title, 14f, Ui.TEXT, true))
+            head.addView(LinearLayout(this), LinearLayout.LayoutParams(0, 1, 1f))
+            head.addView(Ui.text(this, "编辑", 12f, Ui.ACCENT).apply {
+                setOnClickListener { editBug(index) }
+            })
+            head.addView(LinearLayout(this), LinearLayout.LayoutParams(Ui.dp(this, 10), 1))
+            head.addView(Ui.text(this, "删除", 12f, Ui.FAIL).apply {
+                setOnClickListener { confirmDeleteBug(index) }
+            })
+            row.addView(head)
+            val probability = Deficiencies.probabilityLabel(bug.probability) +
+                if (bug.probabilityDetail.isNotEmpty()) "（${bug.probabilityDetail}）" else ""
+            row.addView(Ui.text(this, "概率：$probability", 12f, Ui.MUTED))
+            row.addView(Ui.text(this, Deficiencies.summary(bug), 12f, Ui.MUTED))
+            host.addView(row)
+            host.addView(Ui.spacer(this, 6))
+        }
+    }
+
+    private fun editBug(index: Int) {
+        val existing = bugs.getOrNull(index)
+        Deficiencies.showBugEditor(
+            this,
+            existing,
+            defaultTitle = caseJson.optString("title") + " 失败"
+        ) { bug ->
+            if (index in bugs.indices) bugs[index] = bug else bugs.add(bug)
+            renderBugs()
+            updateResultButtons()
+        }
+    }
+
+    private fun confirmDeleteBug(index: Int) {
+        if (index !in bugs.indices) return
+        AlertDialog.Builder(this)
+            .setTitle("删除这条缺陷？")
+            .setMessage(bugs[index].title)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除") { _, _ ->
+                bugs.removeAt(index)
+                renderBugs()
+                updateResultButtons()
+            }
+            .show()
     }
 
     // ---- actions ---------------------------------------------------------
@@ -407,70 +497,156 @@ class CaseActivity : Activity() {
         }.start()
     }
 
-    /** fail / Block 必须先写备注，没写时按钮置灰，避免误提交。 */
+    /** 按钮只在提交过程中禁用，避免重复提交；不再因字段为空而置灰。 */
     private fun updateResultButtons() {
-        val hasNote = noteInput?.text?.toString()?.trim()?.isNotEmpty() == true
-        failButton?.isEnabled = !submitting && hasNote
-        blockButton?.isEnabled = !submitting && hasNote
+        resultButtons.forEach { it.isEnabled = !submitting }
+        failButton?.isEnabled = !submitting
+        blockButton?.isEnabled = !submitting
+    }
+
+    /**
+     * fail：没有缺陷就直接进「添加缺陷」表单（服务端硬拦，不能走到 400）；
+     * 已有缺陷则直接确认结单，备注不再参与校验。
+     */
+    private fun onFail() {
+        if (submitting) return
+        if (bugs.isEmpty()) {
+            editBug(-1)
+            return
+        }
+        confirmSubmit("fail")
     }
 
     private fun confirmSubmit(status: String) {
-        if (status == "fail" || status == "blocked") {
-            val note = noteInput?.text?.toString()?.trim().orEmpty()
-            if (note.isEmpty()) {
-                toast(if (status == "fail") "fail 需要先填写备注" else "Block 需要先填写备注")
-                return
-            }
+        if (submitting) return
+        if (status == "fail" && bugs.isEmpty()) {
+            editBug(-1)
+            return
+        }
+        val message = if (status == "fail") {
+            "提交后将停止本工位的录制并结束性能采集。\n\n本次共 ${bugs.size} 条缺陷，确认提交「fail 失败」？"
+        } else {
+            "提交后将停止本工位的录制并结束性能采集。\n\n确认提交「pass 通过」？"
         }
         AlertDialog.Builder(this)
             .setTitle("标记为 ${label(status)}")
-            .setMessage("提交后将停止本工位的录制并结束性能采集。\n\n确认提交「${label(status)}」？")
+            .setMessage(message)
             .setNegativeButton("取消", null)
             .setPositiveButton("确认提交") { _, _ -> doSubmit(status) }
             .show()
     }
 
-    private fun doSubmit(status: String) {
+    /** 暂缓：不算结单，可选填原因，提交后仍回本人待做列表。 */
+    private fun askSkip() {
+        val pad = Ui.dp(this, 16)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, Ui.dp(this@CaseActivity, 4), pad, 0)
+        }
+        box.addView(Ui.text(this, "暂缓原因（选填）", 12f, Ui.MUTED))
+        val reason = Ui.editText(this, "例如：等版本更新后再回归")
+        reason.setSingleLine(false)
+        reason.minLines = 2
+        box.addView(reason)
+        AlertDialog.Builder(this)
+            .setTitle("标记为暂缓")
+            .setMessage("暂缓后这条用例仍在你名下，会回到待做列表，不计入执行数。可以稍后再做。")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认暂缓") { _, _ ->
+                doSubmit("skip", reason.text.toString().trim())
+            }
+            .show()
+    }
+
+    /** 阻塞：必须选类型并写描述，两者齐全才能提交。 */
+    private fun askBlock() {
+        Deficiencies.showBlockPicker(
+            this,
+            blockType,
+            noteInput?.text?.toString().orEmpty()
+        ) { type, note ->
+            blockType = type
+            noteInput?.setText(note)
+            doSubmit("blocked")
+        }
+    }
+
+    private fun doSubmit(status: String, skipReason: String = "") {
         if (submitting || runId.isEmpty()) return
         submitting = true
         resultButtons.forEach { it.isEnabled = false }
         val note = noteInput?.text?.toString()?.trim() ?: ""
-        val title = caseJson.optString("title")
-        val payload = JSONObject().put("status", status).put("note", note)
+        val bugCount = bugs.size
+        val payload = ResultPayload.build(status, note, ArrayList(bugs), blockType, skipReason)
 
         Thread {
             try {
                 val resp = Api.postJson(this, "/api/test/runs/$runId/result", payload, retries = 2)
                 runOnUiThread {
                     submitting = false
-                    toast(if (resp.optBoolean("duplicate")) "结果已提交（重复提交已忽略）" else "结果已提交")
+                    toast(
+                        when {
+                            status == "skip" -> "已暂缓，仍在你的待做里"
+                            resp.optBoolean("duplicate") -> "结果已提交（重复提交已忽略）"
+                            status == "fail" -> "结果已提交（$bugCount 条缺陷）"
+                            else -> "结果已提交"
+                        }
+                    )
                     finish()
                 }
             } catch (e: ApiException) {
-                if (e.code == "run_finished" || e.code == "run_not_found" || e.code == "status_invalid") {
-                    runOnUiThread {
-                        submitting = false
-                        toast("未提交：${e.message}")
-                        finish()
+                when {
+                    e.httpStatus == 401 -> enqueue(
+                        status, note, skipReason,
+                        message = "登录已过期，结果已加入待同步队列，重新登录后自动补传"
+                    )
+                    PendingResult.isFixCode(e.code) -> enqueue(
+                        status, note, skipReason, fixReason = e.code,
+                        message = PendingResult.fixMessage(e.code)
+                    )
+                    e.code == "run_finished" || e.code == "run_not_found" || e.code == "status_invalid" -> {
+                        runOnUiThread {
+                            submitting = false
+                            toast("未提交：${e.message}")
+                            finish()
+                        }
                     }
-                } else {
-                    enqueue(title, status, note)
+                    else -> enqueue(status, note, skipReason, message = "网络异常，已加入待同步队列")
                 }
             } catch (e: Exception) {
-                enqueue(title, status, note)
+                enqueue(status, note, skipReason, message = "网络异常，已加入待同步队列")
             }
         }.start()
     }
 
-    private fun enqueue(title: String, status: String, note: String) {
+    private fun enqueue(
+        status: String,
+        note: String,
+        skipReason: String,
+        fixReason: String = "",
+        message: String
+    ) {
         ResultQueue.enqueue(
             this,
-            PendingResult(runId, title, status, note, System.currentTimeMillis(), 0, "")
+            PendingResult(
+                runId = runId,
+                caseTitle = caseJson.optString("title"),
+                status = status,
+                note = note,
+                queuedAt = System.currentTimeMillis(),
+                attempts = 0,
+                lastError = message,
+                bugs = ArrayList(bugs),
+                blockType = blockType,
+                skipReason = skipReason,
+                fixReason = fixReason
+            )
         )
         val pending = ResultQueue.count(this)
         runOnUiThread {
             submitting = false
-            toast("网络异常，已加入待同步队列（共 $pending 条）")
+            toast("$message（共 $pending 条）")
             SyncEngine.flush(this)
             finish()
         }
@@ -491,7 +667,7 @@ class CaseActivity : Activity() {
         "pass" -> "pass 通过"
         "fail" -> "fail 失败"
         "blocked" -> "Block 阻塞"
-        else -> "skip 跳过"
+        else -> "skip 暂缓"
     }
 
     private fun toast(message: String) {

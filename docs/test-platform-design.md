@@ -23,7 +23,7 @@
 
 - 不做盒子屏幕的镜像 / 画中画合成（录制画面 = 摄像头实拍人 + 电视，不叠加数字画面）；
 - 不做盒子内录音频（录像声音 = 手机麦克风环境声，含游戏外放与测试员语音）；
-- 不采整机日志、不做 info/verbose 全量：日志只按当前 run 的包名过滤 W/E/crash/ANR（§11，默认关闭）；
+- 不采整机日志：日志只按当前 run 的包名过滤，目标进程保留全级别（含 I/D/V，v1.3 起），其他进程只留 W+ 与崩溃/ANR 事件（§11，默认关闭）；
 - 不做账号密码体系（内网，执行人以「选人」方式标识身份，见 §5.1 persons）；
 - 不对接外部用例平台（Excel 导入列二期）；
 - Server 侧保持 **零 pip 依赖、单端口 8765** 不变；HTTP 新端点与视频上传全部走同一端口。
@@ -446,7 +446,7 @@ UploadWorker   : 单线程顺序上传队列(files dir, 成功即删本地文件
 5. 断网恢复后结果/视频最终一致（§8.1/8.2 演练）；
 6. selftest 扩展全绿（原 29 项不回归，新增用例域检查，见计划的逐阶段清单）；
 7. 视频清理规则生效（构造过期/超限数据验证）；
-8. （可选，默认关闭）日志采集在灰度工位完成：只出现目标包名的 W/E/crash/ANR，无 I/D/V；段可独立重传；管理页可查看并整组删除；14 天 / 30 GB 配额生效，且不影响验收 1–7。
+8. （可选，默认关闭）日志采集在灰度工位完成：目标进程全级别（V~F）可见、其他进程只留 W+ 与崩溃/ANR；日志起点落在 run 开始前 10 秒内（不回放历史缓冲区）；段首带机型/系统/构建号/APK 版本；fail 有诊断段；段可独立重传；管理页可查看并整组删除；14 天 / 30 GB 配额生效，且不影响验收 1–7。
 
 ---
 
@@ -483,7 +483,7 @@ UploadWorker   : 单线程顺序上传队列(files dir, 成功即删本地文件
 
 1. **开始**：run 创建时，若该工位已开启日志功能且 `runs.pkg` 非空，Server 经现有 WS 向 Agent 下发 `log_start {run_id, pkg}`（待 protocol v0.5）；Agent 离线置 `failed/agent_offline`，未开启或包名为空置 `none`；
 2. **定位进程**：Agent 用 `adb shell pidof <cur_pkg>` 解析 pid（初始 `cur_pkg = runs.pkg`）；解析不到时重试 3 次（间隔 2 s），仍失败则 `log_event(failed, reason='app_not_running')`，run 继续；
-3. **主通道（W/E/crash）**：`adb logcat -v threadtime --pid=<pid> *:W` —— `*:W` 即 W 及以上（含 E/F），只写目标进程的 W/E/F；`FATAL EXCEPTION` 等崩溃堆栈由该通道覆盖；若盒子 Android 版本不支持 `--pid`，退化为读取全量 logcat 并在 Agent 内按 pid 过滤，未命中行立即丢弃（落盘内容仍只有目标 App 的 W/E/crash/ANR）；
+3. **主通道（全级别 + 全缓冲区 + 时间窗）**（v1.3 变更）：`adb logcat -v threadtime -T <设备时间-10s> -b main -b system -b crash *:V` —— Agent 在本地按 pid 过滤：目标进程保留 V~F 全级别（引擎 Info/Debug 与业务日志都在这里），系统关键 tag 保留 W+，其余进程的行丢弃；`-T` 保证不回放历史环形缓冲区（旧口径下 19/42 个附录包日志早于 run 开始 1~38 分钟）；老盒子不认 `-T` 时退化为不带起点，采集不中断；
 4. **ANR / 崩溃事件通道**：`adb logcat -b events -v threadtime -s am_crash:I am_anr:I am_proc_died:I`，Agent 只保留包名字段等于 `cur_pkg` 的记录；另从 `adb logcat -v threadtime -b main -s ActivityManager:E` 中只保留含 `ANR in <cur_pkg>` 或 `Force finishing activity <cur_pkg>` 的行（其余 ActivityManager 行丢弃，不落盘）；
 5. **事件标记**：事件通道与 ANR 行写入同一文件时加 `[event]` 前缀，便于与主通道区分；
 6. **中途换包**：Agent 复用现有包名轮询（`DeviceState.pkg`）得到当前在采包名；发现 `cur_pkg` 变化时，关闭当前段→按旧包名入上传队列→新开下一段（元数据 `pkg=新包名`）→按新包名重新 `pidof` 并重挂主通道；`cur_pkg` 变为空（桌面/未知）时暂停采集并关闭当前段，恢复后新开段。换包不结束 run；

@@ -14,8 +14,14 @@
     cpu: { series: [{ key: "cpu_app", color: "#0d9488", name: "App (%)" },
                     { key: "cpu_total", color: "#94a3b8", name: "整机 (%)" }], min: 0, floorMax: 100 },
     mem: { series: [{ key: "mem_pss_mb", color: "#16a34a", name: "PSS (MB)" },
-                    { key: "mem_avail_mb", color: "#94a3b8", name: "可用 (MB)" }],
+                    { key: "mem_avail_mb", color: "#94a3b8", name: "可用 (MB)" },
+                    { key: "native_heap_mb", color: "#f59e0b", name: "Native (MB)" },
+                    { key: "java_heap_mb", color: "#0284c7", name: "Java (MB)" }],
            min: 0, fitMin: true, fitSpan: 40, floorMax: 100 },
+    sysmem: { series: [{ key: "sys_used_ram_mb", color: "#ea580c", name: "已用 (MB)" },
+                       { key: "sys_lost_ram_mb", color: "#a1a1aa", name: "Lost (MB)" },
+                       { key: "zram_used_mb", color: "#0891b2", name: "ZRAM (MB)" }],
+              min: 0, fitMin: true, fitSpan: 200, floorMax: 300 },
     temp: { series: [{ key: "temp_c", color: "#dc2626", name: "温度 (°C)" }], min: 0, floorMax: 60 }
   };
 
@@ -1062,6 +1068,19 @@
     set("k-cpu", last("cpu_app"), 1);
     set("k-mem", last("mem_pss_mb"), 0);
     set("k-temp", last("temp_c"), 1);
+
+    const views = last("views"), acts = last("activities");
+    const mo = $("mem-objects");
+    if (mo) {
+      mo.textContent = "Views " + (views === null ? "—" : Math.round(views)) +
+        " · Activities " + (acts === null ? "—" : Math.round(acts));
+    }
+    const psiSome = last("psi_some_avg10"), psiFull = last("psi_full_avg10");
+    const sp = $("sys-psi");
+    if (sp) {
+      sp.textContent = "PSI some " + (psiSome === null ? "N/A" : psiSome.toFixed(2)) +
+        " · full " + (psiFull === null ? "N/A" : psiFull.toFixed(2));
+    }
 
     const list = $("event-list");
     if (!state.events.length) {

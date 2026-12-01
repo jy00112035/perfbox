@@ -19,6 +19,7 @@ object ServerApi {
 
     private const val CONNECT_TIMEOUT_MS = 10000
     private const val READ_TIMEOUT_MS = 60000
+    private const val MAX_RESPONSE_CHARS = 8 * 1024 * 1024
 
     fun fetchBootstrap(base: String, token: String): JSONObject {
         val url = URL(base.trimEnd('/') + "/api/test/bootstrap?token=" + encode(token))
@@ -136,7 +137,10 @@ object ServerApi {
         } catch (_: IOException) {
             ""
         }
-        return text.take(4096)
+        if (text.length > MAX_RESPONSE_CHARS) {
+            throw IOException("响应过大（${text.length} 字符），已超过安全上限")
+        }
+        return text
     }
 
     private fun errorMessage(body: String): String {

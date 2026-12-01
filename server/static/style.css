@@ -398,3 +398,77 @@ body.video-sync .grid canvas { cursor: crosshair; }
   .err-msg-cell { max-width: 220px; }
   .side-status { display: none; }
 }
+
+/* 宽屏下让工作区铺满可用宽度，不再被 1440px 上限居中，消除两侧大片留白。 */
+.wrap:has(> .sheet.active) { max-width: none; }
+
+/* 结果 / 回归 / 缺陷列表：主卡片撑满一屏，表格区域自适应高度、翻页条贴底，
+   避免内容较少时表格下方留下半屏空白。 */
+#sheet-results.active,
+#sheet-regressions.active,
+#sheet-bugs.active {
+  display: flex; flex-direction: column;
+  height: calc(100svh - 52px); min-height: 420px;
+}
+#sheet-results.active > .panel,
+#sheet-regressions.active > .panel,
+#sheet-bugs.active > .panel {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+}
+#sheet-results.active > .panel > .err-table-wrap,
+#sheet-regressions.active > .panel > .err-table-wrap,
+#sheet-bugs.active > .panel > .err-table-wrap {
+  flex: 1; max-height: none; min-height: 160px;
+}
+
+/* 用例页：左侧项目/版本树与右侧用例卡一起撑满一屏，表格多占空间 */
+#sheet-cases.active .cases-layout {
+  height: calc(100svh - 52px); min-height: 420px; align-items: stretch;
+}
+#sheet-cases.active .cases-main {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+}
+#sheet-cases.active .cases-main > .panel {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+}
+#sheet-cases.active .cases-main > .panel > .err-table-wrap {
+  flex: 1; max-height: none; min-height: 160px;
+}
+
+/* 工位配置 / 账号管理：底部表格区也跟随一屏高度，长短数据都不空半屏 */
+#sheet-stations.active,
+#sheet-accounts.active {
+  display: flex; flex-direction: column;
+  height: calc(100svh - 52px); min-height: 480px;
+}
+#sheet-stations.active > .split { flex: 1; min-height: 0; }
+#sheet-stations.active > .split > .panel,
+#sheet-accounts.active > .panel:last-child {
+  display: flex; flex-direction: column; min-height: 0;
+}
+#sheet-accounts.active > .panel:last-child { flex: 1; }
+#sheet-stations.active > .split > .panel > .err-table-wrap,
+#sheet-accounts.active > .panel:last-child > .err-table-wrap {
+  flex: 1; max-height: none; min-height: 160px;
+}
+
+/* 窄屏下用例页树与表格改成上下排布，恢复自然高度，避免被固定高度挤压 */
+@media (max-width: 1180px) {
+  #sheet-cases.active .cases-layout { height: auto; min-height: 0; }
+  #sheet-cases.active .cases-main > .panel > .err-table-wrap { max-height: 440px; }
+}
+@media (max-width: 1100px) {
+  #sheet-stations.active, #sheet-accounts.active { height: auto; min-height: 0; }
+  #sheet-stations.active > .split > .panel > .err-table-wrap,
+  #sheet-accounts.active > .panel:last-child > .err-table-wrap { max-height: 440px; }
+}
+
+/* 手机 / 超窄屏：单表格页恢复自然高度，避免筛选区换行后被固定高度挤压 */
+@media (max-width: 900px) {
+  #sheet-results.active,
+  #sheet-regressions.active,
+  #sheet-bugs.active { height: auto; min-height: 0; }
+  #sheet-results.active > .panel > .err-table-wrap,
+  #sheet-regressions.active > .panel > .err-table-wrap,
+  #sheet-bugs.active > .panel > .err-table-wrap { max-height: 440px; min-height: 0; }
+}
