@@ -1,0 +1,63 @@
+{
+  "app": "recorder",
+  "latest": {
+    "code": 318,
+    "name": "0.3.18",
+    "file": "recorder-318-0.3.18.apk",
+    "size": 679717,
+    "sha256": "351a30ea9097bbcd1ebb95051f977a1e438551c142e7f9cca4193c2b7007a3d2",
+    "notes": "录制上传按执行结果保留：仅 fail 保留录像，pass/skip/blocked 结单后自动删除本地段并清理已上传分段；上传队列与停止流程稳定性改进。需配合本次服务端。",
+    "mandatory": false,
+    "published_at": 1796104655
+  },
+  "min_supported": {
+    "code": 309
+  },
+  "history": [
+    {
+      "code": 317,
+      "name": "0.3.17",
+      "file": "recorder-317-0.3.17.apk",
+      "size": 679601,
+      "sha256": "4dab3b513fc6fb73c088ac1cb440355137f4d21ac234f87df858709b1b94f168",
+      "published_at": 1795751662,
+      "notes": "版本同步至 0.3.17，与执行端 0.3.17 保持一致；本轮无功能改动（仅重打包）"
+    },
+    {
+      "code": 316,
+      "name": "0.3.16",
+      "file": "recorder-316-0.3.16.apk",
+      "size": 679601,
+      "sha256": "f75f478e31b87a810adda1b3d41af59b7736ec5a1982b402a02d6b2e1df4ae39",
+      "published_at": 1795748285,
+      "notes": "版本同步至 0.3.16，与执行端 0.3.16 保持一致；本轮无功能改动"
+    },
+    {
+      "code": 315,
+      "name": "0.3.15",
+      "file": "recorder-315-0.3.15.apk",
+      "size": 679601,
+      "sha256": "06a65a4f7e38bb17563cabacfc09a4407a33183f11320ab076c4704f57987fac",
+      "published_at": 1795747576,
+      "notes": "版本同步至 0.3.15，与执行端 0.3.15 保持一致；本轮无功能改动"
+    },
+    {
+      "code": 314,
+      "name": "0.3.14",
+      "file": "recorder-314-0.3.14.apk",
+      "size": 679601,
+      "sha256": "1424548445f130660eeff1e658b7f92693f04507455a97299ecb13825320559b",
+      "published_at": 1795746354,
+      "notes": "版本同步至 0.3.14，与执行端 0.3.14 保持一致；本轮无功能改动"
+    },
+    {
+      "code": 313,
+      "name": "0.3.13",
+      "file": "recorder-313-0.3.13.apk",
+      "size": 679601,
+      "sha256": "ec62bb6143144ef66b65f2d24c90c35ed792f2033c500395b31c2dcdc8f253a6",
+      "published_at": 1795745193,
+      "notes": "版本同步至 0.3.13，与执行端 0.3.13 保持一致；本轮无功能改动"
+    }
+  ]
+}

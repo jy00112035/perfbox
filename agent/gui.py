@@ -25,7 +25,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 
 def terminate_tree(proc):
@@ -157,11 +157,12 @@ def python_exe():
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def server_version(host, port, timeout=3):
+def server_version(host, port, token="", timeout=3):
     """The server computes /api/version per request from its own agent code,
     so this reflects the code the executor *should* be running."""
+    suffix = ("?token=" + quote(token)) if token else ""
     try:
-        with _NO_PROXY.open("http://%s:%s/api/version" % (host, port),
+        with _NO_PROXY.open("http://%s:%s/api/version%s" % (host, port, suffix),
                             timeout=timeout) as resp:
             return str((json.load(resp) or {}).get("hash") or "")
     except Exception:
@@ -181,7 +182,8 @@ def probe_server(host, port, token):
         return [("TCP %s:%d 可达" % (host, port), False, str(exc))]
 
     try:
-        with _NO_PROXY.open("http://%s:%d/api/health" % (host, port),
+        suffix = ("?token=" + quote(token)) if token else ""
+        with _NO_PROXY.open("http://%s:%d/api/health%s" % (host, port, suffix),
                             timeout=4) as resp:
             health = json.load(resp)
         devices = health.get("devices") or []
@@ -695,18 +697,17 @@ class ExecutorApp:
         The agent self-updates only at process start, so this tells the
         operator whether the next 启动采集 will upgrade (hash mismatch) or
         already runs the latest code."""
-        host = (self.var_host.get() or "").strip()
         try:
-            port = int(self.var_port.get() or DEFAULT_PORT)
-        except ValueError:
-            port = DEFAULT_PORT
+            host, port, token = self.current_url()
+        except (TypeError, ValueError):
+            return
 
         def job():
             try:
                 local = local_code_hash()
             except Exception:
                 local = ""
-            srv = server_version(host, port) if host else ""
+            srv = server_version(host, port, token) if host else ""
             if not local:
                 text = "版本未知"
             elif srv and srv != local:

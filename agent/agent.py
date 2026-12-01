@@ -153,6 +153,8 @@ class Agent:
         self.time_offset = 0.0
         self.ws = None
         self.probes = []
+        self.stats_probe = None    # FrameProbe/MockProbe, for session tail stats
+        self.stats_session = ""
         self.logcap = None
         self.runlog = None
         self.labels_enabled = bool(cfg.get("app_labels", True)) and not mock
@@ -225,8 +227,13 @@ class Agent:
                 st = msg.get("server_time")
                 if isinstance(st, (int, float)):
                     self.time_offset = st - time.time()
+                running, sid, pkg = self.running, self.session_id, self.pkg
             print("[ctrl] session=%s running=%s pkg=%s" %
-                  (self.session_id, self.running, self.pkg))
+                  (sid, running, pkg))
+            if running:
+                self._start_frame_stats(sid)
+            else:
+                self._finish_frame_stats(pkg)
         elif kind == "ack":
             self.spool.ack(int(msg.get("seq", 0)))
             with self.lock:
@@ -237,7 +244,8 @@ class Agent:
             if kind == "log_start":
                 self.runlog.start(msg)
             else:
-                self.runlog.stop(msg.get("run_id"), bool(msg.get("discard")))
+                self.runlog.stop(msg.get("run_id"), bool(msg.get("discard")),
+                                 str(msg.get("status") or ""))
         elif kind == "command":
             if not self._for_me(msg):
                 return
@@ -253,14 +261,69 @@ class Agent:
             elif cmd == "start":
                 with self.lock:
                     self.running = True
+                    sid = self.session_id
+                self._start_frame_stats(sid)
             elif cmd == "stop":
                 with self.lock:
                     self.running = False
+                    pkg = self.pkg
+                self._finish_frame_stats(pkg)
 
     def _send_log_event(self, payload):
         """Best-effort lifecycle report for run logs (never blocks capture)."""
         if self.ws:
             self.ws.send_json(payload)
+
+    def _start_frame_stats(self, session_id):
+        """Start accumulating frame intervals for a new session.
+
+        Called on every `session running=true`, but only the first one per
+        session id resets the histograms (a reconnect replays the same id).
+        """
+        if not self.stats_probe or not session_id:
+            return
+        with self.lock:
+            if self.stats_session == session_id:
+                return
+            self.stats_session = session_id
+        self.stats_probe.begin_session(session_id)
+        print("[stats] frame tail stats start session=%s" % session_id)
+
+    def _finish_frame_stats(self, pkg=""):
+        """Report per-package P99 / 1% Low for the finished session.
+
+        Uses the same spool+ack channel as samples so a dropped link cannot
+        lose the one-shot summary; the server upserts by session+device+pkg,
+        making a replay idempotent.
+        """
+        with self.lock:
+            sid = self.stats_session
+            self.stats_session = ""
+        if not sid or not self.stats_probe:
+            return
+        try:
+            items = self.stats_probe.end_session()
+        except Exception as exc:  # noqa: BLE001 - stats must never break capture
+            print("[stats] frame stats failed: %s" % exc)
+            return
+        if not items:
+            return
+        rec = {
+            "type": "session_stats",
+            "session": sid,
+            "device": self.device,
+            "agent": self.agent_id,
+            "pkg": pkg or self.pkg,
+            "ts": round(time.time() + self.time_offset, 3),
+            "seq": self.next_seq(),
+            "items": items,
+        }
+        self.spool.append(rec)
+        if self.ws:
+            self.ws.send_json(rec)
+        print("[stats] session=%s segments=%s" %
+              (sid, ",".join("%s:%d" % (it.get("pkg", "-"), it.get("frame_count", 0))
+                             for it in items)))
 
     def label_loop(self):
         """Resolve the foreground APK's display name and publish it.
@@ -408,6 +471,9 @@ class Agent:
                 adb, self.device, HERE / self.cfg.get("label_cache", "labels.json"))
             print("[label] cache=%s" % self.label_resolver.path)
         self.probes = build_probes(self.cfg, self.snap, adb, self.device, self.mock)
+        self.stats_probe = next(
+            (p for p in self.probes
+             if hasattr(p, "begin_session") and hasattr(p, "end_session")), None)
         for probe in self.probes:
             probe.start()
         print("[probe] started: %s" % ", ".join(

@@ -19,7 +19,7 @@ import sys
 import urllib.request
 import zipfile
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from common.version import code_hash
 
@@ -42,13 +42,19 @@ def server_http_base(server_url):
     return "http://%s:%d" % (u.hostname, u.port or 8765)
 
 
-def _check(base, timeout=4):
-    with _NO_PROXY.open(base + "/api/version", timeout=timeout) as resp:
+def _token_query(server_url):
+    """Keep the service-to-service token channel: /api/version|update need it."""
+    token = (parse_qs(urlparse(server_url).query).get("token") or [""])[0]
+    return ("?token=" + quote(token)) if token else ""
+
+
+def _check(base, token_q="", timeout=4):
+    with _NO_PROXY.open(base + "/api/version" + token_q, timeout=timeout) as resp:
         return json.load(resp)
 
 
-def _download(base, timeout=20):
-    with _NO_PROXY.open(base + "/api/update", timeout=timeout) as resp:
+def _download(base, token_q="", timeout=20):
+    with _NO_PROXY.open(base + "/api/update" + token_q, timeout=timeout) as resp:
         data = resp.read()
     if data[:2] != b"PK" or len(data) < 100:
         raise ValueError("update payload is not a zip (%d bytes)" % len(data))
@@ -79,8 +85,9 @@ def check_and_update(server_url, log=print):
     base = server_http_base(server_url)
     if not base:
         return False
+    token_q = _token_query(server_url)
     try:
-        remote = _check(base)
+        remote = _check(base, token_q)
         remote_hash = str(remote.get("hash") or "")
     except Exception as exc:  # noqa: BLE001 - update must never be fatal
         log("[upd] server unreachable (%s), skipping update" % exc)
@@ -88,7 +95,7 @@ def check_and_update(server_url, log=print):
     if not remote_hash or remote_hash == local_code_hash():
         return False
     try:
-        applied = _apply(_download(base))
+        applied = _apply(_download(base, token_q))
     except Exception as exc:  # noqa: BLE001
         log("[upd] update failed: %s (keeping current code)" % exc)
         return False

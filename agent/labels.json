@@ -13,7 +13,9 @@
     "com.google.android.packageinstaller": "",
     "com.android.vending": "Google Play Store",
     "com.android.launcher3": "系統桌面",
-    "com.android.settings": ""
+    "com.android.settings": "",
+    "com.bbk.launcher2": "系統桌面",
+    "com.vivo.gallery": "相簿"
   },
   "overrides": {}
 }

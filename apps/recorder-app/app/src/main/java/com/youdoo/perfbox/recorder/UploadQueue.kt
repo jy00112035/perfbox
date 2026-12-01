@@ -9,6 +9,8 @@ import java.util.Locale
 /**
  * 按段的断点续传上传队列。
  *
+ * - 录制期间只落本地，一个字节都不上传；
+ * - rec_stop 确认结果是 fail 后才把该 run 的段入队（[uploadRun]）；
  * - 队列持久化在 filesDir/upload_queue.json，进程重启后继续；
  * - 单线程顺序处理，但某段失败只给该段 30 s 退避，不阻塞其他段；
  * - 每段最多重试 10 次，之后留在队列（改成 10 分钟慢速重试），可手动“立即重试”；
@@ -58,7 +60,7 @@ class UploadQueue(
         worker = null
     }
 
-    /** 一个段录制完成，加入上传队列。 */
+    /** 把一段加入上传队列；只由 [uploadRun] 在结单结果为 fail 时调用。 */
     fun enqueue(runId: String, seg: Int) {
         val file = RecorderFiles.file(context, runId, seg)
         if (!file.isFile || file.length() <= 0L) return
@@ -71,6 +73,17 @@ class UploadQueue(
         }
         publish()
     }
+
+    /** rec_stop 且结果为 fail：把这个 run 已录好的所有段入队上传。 */
+    fun uploadRun(runId: String) {
+        RecorderFiles.runFiles(context, runId).forEach { file ->
+            val parsed = RecorderFiles.parse(file.name) ?: return@forEach
+            if (file.length() > 0L) enqueue(parsed.first, parsed.second)
+        }
+    }
+
+    /** rec_stop 且结果不是 fail：本地文件全部删除，队列里的段也一并移除。 */
+    fun discardRun(runId: String) = cancelRun(runId)
 
     /** rec_cancel：该 run 的段全部作废，本地文件立即删除。 */
     fun cancelRun(runId: String) {
@@ -156,18 +169,15 @@ class UploadQueue(
         publish()
     }
 
+    /**
+     * 启动时只清理空文件。录好的段要等 rec_stop 带上结果才决定上传/删除，
+     * 所以这里不再像旧版那样把孤儿文件直接塞进上传队列。
+     */
     private fun importOrphans() {
         RecorderFiles.dir(context).listFiles().orEmpty().forEach { file ->
             if (!file.isFile) return@forEach
-            val parsed = RecorderFiles.parse(file.name) ?: return@forEach
-            if (file.length() <= 0L) {
-                file.delete()
-                return@forEach
-            }
-            val (runId, seg) = parsed
-            if (items.none { it.runId == runId && it.seg == seg }) {
-                items.add(Item(runId, seg, file.name, 0, 0L, "进程重启后恢复"))
-            }
+            if (RecorderFiles.parse(file.name) == null) return@forEach
+            if (file.length() <= 0L) file.delete()
         }
     }
 

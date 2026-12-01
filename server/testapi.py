@@ -27,7 +27,7 @@ import zipfile
 import caseimport
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from storage import (BLOCK_TYPES, BUG_PROBABILITIES, BUG_PROBABILITY_LABELS,
                      BUG_SEVERITIES, BUG_STATES, BUG_STATE_LABELS)
@@ -64,7 +64,7 @@ RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
 RESULT_STATUSES = ("pass", "fail", "skip", "blocked")
 LOG_STATES = ("none", "pending", "uploaded", "partial", "failed",
               "expired", "deleted", "discarded")
-VIDEO_STATES = ("none", "pending", "uploaded", "expired", "deleted")
+VIDEO_STATES = ("none", "pending", "uploaded", "expired", "deleted", "discarded")
 MAX_JSON_BODY = 1024 * 1024
 MAX_IMPORT = 5 * 1024 * 1024          # Excel/CSV import cap (design §7)
 
@@ -88,6 +88,13 @@ ROLES = ("admin", "lead", "tester")
 ROLE_LABELS = {"admin": "管理员", "lead": "测试负责人", "tester": "测试员"}
 SESSION_IDLE_SECONDS = 12 * 3600        # sliding idle timeout
 SESSION_ABSOLUTE_SECONDS = 30 * 86400   # hard cap regardless of activity
+# Browsers keep the session in an HttpOnly cookie; the CSRF cookie is readable
+# so the page can echo it back in a header (double-submit). LAN deployment is
+# plain HTTP, so no Secure flag (adding one would silently drop the cookie).
+SESSION_COOKIE = "perfbox_session"
+CSRF_COOKIE = "perfbox_csrf"
+CSRF_HEADER = "X-CSRF-Token"
+UNSAFE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 64
 LOGIN_MAX_FAILS = 5
@@ -144,12 +151,95 @@ def _bearer_token(handler):
     return ""
 
 
+def _cookie_value(handler, name):
+    raw = str(handler.headers.get("Cookie") or "")
+    for part in raw.split(";"):
+        key, _, value = part.partition("=")
+        if key.strip() == name:
+            return unquote(value.strip())
+    return ""
+
+
+def _set_cookie_headers(token, csrf, max_age=None):
+    """HttpOnly session cookie + readable double-submit CSRF cookie."""
+    age = int(max_age if max_age is not None else SESSION_ABSOLUTE_SECONDS)
+    return [
+        "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
+        % (SESSION_COOKIE, token, age),
+        "%s=%s; Path=/; SameSite=Strict; Max-Age=%d"
+        % (CSRF_COOKIE, csrf, age),
+    ]
+
+
+def _clear_cookie_headers():
+    return [
+        "%s=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" % SESSION_COOKIE,
+        "%s=; Path=/; SameSite=Strict; Max-Age=0" % CSRF_COOKIE,
+    ]
+
+
+def _same_origin(handler):
+    origin = str(handler.headers.get("Origin") or "").strip()
+    if not origin:
+        return True
+    return urlparse(origin).netloc == str(handler.headers.get("Host") or "")
+
+
+def csrf_required(handler, principal):
+    """True when a cookie-authenticated unsafe request lacks a valid CSRF token.
+
+    Bearer/legacy-token clients (App, agent, scripts) are never asked for a
+    CSRF header: they do not ride on ambient browser credentials.
+    """
+    if not principal or principal.get("via") != "cookie":
+        return False
+    if handler.command not in UNSAFE_METHODS:
+        return False
+    if not _same_origin(handler):
+        return True
+    sent = str(handler.headers.get(CSRF_HEADER) or "")
+    expected = _cookie_value(handler, CSRF_COOKIE)
+    return not (sent and expected and hmac.compare_digest(sent, expected))
+
+
 def _client_ip(handler):
     return str(handler.client_address[0] if handler.client_address else "")[:64]
 
 
+def _session_principal(handler, hub, token, via):
+    """Validate one session token and build the principal, or return None."""
+    token_hash = session_token_hash(token)
+    sess = hub.store.auth_session(token_hash)
+    if not sess or sess.get("revoked"):
+        return None
+    now = time.time()
+    if float(sess.get("expires_at") or 0) <= now or \
+            float(sess.get("absolute_expires_at") or 0) <= now:
+        return None
+    person = hub.store.get_person(int(sess["person_id"]))
+    if not person or not int(person.get("active") or 0):
+        return None
+    if float(sess.get("created_at") or 0) < float(person.get("password_updated_at") or 0):
+        return None
+    # Sliding renewal, capped by the absolute deadline.
+    expires = min(now + SESSION_IDLE_SECONDS,
+                  float(sess["absolute_expires_at"]))
+    if expires - float(sess.get("expires_at") or 0) > 60:
+        hub.store.touch_auth_session(token_hash, expires, now)
+    return {
+        "kind": "session", "legacy": False, "via": via,
+        "person_id": int(person["id"]),
+        "name": person.get("name") or "",
+        "username": person.get("username") or "",
+        "role": person.get("role") if person.get("role") in ROLES else "tester",
+        "must_change": bool(person.get("must_change_password")),
+        "session_hash": token_hash,
+        "expires_at": expires,
+    }
+
+
 def _authenticate(handler, hub, query, allow_legacy=True):
-    """Resolve the caller: session bearer token first, shared token second.
+    """Resolve the caller: bearer token, then session cookie, then shared token.
 
     Returns a principal dict or None. Session tokens are validated against the
     persons row on every request, so disabling an account or changing its role
@@ -158,42 +248,25 @@ def _authenticate(handler, hub, query, allow_legacy=True):
     """
     token = _bearer_token(handler)
     if token:
-        token_hash = session_token_hash(token)
-        sess = hub.store.auth_session(token_hash)
-        if not sess or sess.get("revoked"):
-            return None
-        now = time.time()
-        if float(sess.get("expires_at") or 0) <= now or \
-                float(sess.get("absolute_expires_at") or 0) <= now:
-            return None
-        person = hub.store.get_person(int(sess["person_id"]))
-        if not person or not int(person.get("active") or 0):
-            return None
-        if float(sess.get("created_at") or 0) < float(person.get("password_updated_at") or 0):
-            return None
-        # Sliding renewal, capped by the absolute deadline.
-        expires = min(now + SESSION_IDLE_SECONDS,
-                      float(sess["absolute_expires_at"]))
-        if expires - float(sess.get("expires_at") or 0) > 60:
-            hub.store.touch_auth_session(token_hash, expires, now)
-        return {
-            "kind": "session", "legacy": False,
-            "person_id": int(person["id"]),
-            "name": person.get("name") or "",
-            "username": person.get("username") or "",
-            "role": person.get("role") if person.get("role") in ROLES else "tester",
-            "must_change": bool(person.get("must_change_password")),
-            "session_hash": token_hash,
-            "expires_at": expires,
-        }
+        return _session_principal(handler, hub, token, "bearer")
+    token = _cookie_value(handler, SESSION_COOKIE)
+    if token:
+        principal = _session_principal(handler, hub, token, "cookie")
+        if principal:
+            return principal
     if allow_legacy and _q(query, "token") == hub.token:
         pid = _person_id_from_request(handler, hub, query) or 0
         return {
-            "kind": "legacy", "legacy": True, "person_id": pid,
+            "kind": "legacy", "legacy": True, "via": "legacy", "person_id": pid,
             "name": "", "username": "", "role": "tester",
             "must_change": False, "session_hash": "", "expires_at": 0,
         }
     return None
+
+
+def authenticate(handler, query, allow_legacy=True):
+    """Public wrapper for handlers outside this module (old dashboard APIs)."""
+    return _authenticate(handler, handler.server.hub, query, allow_legacy)
 
 
 class ApiError(Exception):
@@ -1246,6 +1319,9 @@ def rec_command_message(store, run, action):
         "station_id": run.get("station_id"),
         "device": run.get("device") or "",
         "pkg": run.get("pkg") or "",
+        # 录制端据此决定 rec_stop 后上传还是删除本地段：只有 fail 才 keep。
+        "status": run.get("status") or "",
+        "keep": (run.get("status") or "") == "fail",
         "server_time": time.time(),
     }
 
@@ -2071,9 +2147,10 @@ def _run_case(hub, case_id):
 
 
 # ---- run logs (stage 5, optional; --run-logcat-devices defaults to empty) --
-# 口径：只保留 fail 的日志。pass 在结单瞬间丢弃（服务端删段 + 通知采集端删本地）；
+# 口径：只有 fail 保留日志。pass/skip/blocked 结单瞬间丢弃（服务端删段 + 通知
+# 采集端删本地）；采集端平时照常采集，保证 fail 时能回溯到当时的现场。
 # 取消/删除/过期同样不再接收迟到段。
-LOG_DISCARD_STATUSES = ("pass",)
+LOG_DISCARD_STATUSES = ("pass", "skip", "blocked")
 
 
 def _log_enabled(hub, device):
@@ -2094,7 +2171,9 @@ def log_start_message(run):
 
 def log_stop_message(run, discard=False):
     return {"type": "log_stop", "run_id": run["id"],
-            "discard": bool(discard), "server_time": time.time()}
+            "device": run.get("device") or "",
+            "discard": bool(discard), "status": run.get("status") or "",
+            "server_time": time.time()}
 
 
 def maybe_start_log(hub, run):
@@ -2503,7 +2582,9 @@ def _run_result(handler, hub, run_id):
         if not note.strip():
             raise ApiError(400, "block_note_required",
                            "阻塞必须填写说明")
-    video_state = "pending" if status in ("pass", "fail") else "none"
+    # 只有 fail 保留录像与日志；pass/skip/blocked 结单即丢。
+    keep_media = status == "fail"
+    video_state = "pending" if keep_media else "none"
     outcome = hub.store.finish_run_with_bugs(
         run_id, status, note, video_state, bugs=bugs, block_type=block_type,
         skip_reason=skip_reason, client_version=client_version,
@@ -2524,11 +2605,16 @@ def _run_result(handler, hub, run_id):
         hub.stop_session(st)
     finished = hub.store.get_run(run_id)
     recorder_online = recorder_command(hub, finished, "stop")
+    if not keep_media:
+        # 非 fail 不保留录像：已上传的段整组删掉，迟到上传由 _upload 拒收，
+        # 录制端收到 409 后会自行删除本地文件。
+        _purge_run_artifacts(run_id)
+        hub.store.discard_video_group(run_id)
     discard = (status in LOG_DISCARD_STATUSES
                and (finished.get("log_state") or "none") != "none")
     stop_run_log(hub, finished, discard=discard)
     if discard:
-        # pass 不留日志：结单即整组删除，并把状态钉在 discarded；
+        # 非 fail 不留日志：结单即整组删除，并把状态钉在 discarded；
         # 之后迟到的段由 _log_upload / upsert_log_segment 拒收。
         _purge_log_group(hub, run_id, "discarded")
     handler._json({"ok": True, "duplicate": False, "run_id": run_id,
@@ -3003,6 +3089,9 @@ def _upload(handler, hub, query):
     run = hub.store.get_run(run_id)
     if not run:
         raise ApiError(404, "run_not_found")
+    # 只有 fail 保留录像；其余状态的分段在结单时已删，迟到上传直接拒收。
+    if run["status"] not in ("running", "fail"):
+        raise ApiError(409, "video_discarded", "只有失败执行保留录像")
     seg = _int_field(_q(query, "seg", "0"), "seg", 0, 99)
     ctype = handler.headers.get("Content-Type", "")
     if not ctype.lower().startswith("multipart/form-data"):
@@ -3115,8 +3204,7 @@ def _log_upload(handler, hub, query):
     if log_state in ("deleted", "expired"):
         raise ApiError(409, "log_closed", "logs of this run were already removed")
     seg = _int_field(_q(query, "seg", "0"), "seg", 0, 99)
-    if seg < 1:
-        raise ApiError(400, "seg_invalid", "log segments start at 1")
+    # seg 0 是 fail 结单时补采的全量快照（<run>-00.log.gz），与普通分段一起保留。
     name = "%s-%02d.log.gz" % (run_id, seg)
     final = LOG_DIR / name
     if final.exists():
@@ -3275,6 +3363,16 @@ def _delete_run_video(handler, hub, run_id):
                    "bytes": total}, 200)
 
 
+def _captured_at(store, run_id, fallback):
+    """保留期按采集时间（run.started_at）算，文件时间只在查不到 run 时兜底。"""
+    try:
+        row = store.get_run(run_id) or {}
+        ts = float(row.get("started_at") or 0)
+    except Exception:  # noqa: BLE001 - 保留期计算不能因单行异常中断
+        ts = 0.0
+    return ts or fallback
+
+
 def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None):
     """Log files follow the video rules: age first, then total size, and a
     run's segments are always removed as one group.
@@ -3311,7 +3409,8 @@ def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None):
         groups.setdefault(m.group(1), []).append((p, st))
     if not groups:
         return result
-    newest = {k: max(st.st_mtime for _, st in v) for k, v in groups.items()}
+    newest = {k: _captured_at(store, k, max(st.st_mtime for _, st in v))
+              for k, v in groups.items()}
     total = sum(st.st_size for v in groups.values() for _, st in v)
     order = sorted(groups, key=lambda k: newest[k])
     for run_id in order:
@@ -3386,7 +3485,7 @@ def purge_artifacts(store, days=0, limit_gb=0, artifacts=None, now=None):
         groups.setdefault(run_id, []).append((path, st))
     if not groups:
         return result
-    newest = {rid: max(st.st_mtime for _, st in items)
+    newest = {rid: _captured_at(store, rid, max(st.st_mtime for _, st in items))
               for rid, items in groups.items()}
     total = sum(st.st_size for items in groups.values() for _, st in items)
 
@@ -3764,6 +3863,9 @@ def bootstrap_admin(store, username="admin", password="", person_name="管理员
 
 
 def _login(handler, hub, query):
+    # Even a forced login must not be possible from another site.
+    if not _same_origin(handler):
+        raise ApiError(403, "csrf_required", "请求来源校验失败，请刷新页面后重试")
     body = _json_body(handler)
     username = _text(body.get("username"), 64)
     password = str(body.get("password") or "")
@@ -3801,6 +3903,7 @@ def _login(handler, hub, query):
         session_token_hash(token), int(person["id"]), expires, absolute,
         client=client, user_agent=str(handler.headers.get("User-Agent") or ""),
         ip=_client_ip(handler), now=now)
+    csrf = secrets.token_urlsafe(32)
     handler._json({
         "ok": True, "token": token, "token_type": "Bearer",
         "expires_at": expires, "absolute_expires_at": absolute,
@@ -3812,13 +3915,13 @@ def _login(handler, hub, query):
         "password_policy": {"min_length": PASSWORD_MIN_LENGTH,
                             "max_length": PASSWORD_MAX_LENGTH},
         "server_time": now,
-    })
+    }, extra={"Set-Cookie": _set_cookie_headers(token, csrf)})
 
 
 def _logout(handler, hub, principal):
     if principal.get("session_hash"):
         hub.store.revoke_auth_session(principal["session_hash"])
-    handler._json({"ok": True})
+    handler._json({"ok": True}, extra={"Set-Cookie": _clear_cookie_headers()})
 
 
 def _me(handler, hub, principal):
@@ -3878,10 +3981,12 @@ def _change_password(handler, hub, principal):
         user_agent=str(handler.headers.get("User-Agent") or ""),
         ip=_client_ip(handler), now=now)
     fresh = hub.store.get_person(int(person["id"]))
+    csrf = secrets.token_urlsafe(32)
     handler._json({"ok": True, "token": token, "token_type": "Bearer",
                    "expires_at": expires, "person": _person_public(fresh),
                    "must_change_password": False,
-                   "permissions": _role_permissions(fresh.get("role"))})
+                   "permissions": _role_permissions(fresh.get("role"))},
+                  extra={"Set-Cookie": _set_cookie_headers(token, csrf)})
 
 
 def _accounts(handler, hub, method, route, query):
@@ -4087,6 +4192,8 @@ def _auth_handle(handler, hub, method, route, query):
     principal = _authenticate(handler, hub, query)
     if not principal:
         raise ApiError(401, "auth_required", "请先登录")
+    if csrf_required(handler, principal):
+        raise ApiError(403, "csrf_required", "请求来源校验失败，请刷新页面后重试")
     if method == "POST" and route == "logout":
         return _logout(handler, hub, principal)
     if route == "me":
@@ -4186,6 +4293,9 @@ def handle(handler, method, path, query):
         principal = _authenticate(handler, hub, query)
         if not principal:
             return _error(handler, 401, "auth_required", "请先登录")
+        if csrf_required(handler, principal):
+            return _error(handler, 403, "csrf_required",
+                          "请求来源校验失败，请刷新页面后重试")
         route = path[len("/api/test/"):].strip("/")
         problem = _permission_problem(principal, method, route)
         if problem:

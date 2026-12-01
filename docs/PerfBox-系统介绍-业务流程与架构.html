@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PerfBox · 安卓性能采集与测试执行平台 · 介绍</title>
+<style>
+  :root{
+    --bg:#020617; --panel:rgba(15,23,42,.55); --line:#1e293b; --txt:#e2e8f0; --sub:#94a3b8; --dim:#64748b;
+    --cyan:#22d3ee; --emerald:#34d399; --violet:#a78bfa; --amber:#fbbf24; --rose:#fb7185; --orange:#fb923c; --blue:#60a5fa;
+    --cyan-fill:rgba(8,51,68,.4); --emerald-fill:rgba(6,78,59,.4); --violet-fill:rgba(76,29,149,.4);
+    --amber-fill:rgba(120,53,15,.3); --rose-fill:rgba(136,19,55,.4); --orange-fill:rgba(251,146,60,.25);
+    --blue-fill:rgba(30,58,138,.35);
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{
+    font-family:'JetBrains Mono','Cascadia Code',Consolas,'Microsoft YaHei','PingFang SC','Segoe UI',sans-serif;
+    background:var(--bg);
+    background-image:linear-gradient(rgba(30,41,59,.25) 1px,transparent 1px),linear-gradient(90deg,rgba(30,41,59,.25) 1px,transparent 1px);
+    background-size:40px 40px;
+    color:var(--txt);min-height:100vh;padding:2.2rem 1.4rem;line-height:1.65;
+  }
+  .container{max-width:1240px;margin:0 auto}
+  .header-row{display:flex;align-items:center;gap:.9rem;margin-bottom:.5rem}
+  .pulse-dot{width:13px;height:13px;background:var(--cyan);border-radius:50%;animation:pulse 2s infinite;box-shadow:0 0 12px var(--cyan);flex:none}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
+  h1{font-size:1.65rem;font-weight:700;letter-spacing:-.02em}
+  .subtitle{color:var(--sub);font-size:.92rem;margin:.2rem 0 0 1.85rem}
+  .meta-line{color:var(--dim);font-size:.76rem;margin:.45rem 0 0 1.85rem;line-height:1.8}
+  section{margin-top:2.2rem}
+  .sec-title{display:flex;align-items:center;gap:.6rem;font-size:1.08rem;font-weight:700;margin-bottom:1rem;flex-wrap:wrap}
+  .sec-title .bar{width:5px;height:20px;border-radius:3px;background:var(--cyan);flex:none}
+  .sec-title.emerald .bar{background:var(--emerald)}
+  .sec-title.violet .bar{background:var(--violet)}
+  .sec-title.amber .bar{background:var(--amber)}
+  .sec-title small{font-weight:400;color:var(--dim);font-size:.76rem}
+  .diagram-container{background:var(--panel);border:1px solid var(--line);border-radius:1rem;padding:1.3rem;overflow-x:auto}
+  svg{width:100%;min-width:980px;display:block}
+  svg text{font-family:'JetBrains Mono','Cascadia Code',Consolas,'Microsoft YaHei',monospace}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(255px,1fr));gap:1rem;margin-top:1.2rem}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:.8rem;padding:1.15rem 1.2rem}
+  .card-header{display:flex;align-items:center;gap:.55rem;margin-bottom:.7rem}
+  .card-dot{width:9px;height:9px;border-radius:50%;flex:none}
+  .card-dot.cyan{background:var(--cyan)} .card-dot.emerald{background:var(--emerald)}
+  .card-dot.violet{background:var(--violet)} .card-dot.amber{background:var(--amber)}
+  .card-dot.rose{background:var(--rose)} .card-dot.blue{background:var(--blue)}
+  .card h3{font-size:.9rem;font-weight:600}
+  .card ul{list-style:none;color:var(--sub);font-size:.78rem;margin-top:.2rem}
+  .card li{margin-bottom:.4rem;padding-left:.9rem;position:relative}
+  .card li::before{content:'▸';position:absolute;left:0;color:var(--dim)}
+  .lead{color:var(--sub);font-size:.86rem;max-width:1120px}
+  .lead b{color:var(--txt)}
+  .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.75rem;margin-top:1.2rem}
+  .metric{background:var(--panel);border:1px solid var(--line);border-radius:.7rem;padding:.75rem .9rem}
+  .metric b{display:block;font-size:1.25rem;color:var(--cyan);line-height:1.2;letter-spacing:-.02em}
+  .metric span{display:block;color:var(--dim);font-size:.7rem;margin-top:.2rem}
+  /* step blocks */
+  .step{background:var(--panel);border:1px solid var(--line);border-radius:.9rem;padding:1.2rem 1.3rem;margin-bottom:1.15rem;border-left:4px solid var(--cyan)}
+  .step.s0{border-left-color:var(--dim)}
+  .step.s1{border-left-color:var(--cyan)} .step.s2{border-left-color:var(--blue)}
+  .step.s3{border-left-color:var(--violet)} .step.s4{border-left-color:var(--emerald)}
+  .step.s5{border-left-color:var(--rose)} .step.s6{border-left-color:var(--amber)}
+  .step-head{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;margin-bottom:.85rem}
+  .step-no{font-size:.74rem;font-weight:700;padding:.18rem .6rem;border-radius:999px;border:1px solid var(--line);color:var(--sub)}
+  .step-head h3{font-size:1.02rem;font-weight:700}
+  .step-grid{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+  @media(max-width:880px){.step-grid{grid-template-columns:1fr}}
+  .pane{border-radius:.7rem;padding:.95rem 1.05rem;font-size:.82rem}
+  .pane.principle{background:var(--emerald-fill);border:1px solid rgba(52,211,153,.35)}
+  .pane.operation{background:var(--cyan-fill);border:1px solid rgba(34,211,238,.35)}
+  .pane h4{font-size:.8rem;font-weight:700;margin-bottom:.55rem;display:flex;align-items:center;gap:.45rem;letter-spacing:.02em}
+  .pane.principle h4{color:var(--emerald)} .pane.operation h4{color:var(--cyan)}
+  .pane ul{list-style:none;color:var(--txt)}
+  .pane li{margin-bottom:.45rem;padding-left:1rem;position:relative;color:#cbd5e1}
+  .pane li::before{content:'·';position:absolute;left:.2rem;font-weight:700}
+  .pane.principle li::before{color:var(--emerald)} .pane.operation li::before{color:var(--cyan)}
+  .pane code,.inline-code{font-family:'JetBrains Mono',monospace;background:rgba(2,6,23,.6);padding:.08rem .38rem;border-radius:4px;font-size:.76em;color:var(--amber)}
+  .tag{display:inline-block;font-size:.7rem;padding:.1rem .5rem;border-radius:5px;border:1px solid var(--line);color:var(--sub);margin:.15rem .2rem .15rem 0}
+  .tag.gate{border-color:var(--rose);color:var(--rose);background:var(--rose-fill)}
+  .tag.store{border-color:var(--amber);color:var(--amber);background:var(--amber-fill)}
+  .tag.zero{border-color:var(--emerald);color:var(--emerald);background:var(--emerald-fill)}
+  .tag.app{border-color:var(--blue);color:var(--blue);background:var(--blue-fill)}
+  table{width:100%;border-collapse:collapse;font-size:.78rem;margin-top:.4rem}
+  th,td{border:1px solid var(--line);padding:.45rem .55rem;text-align:left;vertical-align:top}
+  th{background:rgba(30,41,59,.6);color:var(--sub);font-weight:600;white-space:nowrap}
+  td{color:#cbd5e1}
+  td code{color:var(--amber);font-size:.94em}
+  .legend{display:flex;gap:1.1rem;flex-wrap:wrap;font-size:.74rem;color:var(--sub);margin-top:.9rem;padding-top:.9rem;border-top:1px dashed var(--line)}
+  .legend span{display:inline-flex;align-items:center;gap:.35rem}
+  .sw{width:15px;height:11px;border-radius:3px;display:inline-block}
+  .callout{margin-top:1rem;background:rgba(251,191,36,.07);border:1px solid rgba(251,191,36,.35);border-left:4px solid var(--amber);border-radius:.7rem;padding:.85rem 1rem;font-size:.8rem;color:#cbd5e1}
+  .callout b{color:var(--amber)}
+  .footer{text-align:center;margin-top:2.4rem;color:var(--dim);font-size:.74rem;line-height:1.8}
+  .two-col{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+  @media(max-width:900px){.two-col{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="container">
+
+  <div class="header-row">
+    <div class="pulse-dot"></div>
+    <h1>PerfBox · 安卓性能采集与测试执行平台</h1>
+  </div>
+  <p class="subtitle">业务流程 · 系统结构 · 逐阶段实现原理与端上操作</p>
+  <p class="meta-line">
+    技术栈：纯 Python 标准库（Server + Agent，Python 3.8+，零 pip 依赖） · SQLite + 本地文件存储 · 手写 RFC6455 WebSocket + 原生 Canvas（无 CDN，断外网可用） · Kotlin（执行端 App / 录制端 App） · 单端口 8765 局域网
+  </p>
+
+  <section id="positioning">
+    <div class="sec-title"><span class="bar"></span>平台一句话定位</div>
+    <p class="lead">
+      PerfBox 把「一台安卓盒子 / 手机 + 一台 Windows 执行机 + 一个浏览器」接成一条<b>可采集、可执行、可追溯</b>的测试生产线：<b>纯 adb 零侵入</b>地拿到 FPS / Jank / CPU / 内存 / 温度与 logcat 错误，实时画在看板上；同时把用例、版本、工位、人员、执行、录像、缺陷、回归串成闭环。它不是「看一眼曲线就结束」的采数脚本，而是一套带<b>版本生效集、工位软锁、结果分支语义、缺陷状态机、回归任务和统计口径</b>的受控系统：每条结果都能回到那次运行、那段录像、那份日志和那条缺陷，断网也不丢一个采样点。
+    </p>
+    <div class="metrics">
+      <div class="metric"><b>0</b><span>pip 依赖（两端）</span></div>
+      <div class="metric"><b>1 Hz</b><span>实时采样与推送</span></div>
+      <div class="metric"><b>8765</b><span>单端口承载全部流量</span></div>
+      <div class="metric"><b>4</b><span>独立并行采集探针</span></div>
+      <div class="metric"><b>3</b><span>网页 / 执行 App / 录制 App</span></div>
+      <div class="metric"><b>6</b><span>阶段端到端闭环</span></div>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <div class="card-header"><div class="card-dot cyan"></div><h3>核心主线（6 个工作阶段）</h3></div>
+        <ul>
+          <li>01 接入与采集：执行机 Agent 连盒子，1 Hz 出数</li>
+          <li>02 资产与用例：项目 / 版本 / 基线 / 用例导入</li>
+          <li>03 任务分配：版本生效集 + 三级树筛选 + 一人一条</li>
+          <li>04 工位执行：开工、录像、性能会话、结单</li>
+          <li>05 结果与缺陷：四分支判定 + 缺陷库 + 状态流转</li>
+          <li>06 回归与统计：回归任务、报表、回放、打包导出</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-dot emerald"></div><h3>质量与治理机制</h3></div>
+        <ul>
+          <li>工位软锁：同一工位同时只允许 1 条 run</li>
+          <li>fail 必须提缺陷，同事务提交、失败整体回滚</li>
+          <li>skip＝暂缓：回本人待做、不计执行数</li>
+          <li>错误指纹聚类 + 崩溃证据包，噪音不刷屏</li>
+          <li>默认不自动删数据，容量线只预警不删文件</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-dot violet"></div><h3>角色与权限（三类账号）</h3></div>
+        <ul>
+          <li>admin 管理员：账号 / 人员 / 工位 / 项目 / 版本的治理</li>
+          <li>lead 测试负责人：用例、分配、全局结果、缺陷状态、回归</li>
+          <li>tester 测试员：执行自己的任务、提交结果与缺陷、只看自己相关</li>
+          <li>初始密码首次登录强制修改；连续 5 次失败锁 5 分钟</li>
+          <li>兼容期保留共享 token（legacy），但禁用缺陷 / 统计 / 回归 / 账号域</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-dot amber"></div><h3>为什么是这套架构</h3></div>
+        <ul>
+          <li>执行机只装 Python 就能跑，不用装 Android SDK / platform-tools</li>
+          <li>单端口免反向代理，内网防火墙只放行 8765</li>
+          <li>断线不丢：JSONL spool + seq 去重 + ack + 重连重放</li>
+          <li>探针可插拔：GPU / 功耗拿不到就明确 N/A，不造数据</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="flow">
+    <div class="sec-title">
+      <span class="bar"></span>一、业务流程图
+      <small>上层＝你在浏览器 / App 上操作的 6 个阶段；下层＝真实状态与落库对象；红色＝约束 / 状态机，金色＝落库 / 文件</small>
+    </div>
+    <p class="lead" style="margin-bottom:1rem">
+      前置：Server 启动（单端口 8765）→ 执行机部署 Agent 并自检 → 盒子 / 手机 adb 上线。随后进入受控流水线：<b>先有版本与用例，才有分配；先有分配，才能开工；开工才建性能会话与录像；结单才产生结果、缺陷和统计</b>。任何一步都不靠人工记忆衔接，全部由服务端状态与接口约束。
+    </p>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1240 665" role="img" aria-label="PerfBox 业务流程图">
+        <defs>
+          <marker id="ah" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#64748b"/></marker>
+          <marker id="ahc" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#22d3ee"/></marker>
+          <marker id="ahe" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#34d399"/></marker>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#grid)"/>
+
+        <text x="18" y="250" fill="#22d3ee" font-size="11" font-weight="700" transform="rotate(-90 18 250)" text-anchor="middle">工作台 · 端上操作</text>
+        <text x="18" y="520" fill="#fbbf24" font-size="11" font-weight="700" transform="rotate(-90 18 520)" text-anchor="middle">后端状态机 · 落库</text>
+
+        <!-- 01 -->
+        <g>
+          <rect x="48" y="90" width="180" height="300" rx="8" fill="#0f172a"/>
+          <rect x="48" y="90" width="180" height="300" rx="8" fill="rgba(8,51,68,.35)" stroke="#22d3ee" stroke-width="1.5"/>
+          <rect x="48" y="90" width="180" height="32" rx="8" fill="rgba(34,211,238,.16)"/>
+          <text x="138" y="111" fill="#fff" font-size="11.5" font-weight="700" text-anchor="middle">01 接入与采集</text>
+          <text x="60" y="148" fill="#cbd5e1" font-size="9">① Server 单端口 8765 启动</text>
+          <text x="60" y="172" fill="#cbd5e1" font-size="9">② 执行机解压部署包并自检</text>
+          <text x="60" y="196" fill="#cbd5e1" font-size="9">③ Agent 连 WS，自动升级</text>
+          <text x="60" y="220" fill="#cbd5e1" font-size="9">④ adb 连盒子，1 Hz 出数</text>
+          <rect x="58" y="238" width="160" height="50" rx="6" fill="rgba(120,53,15,.3)" stroke="#fbbf24" stroke-width="1"/>
+          <text x="138" y="256" fill="#fbbf24" font-size="8.2" text-anchor="middle">SQLite 落库 · spool 缓冲</text>
+          <text x="138" y="273" fill="#fbbf24" font-size="8.2" text-anchor="middle">seq 去重 · ack 清除</text>
+          <text x="138" y="306" fill="#64748b" font-size="8" text-anchor="middle">零 pip 依赖，断外网可用</text>
+          <text x="138" y="322" fill="#64748b" font-size="8" text-anchor="middle">两台执行机 / 多设备并行</text>
+          <text x="138" y="338" fill="#64748b" font-size="8" text-anchor="middle">断网样本重连补传</text>
+        </g>
+        <!-- 02 -->
+        <g>
+          <rect x="244" y="90" width="180" height="300" rx="8" fill="#0f172a"/>
+          <rect x="244" y="90" width="180" height="300" rx="8" fill="rgba(30,58,138,.28)" stroke="#60a5fa" stroke-width="1.5"/>
+          <rect x="244" y="90" width="180" height="32" rx="8" fill="rgba(96,165,250,.16)"/>
+          <text x="334" y="111" fill="#fff" font-size="11.5" font-weight="700" text-anchor="middle">02 资产与用例</text>
+          <text x="256" y="148" fill="#cbd5e1" font-size="9">① 项目 / 版本 / 基线</text>
+          <text x="256" y="172" fill="#cbd5e1" font-size="9">② 用例库增删改查</text>
+          <text x="256" y="196" fill="#cbd5e1" font-size="9">③ Excel / CSV 批量导入</text>
+          <text x="256" y="220" fill="#cbd5e1" font-size="9">④ 三级模块树 + 类型</text>
+          <rect x="254" y="238" width="160" height="50" rx="6" fill="rgba(120,53,15,.3)" stroke="#fbbf24" stroke-width="1"/>
+          <text x="334" y="256" fill="#fbbf24" font-size="8.2" text-anchor="middle">projects / versions</text>
+          <text x="334" y="273" fill="#fbbf24" font-size="8.2" text-anchor="middle">cases · pull_items · changes</text>
+          <text x="334" y="306" fill="#64748b" font-size="8" text-anchor="middle">基线唯一，版本＝基线＋差异</text>
+          <text x="334" y="322" fill="#64748b" font-size="8" text-anchor="middle">导入只进基线，单事务回滚</text>
+          <text x="334" y="338" fill="#64748b" font-size="8" text-anchor="middle">停用 / 归档不删历史</text>
+        </g>
+        <!-- 03 -->
+        <g>
+          <rect x="440" y="90" width="180" height="300" rx="8" fill="#0f172a"/>
+          <rect x="440" y="90" width="180" height="300" rx="8" fill="rgba(8,51,68,.35)" stroke="#22d3ee" stroke-width="1.5"/>
+          <rect x="440" y="90" width="180" height="32" rx="8" fill="rgba(34,211,238,.16)"/>
+          <text x="530" y="111" fill="#fff" font-size="11.5" font-weight="700" text-anchor="middle">03 任务分配</text>
+          <text x="452" y="148" fill="#cbd5e1" font-size="9">① 只从发布版本分配</text>
+          <text x="452" y="172" fill="#cbd5e1" font-size="9">② 树 + 类型「并且」筛选</text>
+          <text x="452" y="196" fill="#cbd5e1" font-size="9">③ 预览已分配 / 被占用</text>
+          <text x="452" y="220" fill="#cbd5e1" font-size="9">④ 同版本一条用例只归一人</text>
+          <rect x="450" y="238" width="160" height="50" rx="6" fill="rgba(136,19,55,.4)" stroke="#fb7185" stroke-width="1"/>
+          <text x="530" y="256" fill="#fb7185" font-size="8.2" text-anchor="middle">assignments state 0/1/2</text>
+          <text x="530" y="273" fill="#fb7185" font-size="8.2" text-anchor="middle">跨执行人自动互斥</text>
+          <text x="530" y="306" fill="#64748b" font-size="8" text-anchor="middle">基线不可分配（400）</text>
+          <text x="530" y="322" fill="#64748b" font-size="8" text-anchor="middle">换工位重分取消旧待办</text>
+          <text x="530" y="338" fill="#64748b" font-size="8" text-anchor="middle">分页 + 跨页勾选</text>
+        </g>
+        <!-- 04 -->
+        <g>
+          <rect x="636" y="90" width="180" height="300" rx="8" fill="#0f172a"/>
+          <rect x="636" y="90" width="180" height="300" rx="8" fill="rgba(6,78,59,.35)" stroke="#34d399" stroke-width="1.5"/>
+          <rect x="636" y="90" width="180" height="32" rx="8" fill="rgba(52,211,153,.16)"/>
+          <text x="726" y="111" fill="#fff" font-size="11.5" font-weight="700" text-anchor="middle">04 工位执行</text>
+          <text x="648" y="148" fill="#cbd5e1" font-size="9">① 执行 App 登录选工位</text>
+          <text x="648" y="172" fill="#cbd5e1" font-size="9">② 开工：run + 性能会话</text>
+          <text x="648" y="196" fill="#cbd5e1" font-size="9">③ 录制端 WS 起录</text>
+          <text x="648" y="220" fill="#cbd5e1" font-size="9">④ 结单 / 取消，关闭会话</text>
+          <rect x="646" y="238" width="160" height="50" rx="6" fill="rgba(8,51,68,.5)" stroke="#22d3ee" stroke-width="1"/>
+          <text x="726" y="256" fill="#22d3ee" font-size="8.2" text-anchor="middle">runs: running</text>
+          <text x="726" y="273" fill="#22d3ee" font-size="8.2" text-anchor="middle">sessions.case_run_id</text>
+          <text x="726" y="306" fill="#64748b" font-size="8" text-anchor="middle">工位同时只允许 1 条 run</text>
+          <text x="726" y="322" fill="#64748b" font-size="8" text-anchor="middle">占用返回 409 station_busy</text>
+          <text x="726" y="338" fill="#64748b" font-size="8" text-anchor="middle">视频按段上传、Range 点播</text>
+        </g>
+        <!-- 05 -->
+        <g>
+          <rect x="832" y="90" width="180" height="300" rx="8" fill="#0f172a"/>
+          <rect x="832" y="90" width="180" height="300" rx="8" fill="rgba(136,19,55,.22)" stroke="#fb7185" stroke-width="1.5"/>
+          <rect x="832" y="90" width="180" height="32" rx="8" fill="rgba(251,113,133,.16)"/>
+          <text x="922" y="111" fill="#fff" font-size="11.5" font-weight="700" text-anchor="middle">05 结果与缺陷</text>
+          <text x="844" y="148" fill="#cbd5e1" font-size="9">① pass / fail / skip / blocked</text>
+          <text x="844" y="172" fill="#cbd5e1" font-size="9">② fail 必须至少 1 条缺陷</text>
+          <text x="844" y="196" fill="#cbd5e1" font-size="9">③ skip 暂缓，回本人待做</text>
+          <text x="844" y="220" fill="#cbd5e1" font-size="9">④ 缺陷 6 态流转 + 留痕</text>
+          <rect x="842" y="238" width="160" height="50" rx="6" fill="rgba(136,19,55,.45)" stroke="#fb7185" stroke-width="1"/>
+          <text x="922" y="256" fill="#fb7185" font-size="8.2" text-anchor="middle">bugs: pending → closed</text>
+          <text x="922" y="273" fill="#fb7185" font-size="8.2" text-anchor="middle">bug_events 记录谁改的</text>
+          <text x="922" y="306" fill="#64748b" font-size="8" text-anchor="middle">通过率 = pass/(pass+fail)</text>
+          <text x="922" y="322" fill="#64748b" font-size="8" text-anchor="middle">可回溯 run / 日志 / 录像</text>
+          <text x="922" y="338" fill="#64748b" font-size="8" text-anchor="middle">阻塞单独算阻塞率</text>
+        </g>
+        <!-- 06 -->
+        <g>
+          <rect x="1028" y="90" width="180" height="300" rx="8" fill="#0f172a"/>
+          <rect x="1028" y="90" width="180" height="300" rx="8" fill="rgba(6,78,59,.4)" stroke="#34d399" stroke-width="1.5"/>
+          <rect x="1028" y="90" width="180" height="32" rx="8" fill="rgba(52,211,153,.16)"/>
+          <text x="1118" y="111" fill="#fff" font-size="11.5" font-weight="700" text-anchor="middle">06 回归与统计</text>
+          <text x="1040" y="148" fill="#cbd5e1" font-size="9">① 修复中 / 待验证可分回归</text>
+          <text x="1040" y="172" fill="#cbd5e1" font-size="9">② 回归任务独立执行</text>
+          <text x="1040" y="196" fill="#cbd5e1" font-size="9">③ 结果回填，推进缺陷状态</text>
+          <text x="1040" y="220" fill="#cbd5e1" font-size="9">④ 报表 / 回放 / 打包导出</text>
+          <rect x="1038" y="238" width="160" height="50" rx="6" fill="rgba(6,78,59,.45)" stroke="#34d399" stroke-width="1"/>
+          <text x="1118" y="256" fill="#34d399" font-size="8.2" text-anchor="middle">stats: 执行 / 通过 / 缺陷</text>
+          <text x="1118" y="273" fill="#34d399" font-size="8.2" text-anchor="middle">回归单列，不进通过率</text>
+          <text x="1118" y="306" fill="#64748b" font-size="8" text-anchor="middle">#session= 深链回放</text>
+          <text x="1118" y="322" fill="#64748b" font-size="8" text-anchor="middle">复测只追加、不覆盖</text>
+          <text x="1118" y="338" fill="#64748b" font-size="8" text-anchor="middle">zip 含视频 / 日志 / 截图</text>
+        </g>
+
+        <!-- 阶段间箭头 -->
+        <line x1="230" y1="240" x2="240" y2="240" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#ahc)"/>
+        <line x1="426" y1="240" x2="436" y2="240" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#ahc)"/>
+        <line x1="622" y1="240" x2="632" y2="240" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#ahc)"/>
+        <line x1="818" y1="240" x2="828" y2="240" stroke="#34d399" stroke-width="1.8" marker-end="url(#ahe)"/>
+        <line x1="1014" y1="240" x2="1024" y2="240" stroke="#34d399" stroke-width="1.8" marker-end="url(#ahe)"/>
+
+        <!-- 泳道分隔 -->
+        <line x1="40" y1="425" x2="1216" y2="425" stroke="#1e293b" stroke-width="1" stroke-dasharray="6,5"/>
+
+        <!-- 状态 chips -->
+        <g font-size="8.4" fill="#fbbf24">
+          <rect x="48" y="445" width="180" height="150" rx="7" fill="rgba(120,53,15,.16)" stroke="#fbbf24" stroke-width="1"/>
+          <text x="60" y="466" font-weight="700">连接与采集</text>
+          <text x="60" y="486">server: 8765 单实例</text>
+          <text x="60" y="502">agent: hello / sample</text>
+          <text x="60" y="518">session 建立与恢复</text>
+          <text x="60" y="534">samples · errors</text>
+          <text x="60" y="550">spool → ack → 重放</text>
+          <text x="60" y="570" fill="#64748b">Agent 重启 seq 不归零</text>
+
+          <rect x="244" y="445" width="180" height="150" rx="7" fill="rgba(120,53,15,.16)" stroke="#fbbf24" stroke-width="1"/>
+          <text x="256" y="466" font-weight="700">资产与版本</text>
+          <text x="256" y="486">projects</text>
+          <text x="256" y="502">project_versions（基线/发布）</text>
+          <text x="256" y="518">cases（基线行/版本行）</text>
+          <text x="256" y="534">version_pull_items</text>
+          <text x="256" y="550">version_case_changes</text>
+          <text x="256" y="570" fill="#64748b">生效集只从一个解析入口算</text>
+
+          <rect x="440" y="445" width="180" height="150" rx="7" fill="rgba(120,53,15,.16)" stroke="#fbbf24" stroke-width="1"/>
+          <text x="452" y="466" font-weight="700">分配</text>
+          <text x="452" y="486">assignments</text>
+          <text x="452" y="502">state 0 待做 / 1 已开始</text>
+          <text x="452" y="518">state 2 取消分配</text>
+          <text x="452" y="534">person_id · station_id</text>
+          <text x="452" y="550">kind=case / regression</text>
+          <text x="452" y="570" fill="#64748b">版本范围全局唯一，不各存一份</text>
+
+          <rect x="636" y="445" width="180" height="150" rx="7" fill="rgba(120,53,15,.16)" stroke="#fbbf24" stroke-width="1"/>
+          <text x="648" y="466" font-weight="700">执行运行</text>
+          <text x="648" y="486">runs: running</text>
+          <text x="648" y="502">sessions.case_run_id</text>
+          <text x="648" y="518">rec_start / rec_stop</text>
+          <text x="648" y="534">artifacts/&lt;run_id&gt;-NN.mp4</text>
+          <text x="648" y="550">logs/&lt;run_id&gt;-NN.log.gz</text>
+          <text x="648" y="570" fill="#64748b">工位心跳 station_heartbeats</text>
+
+          <rect x="832" y="445" width="180" height="150" rx="7" fill="rgba(136,19,55,.18)" stroke="#fb7185" stroke-width="1"/>
+          <text x="844" y="466" fill="#fb7185" font-weight="700">结果与缺陷</text>
+          <text x="844" y="486">runs.status:</text>
+          <text x="844" y="502">pass / fail / skip</text>
+          <text x="844" y="518">blocked / cancelled</text>
+          <text x="844" y="534">bugs · bug_events</text>
+          <text x="844" y="550">BUG-000123（全局唯一）</text>
+          <text x="844" y="570" fill="#64748b">skip 时间切点 T0 区分新旧口径</text>
+
+          <rect x="1028" y="445" width="180" height="150" rx="7" fill="rgba(6,78,59,.3)" stroke="#34d399" stroke-width="1.2"/>
+          <text x="1040" y="466" fill="#34d399" font-weight="700">回归、统计与导出</text>
+          <text x="1040" y="486">stats/summary</text>
+          <text x="1040" y="502">回归 run（kind=regression）</text>
+          <text x="1040" y="518">results/history</text>
+          <text x="1040" y="534">打包 zip · exports/</text>
+          <text x="1040" y="550">看板 #session= 回放</text>
+          <text x="1040" y="570" fill="#64748b">终态只读留痕，历史可查</text>
+        </g>
+
+        <!-- 图例 -->
+        <g font-size="9" fill="#94a3b8">
+          <rect x="48" y="620" width="16" height="11" rx="2" fill="rgba(8,51,68,.4)" stroke="#22d3ee"/><text x="70" y="629">阶段 / 端上操作</text>
+          <rect x="182" y="620" width="16" height="11" rx="2" fill="rgba(136,19,55,.4)" stroke="#fb7185"/><text x="204" y="629">约束 / 状态机</text>
+          <rect x="318" y="620" width="16" height="11" rx="2" fill="rgba(120,53,15,.3)" stroke="#fbbf24"/><text x="340" y="629">落库 / 文件</text>
+          <rect x="448" y="620" width="16" height="11" rx="2" fill="rgba(6,78,59,.4)" stroke="#34d399"/><text x="470" y="629">独立执行 / 统计</text>
+          <text x="600" y="629" fill="#64748b">说明：结果为终态，复测会新开一条 run，旧 run 原样保留；作废（cancelled）不占复测次数。</text>
+        </g>
+      </svg>
+    </div>
+  </section>
+
+  <section id="arch">
+    <div class="sec-title emerald">
+      <span class="bar"></span>二、系统结构图
+      <small>青色＝终端与页面，绿色＝服务端业务，紫色＝数据与文件，橙色＝执行机采集，金色＝安全与约束</small>
+    </div>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1240 900" role="img" aria-label="PerfBox 系统结构图">
+        <defs>
+          <marker id="a1" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#64748b"/></marker>
+          <marker id="a1s" markerWidth="10" markerHeight="7" refX="1" refY="3.5" orient="auto"><polygon points="10 0,0 3.5,10 7" fill="#64748b"/></marker>
+          <marker id="a2" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#22d3ee"/></marker>
+          <marker id="a2s" markerWidth="10" markerHeight="7" refX="1" refY="3.5" orient="auto"><polygon points="10 0,0 3.5,10 7" fill="#22d3ee"/></marker>
+          <marker id="a3" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#34d399"/></marker>
+          <marker id="a3s" markerWidth="10" markerHeight="7" refX="1" refY="3.5" orient="auto"><polygon points="10 0,0 3.5,10 7" fill="#34d399"/></marker>
+          <pattern id="grid2" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#grid2)"/>
+
+        <!-- 左侧：执行机 Agent -->
+        <rect x="50" y="90" width="340" height="420" rx="12" fill="rgba(251,146,60,.06)" stroke="#fb923c" stroke-width="1.2" stroke-dasharray="8,4"/>
+        <text x="66" y="114" fill="#fb923c" font-size="10.5" font-weight="700">执行机 Agent · Windows（dist/executor）</text>
+        <text x="66" y="132" fill="#94a3b8" font-size="8.4">零 pip 依赖 · 包内自带 bin\adb.exe · tkinter 界面</text>
+        <g font-size="8.2" fill="#cbd5e1">
+          <rect x="66" y="150" width="148" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="140" y="169" fill="#fff" font-weight="700" text-anchor="middle">agent.py</text>
+          <text x="140" y="184" text-anchor="middle">主循环 / 上报 / 补传</text>
+          <rect x="222" y="150" width="152" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="298" y="169" fill="#fff" font-weight="700" text-anchor="middle">probes.py</text>
+          <text x="298" y="184" text-anchor="middle">Frame / CPU / Mem / 温度</text>
+
+          <rect x="66" y="205" width="148" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="140" y="224" fill="#fff" font-weight="700" text-anchor="middle">logprobe.py</text>
+          <text x="140" y="239" text-anchor="middle">错误流 / 指纹聚类</text>
+          <rect x="222" y="205" width="152" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="298" y="224" fill="#fff" font-weight="700" text-anchor="middle">logrun.py</text>
+          <text x="298" y="239" text-anchor="middle">run 日志分段上传</text>
+
+          <rect x="66" y="260" width="148" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="140" y="279" fill="#fff" font-weight="700" text-anchor="middle">crashkit.py</text>
+          <text x="140" y="294" text-anchor="middle">崩溃证据包（本地）</text>
+          <rect x="222" y="260" width="152" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="298" y="279" fill="#fff" font-weight="700" text-anchor="middle">spool.py</text>
+          <text x="298" y="294" text-anchor="middle">JSONL 缓冲 / seq</text>
+
+          <rect x="66" y="315" width="148" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="140" y="334" fill="#fff" font-weight="700" text-anchor="middle">update.py</text>
+          <text x="140" y="349" text-anchor="middle">哈希比对 / 自升级</text>
+          <rect x="222" y="315" width="152" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="298" y="334" fill="#fff" font-weight="700" text-anchor="middle">gui.py</text>
+          <text x="298" y="349" text-anchor="middle">状态灯 / 配置 / 日志</text>
+
+          <rect x="66" y="370" width="148" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="140" y="389" fill="#fff" font-weight="700" text-anchor="middle">adb_shell.py</text>
+          <text x="140" y="404" text-anchor="middle">长连交互式 shell</text>
+          <rect x="222" y="370" width="152" height="48" rx="6" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
+          <text x="298" y="389" fill="#fff" font-weight="700" text-anchor="middle">apk_label.py</text>
+          <text x="298" y="404" text-anchor="middle">读 APK 中文应用名</text>
+        </g>
+        <text x="66" y="440" fill="#64748b" font-size="8.2">部署包由 tools/make_bundle.py 生成，自动注入 LAN IP</text>
+        <text x="66" y="456" fill="#64748b" font-size="8.2">所有本机 HTTP 走 ProxyHandler({})，绕系统代理</text>
+        <text x="66" y="472" fill="#64748b" font-size="8.2">check.bat：TCP / HTTP 健康 / WS token / adb 四项</text>
+        <text x="66" y="488" fill="#64748b" font-size="8.2">代码哈希自升级：只覆盖 agent/common 的 .py</text>
+
+        <!-- 左下：Android 设备 -->
+        <rect x="50" y="560" width="340" height="140" rx="12" fill="rgba(34,211,238,.05)" stroke="#22d3ee" stroke-width="1.2" stroke-dasharray="8,4"/>
+        <text x="66" y="584" fill="#22d3ee" font-size="10.5" font-weight="700">Android 设备 · 体感盒子 / 手机</text>
+        <text x="66" y="608" fill="#cbd5e1" font-size="8.6">adb · SurfaceFlinger · /proc · meminfo</text>
+        <text x="66" y="626" fill="#cbd5e1" font-size="8.6">thermalservice · logcat</text>
+        <text x="66" y="648" fill="#64748b" font-size="8.2">零侵入：不装性能 SDK，不改游戏包</text>
+        <text x="66" y="664" fill="#64748b" font-size="8.2">WiFi adb（盒子 IP:5555）或 USB 直连</text>
+        <text x="66" y="680" fill="#64748b" font-size="8.2">Android 11 盒子 / Android 17 手机实测</text>
+
+        <line x1="220" y1="558" x2="220" y2="514" stroke="#22d3ee" stroke-width="1.8" marker-start="url(#a2s)" marker-end="url(#a2)"/>
+        <text x="230" y="540" fill="#94a3b8" font-size="8">adb</text>
+
+        <!-- 中间：服务端 -->
+        <rect x="440" y="50" width="360" height="650" rx="14" fill="rgba(52,211,153,.05)" stroke="#34d399" stroke-width="1.4"/>
+        <text x="620" y="76" fill="#34d399" font-size="12" font-weight="700" text-anchor="middle">服务端 · 单端口 8765（Python 标准库）</text>
+        <text x="620" y="94" fill="#94a3b8" font-size="8.4" text-anchor="middle">HTTP 静态页 + /api/* + WebSocket 双向</text>
+
+        <!-- A 接入层 -->
+        <rect x="456" y="106" width="328" height="100" rx="7" fill="rgba(136,19,55,.16)" stroke="#fb7185" stroke-width="1"/>
+        <text x="468" y="124" fill="#fb7185" font-size="9" font-weight="700">① 接入层</text>
+        <text x="468" y="142" fill="#cbd5e1" font-size="8.4">HTTP Router：静态页 / api / api/test / auth</text>
+        <text x="468" y="158" fill="#cbd5e1" font-size="8.4">WS Hub：agent / viewer / recorder</text>
+        <text x="468" y="174" fill="#cbd5e1" font-size="8.4">DeviceState 按设备分片 · 指令定向下行</text>
+        <text x="468" y="190" fill="#cbd5e1" font-size="8.4">单实例探活，端口被占 exit 2</text>
+
+        <!-- B 业务域 -->
+        <rect x="456" y="216" width="328" height="146" rx="7" fill="rgba(6,78,59,.4)" stroke="#34d399" stroke-width="1"/>
+        <text x="468" y="234" fill="#34d399" font-size="9" font-weight="700">② 业务域 · testapi.py</text>
+        <text x="468" y="252" fill="#cbd5e1" font-size="8.4">认证与权限（admin / lead / tester）</text>
+        <text x="468" y="268" fill="#cbd5e1" font-size="8.4">用例 · 版本 · 分配 · 执行</text>
+        <text x="468" y="284" fill="#cbd5e1" font-size="8.4">缺陷 · 回归 · 统计</text>
+        <text x="468" y="300" fill="#cbd5e1" font-size="8.4">视频 / 日志上传 · Range 点播 · 打包</text>
+        <text x="468" y="316" fill="#cbd5e1" font-size="8.4">工位软锁 · 录制指令中转 · App 更新</text>
+        <text x="468" y="338" fill="#64748b" font-size="7.8">所有 /api/test/* 要求 token 或 Bearer 会话</text>
+
+        <!-- C 数据与解析 -->
+        <rect x="456" y="372" width="328" height="104" rx="7" fill="rgba(6,78,59,.4)" stroke="#34d399" stroke-width="1"/>
+        <text x="468" y="390" fill="#34d399" font-size="9" font-weight="700">③ 数据与解析</text>
+        <text x="468" y="408" fill="#cbd5e1" font-size="8.4">storage.py：SQLite 建表 / 迁移 / 查询</text>
+        <text x="468" y="424" fill="#cbd5e1" font-size="8.4">caseimport.py：xlsx / csv 解析与预览</text>
+        <text x="468" y="440" fill="#cbd5e1" font-size="8.4">统计口径 · 保留清理 · 存量回填</text>
+        <text x="468" y="458" fill="#64748b" font-size="7.8">老库用 PRAGMA table_info 自动补列，不丢数据</text>
+
+        <!-- D 静态页面 -->
+        <rect x="456" y="486" width="328" height="86" rx="7" fill="rgba(8,51,68,.4)" stroke="#22d3ee" stroke-width="1"/>
+        <text x="468" y="504" fill="#22d3ee" font-size="9" font-weight="700">④ 静态页面 · static/</text>
+        <text x="468" y="522" fill="#cbd5e1" font-size="8.4">监控台 index.html + app.js（原生 Canvas）</text>
+        <text x="468" y="538" fill="#cbd5e1" font-size="8.4">测试管理页 test.html + test.js</text>
+        <text x="468" y="554" fill="#cbd5e1" font-size="8.4">登录页 login.html + login.js</text>
+
+        <!-- E 安全 -->
+        <rect x="456" y="582" width="328" height="58" rx="7" fill="rgba(120,53,15,.28)" stroke="#fbbf24" stroke-width="1"/>
+        <text x="468" y="600" fill="#fbbf24" font-size="9" font-weight="700">⑤ 安全边界</text>
+        <text x="468" y="617" fill="#cbd5e1" font-size="8.1">共享 token + Bearer 会话（sessionStorage / App）</text>
+        <text x="468" y="633" fill="#cbd5e1" font-size="8.1">PBKDF2 240k · 12h 空闲 / 30d 上限 · 5 次锁 5 分钟</text>
+
+        <text x="468" y="662" fill="#64748b" font-size="8">默认不自动删数据，容量线只预警、不删文件</text>
+        <text x="468" y="678" fill="#64748b" font-size="8">每 6 小时保留清理（显式开启后）· 启动只允许一个实例</text>
+        <text x="468" y="694" fill="#64748b" font-size="8">Agent / 录制端 / App 安装包各自独立升级</text>
+
+        <line x1="392" y1="300" x2="436" y2="300" stroke="#34d399" stroke-width="1.8" marker-start="url(#a3s)" marker-end="url(#a3)"/>
+        <text x="400" y="292" fill="#94a3b8" font-size="8">WS + HTTP</text>
+
+        <!-- 右侧：终端 -->
+        <rect x="850" y="80" width="340" height="140" rx="10" fill="rgba(8,51,68,.4)" stroke="#22d3ee" stroke-width="1.3"/>
+        <text x="870" y="104" fill="#fff" font-size="10" font-weight="700">浏览器 · 监控台</text>
+        <text x="870" y="124" fill="#cbd5e1" font-size="8.4">7 组曲线 + 数值卡 · 2 / 5 / 10 分钟窗口</text>
+        <text x="870" y="142" fill="#cbd5e1" font-size="8.4">设备条切换 · 场景打点 · 历史回放</text>
+        <text x="870" y="160" fill="#cbd5e1" font-size="8.4">错误趋势 / 指纹排行 / 错误明细</text>
+        <text x="870" y="178" fill="#cbd5e1" font-size="8.4">内存分析：PSS 阶差 + 会话斜率</text>
+        <text x="870" y="198" fill="#64748b" font-size="8">#session= 深链可直接回到某次运行</text>
+
+        <rect x="850" y="236" width="340" height="150" rx="10" fill="rgba(30,58,138,.28)" stroke="#60a5fa" stroke-width="1.3"/>
+        <text x="870" y="260" fill="#fff" font-size="10" font-weight="700">浏览器 · 测试管理页</text>
+        <text x="870" y="280" fill="#cbd5e1" font-size="8.4">首页车间地图 · 工位三盏灯 · 今日账</text>
+        <text x="870" y="298" fill="#cbd5e1" font-size="8.4">用例 / 分配 / 结果（项目·版本全局范围）</text>
+        <text x="870" y="316" fill="#cbd5e1" font-size="8.4">缺陷管理 / 回归任务 / 统计报表</text>
+        <text x="870" y="334" fill="#cbd5e1" font-size="8.4">工位与人员 / 账号管理</text>
+        <text x="870" y="352" fill="#cbd5e1" font-size="8.4">连接总览：三路在线 +「多久前还在」</text>
+        <text x="870" y="372" fill="#64748b" font-size="8">原生 JS，无框架、无 CDN，内网离线可用</text>
+
+        <rect x="850" y="402" width="340" height="140" rx="10" fill="rgba(76,29,149,.28)" stroke="#a78bfa" stroke-width="1.3"/>
+        <text x="870" y="426" fill="#fff" font-size="10" font-weight="700">执行 App（Kotlin，测试员手机）</text>
+        <text x="870" y="446" fill="#cbd5e1" font-size="8.4">登录 · 选工位 / 录制机 · 任务列表</text>
+        <text x="870" y="464" fill="#cbd5e1" font-size="8.4">用例步骤 · 开始执行 / 复测</text>
+        <text x="870" y="482" fill="#cbd5e1" font-size="8.4">pass / fail / skip / blocked + 缺陷表单</text>
+        <text x="870" y="500" fill="#cbd5e1" font-size="8.4">离线结果队列 · 心跳 · 自更新</text>
+        <text x="870" y="520" fill="#64748b" font-size="8">缺陷可一次提多条，重试不重复入库</text>
+
+        <rect x="850" y="558" width="340" height="140" rx="10" fill="rgba(136,19,55,.24)" stroke="#fb7185" stroke-width="1.3"/>
+        <text x="870" y="582" fill="#fff" font-size="10" font-weight="700">录制 App（Kotlin，工位支架手机）</text>
+        <text x="870" y="602" fill="#cbd5e1" font-size="8.4">WS 长连，绑定工位（可跨工位复用）</text>
+        <text x="870" y="620" fill="#cbd5e1" font-size="8.4">摄像头单帧拍人 + 电视，麦克风环境声</text>
+        <text x="870" y="638" fill="#cbd5e1" font-size="8.4">按体积分段录制 · 分段上传 / 断点续传</text>
+        <text x="870" y="656" fill="#cbd5e1" font-size="8.4">离线补发 rec_event · 自更新</text>
+        <text x="870" y="676" fill="#64748b" font-size="8">不阻塞 run：指令 pending，重连后补发</text>
+
+        <line x1="802" y1="150" x2="846" y2="150" stroke="#22d3ee" stroke-width="1.6" marker-start="url(#a2s)" marker-end="url(#a2)"/>
+        <line x1="802" y1="310" x2="846" y2="310" stroke="#60a5fa" stroke-width="1.6" marker-start="url(#a1s)" marker-end="url(#a1)"/>
+        <line x1="802" y1="470" x2="846" y2="470" stroke="#a78bfa" stroke-width="1.6" marker-start="url(#a1s)" marker-end="url(#a1)"/>
+        <line x1="802" y1="626" x2="846" y2="626" stroke="#fb7185" stroke-width="1.6" marker-start="url(#a1s)" marker-end="url(#a1)"/>
+        <text x="812" y="40" fill="#64748b" font-size="8.4">局域网 · 全部走 8765</text>
+
+        <!-- 底部：存储 -->
+        <rect x="440" y="735" width="360" height="100" rx="10" fill="rgba(76,29,149,.12)" stroke="#a78bfa" stroke-width="1.2" stroke-dasharray="8,4"/>
+        <text x="620" y="757" fill="#a78bfa" font-size="10" font-weight="700" text-anchor="middle">存储与文件（server/）</text>
+        <g font-size="8.2" fill="#cbd5e1">
+          <rect x="456" y="770" width="104" height="24" rx="5" fill="#0f172a" stroke="#a78bfa" stroke-width="1"/>
+          <text x="508" y="786" text-anchor="middle">perfbox.db</text>
+          <rect x="568" y="770" width="104" height="24" rx="5" fill="#0f172a" stroke="#a78bfa" stroke-width="1"/>
+          <text x="620" y="786" text-anchor="middle">artifacts/ 视频</text>
+          <rect x="680" y="770" width="104" height="24" rx="5" fill="#0f172a" stroke="#a78bfa" stroke-width="1"/>
+          <text x="732" y="786" text-anchor="middle">logs/ 日志</text>
+          <rect x="456" y="802" width="104" height="24" rx="5" fill="#0f172a" stroke="#a78bfa" stroke-width="1"/>
+          <text x="508" y="818" text-anchor="middle">apks/ 安装包</text>
+          <rect x="568" y="802" width="104" height="24" rx="5" fill="#0f172a" stroke="#a78bfa" stroke-width="1"/>
+          <text x="620" y="818" text-anchor="middle">labels.json</text>
+          <rect x="680" y="802" width="104" height="24" rx="5" fill="#0f172a" stroke="#a78bfa" stroke-width="1"/>
+          <text x="732" y="818" text-anchor="middle">exports/ 打包</text>
+        </g>
+
+        <line x1="620" y1="702" x2="620" y2="731" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#a1)"/>
+
+        <!-- 图例 -->
+        <g font-size="9" fill="#94a3b8">
+          <rect x="60" y="858" width="16" height="11" rx="2" fill="rgba(8,51,68,.4)" stroke="#22d3ee"/><text x="82" y="867">终端 / 页面</text>
+          <rect x="176" y="858" width="16" height="11" rx="2" fill="rgba(6,78,59,.4)" stroke="#34d399"/><text x="198" y="867">服务端业务</text>
+          <rect x="300" y="858" width="16" height="11" rx="2" fill="rgba(76,29,149,.4)" stroke="#a78bfa"/><text x="322" y="867">数据 / 文件</text>
+          <rect x="416" y="858" width="16" height="11" rx="2" fill="rgba(251,146,60,.25)" stroke="#fb923c"/><text x="438" y="867">执行机采集</text>
+          <rect x="548" y="858" width="16" height="11" rx="2" fill="rgba(120,53,15,.3)" stroke="#fbbf24"/><text x="570" y="867">安全 / 约束</text>
+          <line x1="676" y1="863" x2="700" y2="863" stroke="#64748b" stroke-width="1.5"/><text x="706" y="867">双向通信（实线）</text>
+          <line x1="836" y1="863" x2="860" y2="863" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5,4"/><text x="866" y="867">范围 / 边界（虚线）</text>
+        </g>
+      </svg>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <div class="card-header"><div class="card-dot emerald"></div><h3>零依赖是怎么做到的</h3></div>
+        <ul>
+          <li>HTTP 用标准库 <code>http.server</code>，WebSocket 自己实现 RFC6455 帧编解码</li>
+          <li>SQLite 走标准库 <code>sqlite3</code>，Excel 用 <code>zipfile + ElementTree</code> 解 xlsx</li>
+          <li>执行机只装 Python 3.8+，adb 随部署包一起带走</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-dot cyan"></div><h3>单端口为什么够用</h3></div>
+        <ul>
+          <li>静态页、API、Agent 上行、Viewer 订阅、录制指令全在 8765</li>
+          <li>用 <code>/ws?role=agent|viewer|recorder</code> 区分角色，不拆端口</li>
+          <li>内网防火墙只放行一条 TCP，部署和排障都简单</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-dot amber"></div><h3>数据为什么不会丢</h3></div>
+        <ul>
+          <li>每条 sample / error 先落本地 JSONL，再发送</li>
+          <li>服务端按 <code>(session, device, seq)</code> 唯一约束去重并回 ack</li>
+          <li>重连全量重放；Agent 重启从 <code>.seq</code> 恢复，不归零</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="steps">
+    <div class="sec-title violet">
+      <span class="bar"></span>三、逐阶段实现原理与操作
+      <small>左绿＝背后怎么实现（机制 / 数据 / 约束），右青＝你在页面上或 App 上具体做什么</small>
+    </div>
+
+    <!-- 00 -->
+    <div class="step s0">
+      <div class="step-head">
+        <span class="step-no">00</span><h3>部署与接入：单端口、部署包、自动升级</h3>
+        <span class="tag zero">零 pip 依赖</span><span class="tag">单实例防重</span><span class="tag app">执行机 GUI</span>
+      </div>
+      <div class="step-grid">
+        <div class="pane principle">
+          <h4>实现原理 · 背后怎么跑</h4>
+          <ul>
+            <li>Server 只用标准库：<code>http.server</code> 承载静态页与 API，<code>common/ws.py</code> 手写 RFC6455 帧编解码；静态页、Agent 上行、Viewer 订阅、指令下行、录制通道全部复用 <b>8765</b>，用 <code>/ws?role=</code> 区分。</li>
+            <li>启动先 <code>_port_listening()</code> 探活 127.0.0.1:端口；已有实例就打印原因并以<b>退出码 2</b> 退出，避免 Windows 上两个 Server 静默共存、请求被随机分走。</li>
+            <li>执行机部署包由 <code>tools/make_bundle.py</code> 生成：自动写入本机 LAN IP、把 <code>bin\adb.exe</code> 一起打包；执行机不需要装 Android platform-tools。</li>
+            <li>Agent 每次启动比对 Server 的 agent/common <b>代码内容哈希</b>，不一致才拉取 <code>agent/*.py</code> 与 <code>common/*.py</code> 覆盖并重启；配置、spool、应用名缓存永不动，<code>PB_UPDATED=1</code> 防升级死循环。</li>
+            <li>所有本机 HTTP 请求走 <code>ProxyHandler({})</code>，执行机开着代理软件也不会把 <code>192.168.x.x</code> 劫持成 403 / 407。</li>
+          </ul>
+        </div>
+        <div class="pane operation">
+          <h4>页面 / 端上操作 · 点什么</h4>
+          <ul>
+            <li>Server 端：<code>python server/app.py --port 8765 --token perfbox</code>，或双击 <code>server/start.bat</code>；控制台打印看板地址与 Agent 连接地址。</li>
+            <li>执行机：解压 <code>dist/perfbox-executor.zip</code>，先双击 <code>check.bat</code> 做四项自检：TCP、HTTP 健康、WebSocket token、adb 设备。</li>
+            <li>四项全 PASS 后双击 <code>start.bat</code>，打开「PerfBox 执行端」窗口；填服务端 IP / 端口 / token（可整段粘贴 <code>ws://...</code> 自动拆分）。</li>
+            <li>被测设备留空＝自动选 adb 第一台；WiFi 盒子填 <code>盒子IP:5555</code>。点「测试连接」全绿后「启动采集」，状态灯变绿即已连接。</li>
+            <li>之后 Server 改了 agent/common 代码，执行机下次启动自动升级，不用再拷文件；<code>config.json</code> 的 <code>auto_update:false</code> 可关。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- 01 -->
+    <div class="step s1">
+      <div class="step-head">
+        <span class="step-no">01</span><h3>实时采集与错误统计：1 Hz 出数，崩溃有证据</h3>
+        <span class="tag">4 个独立 probe</span><span class="tag zero">断线不丢</span><span class="tag store">SQLite</span>
+      </div>
+      <div class="step-grid">
+        <div class="pane principle">
+          <h4>实现原理 · 背后怎么跑</h4>
+          <ul>
+            <li>Frame / CPU / Mem / Thermal 四个探针各自持有一条长连 <code>adb shell</code>，按 0.5–3 s 不同节奏采集；reporter 每 1 s 取当前快照对齐到统一时间轴，慢命令不阻塞快命令。</li>
+            <li>FPS 主通道 <code>dumpsys SurfaceFlinger --latency '&lt;layer&gt;'</code> 读逐帧时间戳，按窗口首末帧计算 <code>(帧数-1) ÷ 时间差</code>，而不是「轮询到的帧数 ÷ 本机耗时」；读不到才降级 <code>gfxinfo framestats</code>。层名自动加引号，并排除 <code>Bounds for</code>、<code>Background for</code> 等容器层。</li>
+            <li>Jank 阈值取 <b>2 × 窗口内帧间隔中位数</b>自适应（clamp 8–66 ms），兼容 60 / 120 Hz 与 VRR 面板；温度优先 <code>dumpsys thermalservice</code> 的 HAL 传感器，盒子无电池时 <code>battery</code> 是模拟值，不作为有效温度。</li>
+            <li>另一条独立 logcat 流做错误采集：Java 崩溃 / ANR / native 崩溃 / 应用 E 日志 / 系统关键行；按「异常类名 + 首帧」生成指纹聚类，同指纹只累计 <code>count</code>。每种崩溃首次出现抓一份<b>证据包</b>（全量 logcat + meminfo + ANR traces + tombstone），落在执行机本地、不上传。</li>
+            <li>每条 sample / error 先写 <code>spool_{device}.jsonl</code> 再发送；Server 用唯一约束去重并回 <code>ack</code>，Agent 收到 ack 才原子重写 spool 删除已确认记录；重连全量重放，重启后 seq 从 <code>.seq</code> 恢复。</li>
+          </ul>
+        </div>
+        <div class="pane operation">
+          <h4>页面 / 端上操作 · 点什么</h4>
+          <ul>
+            <li>浏览器打开看板：顶部「被测设备」条点击切换；离线设备保留 10 分钟灰卡，方便看最后一帧。</li>
+            <li>7 组曲线 + 数值卡：FPS、Jank、帧间隔 p95/max、CPU（App / 整机）、内存（PSS / 可用 / Native / Java）、整机内存、温度；窗口可切 2 / 5 / 10 分钟。</li>
+            <li>「打点」标记场景；历史会话下拉可直接回放；换包名或切前台应用后曲线会自动跟随。</li>
+            <li>报错 Tab：总数 / 指纹数 / 最近 5 分钟速率 / 最高频 TAG，报错趋势按 TAG 各一条曲线，指纹排行点一下筛选明细，明细可展开堆栈与证据包文件名。</li>
+            <li>「内存分析」：同一场景再次到达时看 PSS 是否回到上次水准，抬高标「未回落」，并给出会话级斜率提示（疑似缓慢泄漏 / 无明显趋势 / 整体回落）。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- 02 -->
+    <div class="step s2">
+      <div class="step-head">
+        <span class="step-no">02</span><h3>资产与用例：项目 / 版本 / 基线 / 导入</h3>
+        <span class="tag">基线唯一</span><span class="tag">版本＝基线＋差异</span><span class="tag store">单事务导入</span>
+      </div>
+      <div class="step-grid">
+        <div class="pane principle">
+          <h4>实现原理 · 背后怎么跑</h4>
+          <ul>
+            <li>项目下分「基线」与发布版本：<b>基线唯一</b>，版本 = 基线 + 差异。版本生效集只有 <code>version_case_rows()</code> 一个解析入口：发布版本 = 未被 modify / drop 覆盖的基线行 + add / modify 的版本行。</li>
+            <li>在版本视图里改一条基线用例，会复制成本版独立行（<code>owner_kind=version</code> + <code>baseline_case_id</code> + <code>op=modify</code>），基线原行不动；「本版不要」只写 <code>version_case_changes</code>，不删内容，可撤销。</li>
+            <li>Excel / CSV 导入只进基线：<code>.xlsx</code> 用标准库 <code>zipfile + ElementTree</code> 解 ZIP + XML，表头别名词典映射 16 列；先预览（新增 / 修改 / 跳过 / 无变化 + 逐行错误 + 悬空引用），带 digest 确认后整批单事务、失败整体回滚。</li>
+            <li>三级模块树来自 <code>cases.module_l1/l2/l3</code>，缺级补「未分类」；类型由原「测试项」归一为功能 / 性能 / 其他，原始文本保留在 <code>case_type_raw</code>。</li>
+            <li>项目停用、版本归档都是软状态：默认下拉隐藏，<code>all=1</code> 仍可查，历史 run 与结果不受影响；基线不可归档。</li>
+          </ul>
+        </div>
+        <div class="pane operation">
+          <h4>页面 / 端上操作 · 点什么</h4>
+          <ul>
+            <li>登录后进「测试用例管理」，顶部固定项目 / 版本导航，并直接写明「你现在在：项目 · 基线 / 版本」，切换后用例、分配、结果三页同步跟随。</li>
+            <li>「管理项目与版本」：新建项目（只填名字，自动建基线 + v1.0）、改名、停用 / 启用；版本可新建、从基线拉取、追加、归档 / 恢复。</li>
+            <li>用例页支持增删改；「导入 Excel / CSV」可先下载 16 列模板，上传后先看预览再确认，重复编号默认跳过，可手动切换覆盖或整批拒绝。</li>
+            <li>版本管理弹层看四个计数：本版用例数、差异合计、未纳入数、基线总数；差异三栏可直接追加或剔除。</li>
+            <li>拉入版本的用例立即进入三级树与类型计数，分配页马上能筛到。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- 03 -->
+    <div class="step s3">
+      <div class="step-head">
+        <span class="step-no">03</span><h3>任务分配：只认版本，一人一条</h3>
+        <span class="tag gate">基线不可分配</span><span class="tag">跨人互斥</span><span class="tag">跨页勾选</span>
+      </div>
+      <div class="step-grid">
+        <div class="pane principle">
+          <h4>实现原理 · 背后怎么跑</h4>
+          <ul>
+            <li>分配只认<b>发布版本</b>：基线返回 400 <code>baseline_cannot_assign</code>；只接受该版本生效集内的用例 id，其余进 <code>invalid</code>，不静默忽略。</li>
+            <li><b>同一版本内一条用例只归一个人</b>：他人仍待做时，预览计入 <code>taken / taken_by</code>，创建时进 <code>conflicts</code> 且不写库；同人同工位重复进 <code>skipped</code>。</li>
+            <li>换工位重分时，同人同用例的旧待办自动置 <code>state=2</code> 并列入 <code>moved</code>，避免两条待办同时存在。</li>
+            <li>预览与提交使用同一套筛选参数，先算「共 N 条，其中 M 条已分配 / K 条已被他人待办」，确认后才落库。</li>
+            <li>分配范围（项目 / 版本）在用例页顶部是<b>全局唯一</b>的，分配页与结果页不再各存一份，避免看错版本。</li>
+          </ul>
+        </div>
+        <div class="pane operation">
+          <h4>页面 / 端上操作 · 点什么</h4>
+          <ul>
+            <li>进「测试任务分配」，先选项目 / 版本；左侧三级模块树，右侧类型（功能 / 性能 / 其他）筛选，两者是「并且」关系。</li>
+            <li>列表带条数与分页，支持全选本页 / 反选 / 按筛选全选，跨页勾选会保留。</li>
+            <li>指定人员与工位后点「预览」，逐条看清已分配、被他人待办、无效 id，再提交。</li>
+            <li>执行 App 的「我的任务」只显示该人员 / 该工位的待办，且按用例去重。</li>
+            <li>分配页不提供基线入口；要分配先切到具体发布版本。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- 04 -->
+    <div class="step s4">
+      <div class="step-head">
+        <span class="step-no">04</span><h3>工位执行：开工、录像、性能会话、结单</h3>
+        <span class="tag gate">工位 1 条 run</span><span class="tag store">视频分段</span><span class="tag">录制端中转</span>
+      </div>
+      <div class="step-grid">
+        <div class="pane principle">
+          <h4>实现原理 · 背后怎么跑</h4>
+          <ul>
+            <li>工位 = 被测盒子 + 执行机 Agent + 支架录制手机；执行 App 每次请求带 <code>X-PerfBox-Station</code> 标识工位，并每 20 秒上报心跳，在线判定只看 <code>station_heartbeats.last_beat</code>，不用别的信号推断。</li>
+            <li>开工时 Server 新建 run，复用现有 <code>session</code> 帧新建性能会话并写入 <code>sessions.case_run_id</code>（<b>Agent 端零改动</b>），同时向该工位的录制端下发 <code>rec_start</code>。</li>
+            <li>工位软锁：用 <code>runs.station_id + status='running'</code> 查重，占用返回 <b>409 station_busy</b>；Server 启动时把超过 12 小时仍 running 的 run 置 <code>error</code>。</li>
+            <li>结单关闭性能会话并下发 <code>rec_stop</code>；录制端离线不阻塞流程，指令留 pending，重连后补发，已确认的 stop 不重复下发。</li>
+            <li>录像按 run 归组：<code>&lt;run_id&gt;.mp4</code>（首段）/ <code>&lt;run_id&gt;-NN.mp4</code>（后续段），先写 <code>.part</code> 再原子替换，单文件 500 MB 上限，播放支持 Range。可选的 run 日志按 15 分钟 / 50 MB gzip 分段上传，<b>默认关闭</b>。</li>
+          </ul>
+        </div>
+        <div class="pane operation">
+          <h4>页面 / 端上操作 · 点什么</h4>
+          <ul>
+            <li>首页「车间地图」：一工位一方块，灰＝空闲、蓝＝正在跑、橙＝在录但没在采集、红＝掉线或最近异常；方块内三盏灯分别对应采集盒子 / 执行 App / 录制手机。</li>
+            <li>顶部「今日账」：跑完 / 通过 / 进行中 / 异常，点击可直接筛到结果页；点方块右侧抽屉看曲线入口、最近结果与视频回放。</li>
+            <li>执行 App：登录 → 选工位与录制机 → 打开任务 → 点「开始执行」；工位被占用会明确提示，不会覆盖别人的 run。</li>
+            <li>执行完点结单，四选一提交结果与备注；结果页行内显示<b>该 run 会话的真实</b> FPS / P95 / 内存 / 错误数。</li>
+            <li>结果行可「看板回放」深链到曲线、看视频、看 run 日志；视频与日志都按 run 整组管理。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- 05 -->
+    <div class="step s5">
+      <div class="step-head">
+        <span class="step-no">05</span><h3>结果与缺陷：四分支语义 + 缺陷状态机</h3>
+        <span class="tag gate">fail 必须缺陷</span><span class="tag">skip＝暂缓</span><span class="tag store">BUG-000123</span>
+      </div>
+      <div class="step-grid">
+        <div class="pane principle">
+          <h4>实现原理 · 背后怎么跑</h4>
+          <ul>
+            <li>四分支语义固定：<b>pass</b> 结单并丢弃该 run 日志；<b>fail</b> 结单且必须至少 1 条缺陷；<b>blocked</b> 结单但不进通过率分母，只按七类阻塞类型统计阻塞率；<b>skip</b> 是「暂缓」，不结单、回到本人待做、不计执行数。</li>
+            <li>fail 提交在一个事务里完成：校验缺陷 → 插入 <code>bugs</code> → 更新 run → 停会话 / 录制 / 日志；任何一步失败整体回滚，run 仍是 running，App 可重试。</li>
+            <li>缺陷 6 态：<code>pending → confirmed → fixing → verifying → closed / rejected</code>；每次状态变化写 <code>bug_events</code>，记录谁、何时、说明，测试负责人和管理员才能改。</li>
+            <li>缺陷带用例 / 模块 / 版本快照，即使用例后来改名或停用，仍能追溯；详情可跳回 run、结单备注、日志、录像与看板回放。手工缺陷允许不关联用例。</li>
+            <li><code>(run_id, client_uid)</code> 唯一约束保证离线重试不会重复建缺陷；<code>bug_no</code> 全局唯一，形如 <code>BUG-000123</code>。</li>
+          </ul>
+        </div>
+        <div class="pane operation">
+          <h4>页面 / 端上操作 · 点什么</h4>
+          <ul>
+            <li>执行 App 结单页四个按钮：通过 / 失败 / 暂缓 / 阻塞；选「失败」必须填缺陷，可一次提多条。</li>
+            <li>缺陷表单含标题、描述、严重程度（致命 / 严重 / 一般 / 轻微 / 建议）、出现概率、环境说明；离线时先进本地队列，联网补传。</li>
+            <li>管理页「缺陷管理」按状态 / 项目 / 版本 / 严重程度 / 提报人筛选；点开详情看追溯信息与状态时间线。</li>
+            <li>负责人 / 管理员可推进状态、改负责人、关闭或拒绝；测试员只能看到自己提报、自己负责或分配给自己回归的缺陷。</li>
+            <li>统计报表中的缺陷数与缺陷密度会随缺陷库实时变化，不需要手工回填。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- 06 -->
+    <div class="step s6">
+      <div class="step-head">
+        <span class="step-no">06</span><h3>回归与统计：把「修好了吗」也管起来</h3>
+        <span class="tag gate">回归不进通过率</span><span class="tag">只追加不覆盖</span><span class="tag">深链回放</span>
+      </div>
+      <div class="step-grid">
+        <div class="pane principle">
+          <h4>实现原理 · 背后怎么跑</h4>
+          <ul>
+            <li>只有「修复中 / 待验证」的缺陷可以分配回归；回归是一条独立 assignment（<code>kind=regression</code>），走同一套开工 / 结单 / 录像 / 性能会话链路，但<b>不计执行数、不进通过率</b>，单独统计回归通过率。</li>
+            <li>同一缺陷同时只允许一条进行中回归；改派时旧任务自动取消，避免并行两条回归得出矛盾结论。回归结果回填缺陷：通过则推进到已关闭，不通过则打回修复中。</li>
+            <li>统计口径固定：执行数 = pass + fail + blocked + 历史 skip；通过率 = <code>pass / (pass + fail)</code>；阻塞率 = <code>blocked / (pass + fail + blocked)</code>；完成率按已执行用例 / 已分配用例；缺陷密度 = 缺陷数 / 执行数。</li>
+            <li>skip 口径切换用<b>时间切点 T0</b>（存 <code>app_meta</code>）：T0 之前的历史 skip 仍按旧口径计入执行数，T0 之后的新 skip 才是「暂缓」，不重写任何历史数据。</li>
+            <li>结果默认按「版本 + 用例 + 人」取最新一条；复测只追加新 run，旧 run、旧视频、旧会话原样保留。作废（cancelled）不占复测次数。</li>
+          </ul>
+        </div>
+        <div class="pane operation">
+          <h4>页面 / 端上操作 · 点什么</h4>
+          <ul>
+            <li>「回归任务」列表看未分配 / 待回归 / 回归中 / 通过 / 不通过；缺陷详情里可直接分配或改派回归人。</li>
+            <li>执行 App 会收到回归任务，开工 / 结单方式与普通用例一致。</li>
+            <li>「统计报表」选项目 / 版本 / 时间范围，看执行数、通过、失败、阻塞、暂缓、通过率、阻塞率、完成率、缺陷数、缺陷密度与回归数据。</li>
+            <li>结果页按日期 / 人员 / 状态筛选，支持关键字搜索（标题 / 编号 / 备注），行内可看性能摘要、视频、日志。</li>
+            <li>「打包」把视频、日志、回放截图封装成 zip 下载；也可以只下载单个视频或整组日志。</li>
+            <li>看板深链 <code>/?token=...#session=&lt;id&gt;</code> 打开即恢复该次运行的曲线与错误。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="metrics">
+    <div class="sec-title amber">
+      <span class="bar"></span>四、指标与统计口径
+      <small>所有数值来自设备真实输出；拿不到就显示 N/A，不用本机耗时或轮询次数推算</small>
+    </div>
+    <table>
+      <thead>
+        <tr><th>指标</th><th>数据源</th><th>采样</th><th>口径</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>fps</code></td><td><code>SurfaceFlinger --latency '&lt;layer&gt;'</code> → 降级 <code>gfxinfo framestats</code></td><td>0.5 s 读 / 1.25 s 滑窗</td><td><code>(窗口帧数 - 1) ÷ 窗口首末帧时间戳差</code></td></tr>
+        <tr><td><code>jank</code></td><td>同上</td><td>1 s</td><td>帧间隔 &gt; 阈值的帧数 ÷ 秒；阈值取 2 × 帧间隔中位数（显式配 <code>refresh_ns</code> 时按配置）</td></tr>
+        <tr><td><code>frame_p95_ms</code> / <code>frame_max_ms</code></td><td>同上</td><td>1 s</td><td>窗口内帧间隔 p95 / 最大值</td></tr>
+        <tr><td><code>cpu_app</code></td><td><code>/proc/&lt;pid&gt;/stat</code></td><td>1 s</td><td>Δ(utime + stime) 单核归一化，多核满载可 &gt; 100%</td></tr>
+        <tr><td><code>cpu_total</code></td><td><code>/proc/stat</code></td><td>1 s</td><td>Δbusy ÷ Δtotal × 100</td></tr>
+        <tr><td><code>mem_pss_mb</code></td><td><code>dumpsys meminfo &lt;pkg&gt;</code></td><td>3 s</td><td>TOTAL PSS (KB) ÷ 1024</td></tr>
+        <tr><td><code>mem_avail_mb</code></td><td><code>/proc/meminfo</code></td><td>3 s</td><td>MemAvailable</td></tr>
+        <tr><td><code>temp_c</code></td><td><code>dumpsys thermalservice</code> HAL → <code>thermal_zone</code> → <code>battery</code></td><td>2 s</td><td>按传感器类型优选（battery / skin &gt; SoC &gt; GPU）；无有效值显示 N/A</td></tr>
+        <tr><td>错误</td><td>流式 logcat（Java 崩溃 / ANR / native / 应用 E / 系统关键行）</td><td>~2 s 批量</td><td>指纹聚类后按条数累计；栈帧不计入独立错误；证据包只在崩溃首次出现时抓取</td></tr>
+      </tbody>
+    </table>
+    <div class="callout">
+      <b>FPS 的特别说明：</b>盒子上 <code>SurfaceFlinger --latency</code> 的逐帧历史完整可用，读到的是真实游戏呈现帧率；Android 16+ 部分手机该接口退化，只能降级 <code>gfxinfo</code>，此时读到的是应用 UI 渲染帧率，不能代表 SurfaceView 视频 / 游戏画面。这是系统接口差异，不是工具造假——拿不到可靠层时宁可显示 N/A，也不用全局 vsync 网格凑一条假曲线。
+    </div>
+  </section>
+
+  <section id="data">
+    <div class="sec-title violet">
+      <span class="bar"></span>五、数据与接口速查
+      <small>表结构以 server/storage.py 为准；接口全部走单端口 8765</small>
+    </div>
+    <div class="two-col">
+      <div>
+        <table>
+          <thead><tr><th>域</th><th>主要表 / 文件</th><th>用途</th></tr></thead>
+          <tbody>
+            <tr><td>采集</td><td><code>sessions</code> / <code>samples</code> / <code>events</code> / <code>errors</code></td><td>会话、1 Hz 样本、场景打点、指纹错误</td></tr>
+            <tr><td>资产</td><td><code>projects</code> / <code>project_versions</code> / <code>cases</code> / <code>version_pull_items</code> / <code>version_case_changes</code></td><td>项目、基线 / 发布版本、用例与版本差异</td></tr>
+            <tr><td>执行</td><td><code>persons</code> / <code>stations</code> / <code>station_heartbeats</code> / <code>recorders</code> / <code>assignments</code> / <code>runs</code></td><td>人员、工位、心跳、录制机、分配与执行</td></tr>
+            <tr><td>质量</td><td><code>bugs</code> / <code>bug_events</code></td><td>缺陷、状态流转留痕</td></tr>
+            <tr><td>账号</td><td><code>auth_sessions</code> / <code>app_meta</code></td><td>会话令牌哈希、skip 时间切点等全局设置</td></tr>
+            <tr><td>文件</td><td><code>artifacts/</code> / <code>logs/</code> / <code>apks/</code> / <code>exports/</code> / <code>labels.json</code></td><td>视频分段、run 日志、安装包、打包导出、应用名映射</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <table>
+          <thead><tr><th>接口组</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td><code>/api/auth/*</code></td><td>登录、注销、当前用户、改密、账号管理</td></tr>
+            <tr><td><code>/api/test/bootstrap</code> / <code>projects</code> / <code>versions</code></td><td>页面初始化、项目与版本、版本拉取 / 追加 / 差异</td></tr>
+            <tr><td><code>/api/test/cases*</code></td><td>用例 CRUD、三级树、类型、导入模板与预览</td></tr>
+            <tr><td><code>/api/test/assignments*</code> / <code>tasks</code></td><td>分配预览 / 提交 / 复测、工位待办</td></tr>
+            <tr><td><code>/api/test/runs*</code></td><td>开工、结单、取消、录制事件、改包名</td></tr>
+            <tr><td><code>/api/test/bugs*</code> / <code>regressions</code></td><td>缺陷增改查、状态流转、回归分配与结果</td></tr>
+            <tr><td><code>/api/test/results*</code> / <code>stats/summary</code></td><td>结果筛选 / 历史 / 统计报表</td></tr>
+            <tr><td><code>/api/test/upload</code> / <code>video</code> / <code>log/*</code></td><td>视频分段上传、Range 点播、日志查看下载删除</td></tr>
+            <tr><td><code>/api/test/app/*</code></td><td>执行端 / 录制端版本检查、续传下载、失败上报</td></tr>
+            <tr><td><code>/api/devices</code> / <code>history</code> / <code>errors</code> / <code>csv</code></td><td>监控台设备、历史回放、错误聚合、CSV 导出</td></tr>
+            <tr><td><code>/ws?role=agent|viewer|recorder</code></td><td>采集上行、看板订阅、录制控制通道</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="limits">
+    <div class="sec-title emerald">
+      <span class="bar"></span>六、边界、取舍与已知限制
+      <small>明确不做什么，比模糊承诺更有用；所有「拿不到」都显示 N/A，不造数据</small>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <div class="card-header"><div class="card-dot rose"></div><h3>安全边界</h3></div>
+        <ul>
+          <li>面向<b>可信局域网</b>：共享 token / Bearer 会话，没有 TLS</li>
+          <li>账号密码用 PBKDF2-SHA256 存储；会话令牌库里只存 SHA-256</li>
+          <li>共享 token 兼容期只能访问旧域，缺陷 / 统计 / 回归 / 账号域直接拒绝</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-dot amber"></div><h3>采集边界</h3></div>
+        <ul>
+          <li>纯 adb 零侵入，不在设备上装 SDK；Android 11 盒子主通道已验证</li>
+          <li>Android 16+ 部分设备需 V2 设备端 daemon 才能拿真实呈现帧，<code>build_probes()</code> 已留插拔位</li>
+          <li>温度是 thermalservice 优选出的单点传感器，不代表 CPU 逐核结温</li>
+          <li>GPU 占用 / 频率、电流功耗尚未实现，拿不到就明确 N/A</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-dot cyan"></div><h3>数据保留</h3></div>
+        <ul>
+          <li>默认<b>不删除任何数据</b>：样本、错误、视频、日志都永久保留</li>
+          <li>只有显式传 <code>--keep-days</code> / <code>--artifact-days</code> / <code>--log-days</code> 才自动清理</li>
+          <li>容量预警线只提示，不删文件；给「先导出再手动删」的建议</li>
+          <li>清理按 run 整组进行，不会只删前几段留后几段</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-dot violet"></div><h3>录制与时间</h3></div>
+        <ul>
+          <li>录制是支架手机摄像头实拍「人 + 电视」，不叠加数字画面、不录设备内音频</li>
+          <li>视频按体积分段，不承诺固定 15 分钟一段；过期按 run 整组删除</li>
+          <li>时间同步只在握手时做一次 offset 校正，长跑时钟漂移需周期重校正</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout">
+      <b>一句话总结：</b>PerfBox 用「零依赖 + 单端口 + 零侵入」把采集成本压到最低，再用版本、工位、缺陷、回归这些约束把数据变成可交付的测试结论。它适合内网、真机、体感盒子这种「设备就在手边、但要反复跑、要留证据」的场景；不适合当作跨公网的 SaaS 平台。
+    </div>
+  </section>
+
+  <div class="footer">
+    本文基于 PerfBox 项目代码与 README / HANDOVER / protocol 整理 · 2026-12-01<br>
+    具体接口字段、状态枚举与迁移细节以 <code>protocol.md</code>、<code>server/storage.py</code>、<code>server/testapi.py</code> 为准
+  </div>
+
+</div>
+</body>
+</html>

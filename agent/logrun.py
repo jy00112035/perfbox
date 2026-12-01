@@ -26,6 +26,7 @@ Design points:
 """
 
 import gzip
+import heapq
 import os
 import queue
 import re
@@ -39,17 +40,25 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 LEVEL_RANK = {"V": 0, "D": 1, "I": 2, "W": 3, "E": 4, "F": 5, "A": 6}
-MIN_RANK = 3                      # 非目标进程只留 W 及以上；目标进程全级别保留
+# 系统侧 tag 放宽到 I（信息级）：卡顿/ANR/输入/合成链路的上下文多在 I；
+# 目标进程仍是全级别，其他无关进程照旧丢掉。
+MIN_RANK = 2
 LOOKBACK_SECONDS = 10.0           # 抓取起点回溯，避免漏掉 run 开始前后几秒
 DIAG_TIMEOUT = 12.0
-UPLOAD_ATTEMPTS = 10
-UPLOAD_BACKOFF = 30.0             # 30 s x 10 per spec
+UPLOAD_BACKOFF = 30.0             # 失败后首次等待
+UPLOAD_MAX_BACKOFF = 300.0        # 之后按指数退避，封顶 5 分钟，一直重试
 UPLOAD_TIMEOUT = 60.0
+RECONNECT_BACKOFF = 3.0           # adb 断线后重整 logcat 的间隔
 PID_POLL_SECONDS = 3.0
+PID_FAST_SECONDS = 1.0            # pid 还没解析到时加快轮询
 MISSING_PID_SECONDS = 20.0        # app_not_running report threshold
 MISSING_GIVEUP_SECONDS = 600.0    # still no process after 10 min: stop capture
 MAX_SEGMENTS = 99
+SNAPSHOT_SEG = 0                  # 0 号段：fail 结单时补采的全量 logcat 快照
+SNAPSHOT_TIMEOUT = 30.0
+SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
+SPOOL_RE = re.compile(r"^([0-9]{8}-[0-9]{6}-[0-9a-f]{4})-(\d{2})\.log\.gz$")
 
 # threadtime: `11-10 16:38:59.123  1234  1300 I ActivityManager: message`
 _LINE_TT_RE = re.compile(
@@ -74,9 +83,13 @@ def parse_line(line):
     return None
 
 # System tags kept even when their pid differs from the app's.
-_SYS_TAGS = {"ActivityManager", "AndroidRuntime", "DEBUG", "tombstoned",
-             "lowmemorykiller", "am_anr", "am_crash", "am_proc_died",
-             "am_kill", "am_wtf"}
+# Input / window / surface / binder are the usual root-cause carriers for
+# jank and ANR, so they are captured at I and above instead of W+.
+_SYS_TAGS = {"ActivityManager", "ActivityTaskManager", "AndroidRuntime",
+             "DEBUG", "tombstoned", "lowmemorykiller", "am_anr", "am_crash",
+             "am_proc_died", "am_kill", "am_wtf", "WindowManager",
+             "InputDispatcher", "InputReader", "SurfaceFlinger", "hwui",
+             "Binder", "lmkd", "StrictMode"}
 # 体感/引擎/音频链路：日志可能落在伴生进程或系统进程，按 tag 兜底保留。
 _ENGINE_TAGS = {"SdtGameCamera", "NnsdkYoloPose", "Unity", "Tuanjie",
                 "AudioFlinger", "AudioTrack", "MediaPlayer", "libEGL",
@@ -119,7 +132,7 @@ class RunLogCapture(threading.Thread):
 
     def __init__(self, run_id, pkg, adb, serial, spool_dir, upload_base,
                  token, segment_seconds, max_segment_bytes, send_event,
-                 mock=False):
+                 mock=False, upload_cb=None):
         super().__init__(daemon=True)
         self.run_id = run_id
         self.pkg = pkg
@@ -128,6 +141,7 @@ class RunLogCapture(threading.Thread):
         self.spool_dir = Path(spool_dir)
         self.upload_base = upload_base
         self.token = token
+        self.upload_cb = upload_cb   # 段关闭后交给 manager 的常驻上传队列
         self.segment_seconds = max(60.0, float(segment_seconds or 900))
         self.max_segment_bytes = max(1024 * 1024, int(max_segment_bytes or 50 * 1024 * 1024))
         self.send_event = send_event
@@ -135,10 +149,12 @@ class RunLogCapture(threading.Thread):
         self.header = []            # 段首注释行：设备/版本/抓取口径
         self.device_info = {}
         self.capture_window = ""
+        self.status = ""            # fail / pass / skip / blocked，来自 log_stop
 
         self.stop_event = threading.Event()
         self.discard_event = threading.Event()
         self.discard = False
+        self.stopping = False
         self.lock = threading.Lock()
 
         self.fh = None
@@ -151,13 +167,17 @@ class RunLogCapture(threading.Thread):
         self._stack_ok = False
 
         self.app_pids = set()
+        self.pid_wake = threading.Event()
         self.started_sent = False
         self.reported_missing = False
 
-        self.procs = []
+        self.streams = {}           # name -> {spec, proc, last_try}
+        self.gap_open = {}          # name -> (start_ts, start_text)
+        self.gaps = 0
+        self.gap_seconds = 0.0
+        self._last_supervise = 0.0
         self.q = queue.Queue()
-        self.upload_q = queue.Queue()
-        self.uploader = threading.Thread(target=self._upload_loop, daemon=True)
+        self.pending_items = []     # 结单确认 fail 后才交给上传队列
         self.closed_segments = 0
         self.total_lines = 0
         self.total_bytes = 0
@@ -166,9 +186,10 @@ class RunLogCapture(threading.Thread):
         self.last_error = ""
 
     # ---- public API --------------------------------------------------------
-    def finish(self, discard):
+    def finish(self, discard, status=""):
         """Ask the capture to stop; returns immediately (WS thread safe)."""
         self.discard = bool(discard)
+        self.status = str(status or "")
         if self.discard:
             self.discard_event.set()
             self._delete_local_group()
@@ -183,6 +204,7 @@ class RunLogCapture(threading.Thread):
             self.app_pids = set()
             self.reported_missing = False
             self.started_sent = False
+            self.pid_wake.set()
             if self.fh:
                 self._rotate_locked(force=True)
 
@@ -192,11 +214,10 @@ class RunLogCapture(threading.Thread):
 
     def stats(self):
         return {"run_id": self.run_id, "segments": self.closed_segments,
-                "uploaded": self.uploaded_segments, "errors": self.upload_errors}
+                "uploaded": self.uploaded_segments}
 
     # ---- lifecycle ---------------------------------------------------------
     def run(self):
-        self.uploader.start()
         try:
             if self.mock:
                 self._run_mock()
@@ -217,24 +238,13 @@ class RunLogCapture(threading.Thread):
             self._open_segment_locked()
         # 全缓冲区 + 全级别：目标包与伴生进程的 D/V 都要留，否则引擎与业务日志全被砍掉。
         # 整条命令作为字符串下发：-T 的时间戳带空格，拆成 argv 会被设备 shell 截断。
-        spec = "-b main -b system -b crash '*:V'"
-        window = ("-T '%s' " % start) if start else ""
-        main = self._spawn("main", "logcat -v threadtime " + window + spec)
-        if start and main is not None:
-            time.sleep(1.0)
-            if main.poll() not in (None, 0):
-                # 老盒子 logcat 不认 -T：退回不带起点，宁可带回历史也别不采
-                try:
-                    self.procs.remove(main)
-                except ValueError:
-                    pass
-                print("[runlog] %s logcat -T unsupported, fallback" % self.run_id)
-                self._spawn("main", "logcat -v threadtime " + spec)
-        self._spawn("events", "logcat -v threadtime -b events "
-                    "am_anr:V am_crash:V am_proc_died:V am_kill:V am_wtf:V "
-                    "am_low_memory:V am_proc_start:V '*:S'")
+        main_spec = "logcat -v threadtime " + (
+            ("-T '%s' " % start) if start else "") + self.MAIN_SPEC
+        # 先起 events 流（不需要 -T 校验），避免校验 main 的那 1 秒漏掉崩溃事件。
+        self._start_stream("events", "logcat -v threadtime " + self.EVENTS_SPEC)
+        self._start_stream("main", main_spec, validate=True)
         threading.Thread(target=self._pid_loop, daemon=True).start()
-        if not self.procs:
+        if not any(st.get("proc") for st in self.streams.values()):
             self._event({"kind": "failed", "reason": "logcat_unavailable"})
             with self.lock:
                 self._close_segment_locked()
@@ -246,21 +256,147 @@ class RunLogCapture(threading.Thread):
                 item = self.q.get(timeout=0.5)
             except queue.Empty:
                 self._maybe_rotate()
+                self._supervise()
                 continue
             if item is None:
                 continue
+            self._supervise()
             self._maybe_rotate()
             self._consume(item[0], item[1])
+        self.stopping = True
         self._kill_procs()
-        while True:  # drain what is already buffered before closing
+        self._drain_queue()
+        with self.lock:
+            self._close_gaps_locked("run 结束")
+            self._close_segment_locked()
+
+    MAIN_SPEC = "-b main -b system -b crash '*:V'"
+    EVENTS_SPEC = ("-b events am_anr:V am_crash:V am_proc_died:V am_kill:V "
+                   "am_wtf:V am_low_memory:V am_proc_start:V '*:S'")
+
+    def _start_stream(self, name, remote, validate=False):
+        """启动一条 logcat 流；旧盒子不认 -T 时退回不带起点。"""
+        proc = self._spawn(name, remote)
+        if proc is None:
+            return False
+        if validate and self.capture_window:
+            time.sleep(1.0)
+            if proc.poll() not in (None, 0):
+                # 老盒子 logcat 不认 -T：退回不带起点，宁可带回历史也别不采
+                self._kill_one(name)
+                fallback = "logcat -v threadtime " + self.MAIN_SPEC
+                print("[runlog] %s logcat -T unsupported, fallback" % self.run_id)
+                proc = self._spawn(name, fallback)
+                if proc is None:
+                    return False
+        self._close_gap(name)
+        return True
+
+    def _spawn(self, name, remote):
+        cmd = [self.adb, "-s", self.serial, "shell", remote]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            self.last_error = "logcat %s: %s" % (name, exc)
+            print("[runlog] %s %s unavailable: %s" % (self.run_id, name, exc))
+            return None
+        st = self.streams.setdefault(name, {})
+        st.update({"spec": remote, "proc": proc, "last_try": time.time()})
+
+        def pump(p=proc, stream=name):
+            try:
+                for raw in iter(p.stdout.readline, b""):
+                    self.q.put((stream, raw.decode("utf-8", "replace")))
+            except (OSError, ValueError):
+                pass
+            finally:
+                with self.lock:
+                    cur = self.streams.get(stream)
+                    if cur is not None and cur.get("proc") is p:
+                        cur["proc"] = None      # 标记断开，交给 _supervise 重连
+                self.q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        return proc
+
+    def _kill_one(self, name):
+        st = self.streams.get(name) or {}
+        proc = st.get("proc")
+        st["proc"] = None
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _kill_procs(self):
+        for name in list(self.streams):
+            self._kill_one(name)
+
+    def _supervise(self):
+        """每 0.5 s 检查各流是否还活着：断了就重拉，并在段里标出空档。"""
+        if self.stopping:
+            return
+        now = time.time()
+        if now - self._last_supervise < 0.5:
+            return
+        self._last_supervise = now
+        for name, st in list(self.streams.items()):
+            if st.get("proc") is not None:
+                continue
+            if name not in self.gap_open:
+                self.gap_open[name] = (now, _now_text(now))
+                self.gaps += 1
+                print("[runlog] %s %s stream lost, reconnecting"
+                      % (self.run_id, name))
+            if now - float(st.get("last_try") or 0) < RECONNECT_BACKOFF:
+                continue
+            spec = st.get("spec") or ""
+            if name == "main":
+                start = self._start_window()
+                spec = "logcat -v threadtime " + (
+                    ("-T '%s' " % start) if start else "") + self.MAIN_SPEC
+            if self._spawn(name, spec) is not None:
+                self._close_gap(name)
+
+    def _close_gap(self, name):
+        opened = self.gap_open.pop(name, None)
+        if not opened:
+            return
+        started, text = opened
+        seconds = max(0, int(time.time() - started))
+        self.gap_seconds += seconds
+        with self.lock:
+            if self.fh:
+                self._write_locked(
+                    "# GAP %s ~ %s 采集断档 %d 秒（%s 流重连，adb 断开期间无日志）"
+                    % (text, _now_text(time.time()), seconds, name))
+
+    def _close_gaps_locked(self, reason):
+        self._last_supervise = 0.0
+        for name in list(self.gap_open):
+            started, text = self.gap_open.pop(name)
+            seconds = max(0, int(time.time() - started))
+            self.gap_seconds += seconds
+            if self.fh:
+                self._write_locked(
+                    "# GAP %s ~ %s 采集断档 %d 秒（%s，%s 流未恢复）"
+                    % (text, _now_text(time.time()), seconds, reason, name))
+
+    def _drain_queue(self):
+        """停止后多等一会儿：adb 管道里可能还有崩溃尾巴没读出来。"""
+        idle_until = time.time() + 1.0
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
             try:
                 item = self.q.get(timeout=0.2)
             except queue.Empty:
-                break
+                if time.time() > idle_until:
+                    break
+                continue
+            idle_until = time.time() + 1.0
             if item is not None:
                 self._consume(item[0], item[1])
-        with self.lock:
-            self._close_segment_locked()
 
     def _run_mock(self):
         """Synthetic W/E lines so a dev server can exercise the upload path."""
@@ -279,72 +415,54 @@ class RunLogCapture(threading.Thread):
         with self.lock:
             self._close_segment_locked()
 
-    def _spawn(self, name, remote):
-        cmd = [self.adb, "-s", self.serial, "shell", remote]
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL)
-        except OSError as exc:
-            self.last_error = "logcat %s: %s" % (name, exc)
-            print("[runlog] %s %s unavailable: %s" % (self.run_id, name, exc))
-            return None
-        self.procs.append(proc)
-
-        def pump(p=proc):
-            try:
-                for raw in iter(p.stdout.readline, b""):
-                    self.q.put((name, raw.decode("utf-8", "replace")))
-            except (OSError, ValueError):
-                pass
-            finally:
-                self.q.put(None)
-        threading.Thread(target=pump, daemon=True).start()
-        return proc
-
-    def _kill_procs(self):
-        for proc in self.procs:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        self.procs = []
-
     # ---- pid / app_not_running --------------------------------------------
     def _pid_loop(self):
         missing_since = time.time()
-        while not self.stop_event.wait(PID_POLL_SECONDS):
+        while not self.stop_event.is_set():
             pkg = self.pkg
-            if not pkg:
-                continue
-            pids = self._pidof(pkg)
-            related = pids | self._pids_matching(COMPANION_PKGS)
-            if pids:
-                with self.lock:
-                    changed = bool(self.app_pids) and related != self.app_pids
-                    first = not self.started_sent
-                    self.app_pids = related
-                if changed:
+            if pkg:
+                pids = self._resolve_pids(pkg)
+                if pids:
                     with self.lock:
-                        if self.fh:
-                            self._rotate_locked(force=True)
-                if first and not self.started_sent:
-                    self.started_sent = True
-                    self._event({"kind": "started", "pkg": pkg,
-                                 "pid": min(pids)})
-                missing_since = time.time()
-                self.reported_missing = False
-            elif (time.time() - missing_since > MISSING_PID_SECONDS
-                  and not self.reported_missing):
-                self.reported_missing = True
-                self._event({"kind": "failed", "reason": "app_not_running"})
-                print("[runlog] %s app_not_running (%s)" % (self.run_id, pkg))
-            elif time.time() - missing_since > MISSING_GIVEUP_SECONDS:
-                # The server does not send log_stop for a failed run, so the
-                # capture must end itself instead of streaming forever.
-                print("[runlog] %s no process after %ds, stopping"
-                      % (self.run_id, int(MISSING_GIVEUP_SECONDS)))
-                self.stop_event.set()
-                return
+                        changed = bool(self.app_pids) and pids != self.app_pids
+                        first = not self.started_sent
+                        self.app_pids = pids
+                    if changed:
+                        with self.lock:
+                            if self.fh:
+                                self._rotate_locked(force=True)
+                    if first and not self.started_sent:
+                        self.started_sent = True
+                        self._event({"kind": "started", "pkg": pkg,
+                                     "pid": min(pids)})
+                    missing_since = time.time()
+                    self.reported_missing = False
+                elif (time.time() - missing_since > MISSING_PID_SECONDS
+                      and not self.reported_missing):
+                    self.reported_missing = True
+                    self._event({"kind": "failed", "reason": "app_not_running"})
+                    print("[runlog] %s app_not_running (%s)"
+                          % (self.run_id, pkg))
+                elif time.time() - missing_since > MISSING_GIVEUP_SECONDS:
+                    # The server does not send log_stop for a failed run, so the
+                    # capture must end itself instead of streaming forever.
+                    print("[runlog] %s no process after %ds, stopping"
+                          % (self.run_id, int(MISSING_GIVEUP_SECONDS)))
+                    self.stop_event.set()
+                    return
+            # 首查立即做；pid 还没解析到时 1 秒一轮，events 的 am_proc_start
+            # / am_proc_died 会立刻唤醒，避免重启后 3 秒内的 I/D 被过滤掉。
+            delay = PID_POLL_SECONDS if self.app_pids else PID_FAST_SECONDS
+            self.pid_wake.wait(delay)
+            self.pid_wake.clear()
+
+    def _resolve_pids(self, pkg):
+        """主包 + 伴生包的 pid。`ps` 的 NAME 会被截到 15 字符，pidof 兜底。"""
+        pkgs = [pkg] + [p for p in COMPANION_PKGS if p and p != pkg]
+        pids = self._pids_matching(tuple(pkgs))
+        out = self._shell("pidof " + " ".join(pkgs), timeout=6)
+        pids |= {int(p) for p in out.split() if p.isdigit()}
+        return pids
 
     def _pids_matching(self, prefixes):
         out = self._shell("ps -A -o PID,NAME", timeout=6)
@@ -357,18 +475,6 @@ class RunLogCapture(threading.Thread):
             if any(name == p or name.startswith(p + ":") for p in prefixes):
                 pids.add(int(parts[0]))
         return pids
-
-    def _pidof(self, pkg):
-        pids = self._pids_matching((pkg,))
-        if pids:
-            return pids
-        try:
-            done = subprocess.run(
-                [self.adb, "-s", self.serial, "shell", "pidof", pkg],
-                capture_output=True, text=True, timeout=6)
-        except (OSError, subprocess.SubprocessError):
-            return set()
-        return {int(p) for p in (done.stdout or "").split() if p.isdigit()}
 
     # ---- device info / capture window --------------------------------------
     def _shell(self, cmd, timeout=DIAG_TIMEOUT):
@@ -469,6 +575,9 @@ class RunLogCapture(threading.Thread):
             return
         level, tag, pid, msg = parsed
         if stream == "events":
+            if tag in ("am_proc_start", "am_proc_died") and self.pkg \
+                    and self.pkg in msg:
+                self.pid_wake.set()
             keep = tag in _EVENT_TAGS
         else:
             keep = self._keep(level, tag, pid, msg)
@@ -567,7 +676,7 @@ class RunLogCapture(threading.Thread):
             self.last_error = "spool rename: %s" % exc
             self._unlink(part)
             return
-        item = {"seg": self.seg_no, "pkg": self.seg_pkg,
+        item = {"run_id": self.run_id, "seg": self.seg_no, "pkg": self.seg_pkg,
                 "lines": self.seg_lines, "bytes": self.seg_bytes,
                 "started_at": _now_text(self.seg_start),
                 "ended_at": _now_text(time.time()),
@@ -575,7 +684,8 @@ class RunLogCapture(threading.Thread):
         self.closed_segments += 1
         self.total_lines += self.seg_lines
         self.total_bytes += self.seg_bytes
-        self.upload_q.put(item)
+        # 先留在本地：结单时只有 fail 才上传；pass/skip/blocked 直接删掉。
+        self.pending_items.append(item)
 
     def _unlink(self, path):
         if not path:
@@ -592,72 +702,58 @@ class RunLogCapture(threading.Thread):
         except OSError:
             pass
 
-    # ---- upload ------------------------------------------------------------
-    def _upload_loop(self):
-        while True:
-            item = self.upload_q.get()
-            if item is None:
-                return
-            if self.discard_event.is_set():
-                self._unlink(item["path"])
-                continue
-            error = self._upload_segment(item)
-            if error:
-                self.last_error = error
-                self.upload_errors += 1
-                print("[runlog] %s seg %d upload failed: %s"
-                      % (self.run_id, item["seg"], error))
-            else:
-                self.uploaded_segments += 1
-                self._event({"kind": "segment", "seg": item["seg"],
-                             "pkg": item["pkg"], "lines": item["lines"],
-                             "bytes": item["bytes"],
-                             "started_at": item["started_at"],
-                             "ended_at": item["ended_at"]})
-
-    def _upload_segment(self, item):
-        try:
-            body, boundary = build_multipart(
-                [("pkg", item["pkg"]), ("lines", item["lines"]),
-                 ("started_at", item["started_at"]),
-                 ("ended_at", item["ended_at"])],
-                item["path"])
-        except OSError as exc:
-            return str(exc)
-        url = "%s/api/test/log/upload?run=%s&seg=%d&token=%s" % (
-            self.upload_base, quote(self.run_id), item["seg"],
-            quote(self.token))
-        last = ""
-        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
-            if self.discard_event.is_set():
-                self._unlink(item["path"])
-                return ""
-            req = urllib.request.Request(
-                url, data=body, method="POST",
-                headers={"Content-Type":
-                         "multipart/form-data; boundary=%s" % boundary})
+    # ---- snapshot ----------------------------------------------------------
+    def _dump_logcat(self):
+        """全缓冲区 dump；老设备没有 -b all 时退回显式缓冲区。"""
+        for spec in ("logcat -d -v threadtime -b all",
+                     "logcat -d -v threadtime -b main -b system -b crash"):
             try:
-                with _NO_PROXY.open(req, timeout=UPLOAD_TIMEOUT) as resp:
-                    resp.read()
-                self._unlink(item["path"])
-                return ""
-            except urllib.error.HTTPError as exc:
-                detail = ""
-                try:
-                    detail = exc.read().decode("utf-8", "replace")[:120]
-                except OSError:
-                    pass
-                last = "HTTP %s %s" % (exc.code, detail)
-                if 400 <= exc.code < 500:
-                    # already uploaded / discarded / too large: retrying cannot help
-                    self._unlink(item["path"])
-                    return last
-            except (urllib.error.URLError, OSError, ValueError) as exc:
-                last = str(exc)
-            if attempt < UPLOAD_ATTEMPTS and self.discard_event.wait(UPLOAD_BACKOFF):
-                self._unlink(item["path"])
-                return ""
-        return last
+                done = subprocess.run(
+                    [self.adb, "-s", self.serial, "shell", spec],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=SNAPSHOT_TIMEOUT)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if done.stdout:
+                return done.stdout
+        return b""
+
+    def _collect_snapshot(self):
+        """fail 结单时补一份全量 logcat 快照（seg 0），作为兜底证据。"""
+        blob = self._dump_logcat()
+        if not blob:
+            return
+        name = "%s-%02d.log.gz" % (self.run_id, SNAPSHOT_SEG)
+        part = self.spool_dir / (name + ".part")
+        final = self.spool_dir / name
+        head = "\n".join(self.header + [
+            "# 全量快照：fail 结单时 logcat -d（全部进程、全部级别）",
+            "# 与分段日志互为兜底；时间均为设备本地时间"]) + "\n"
+        lines = 0
+        written = 0
+        try:
+            with gzip.open(str(part), "wb", compresslevel=6) as fh:
+                data = head.encode("utf-8", "replace")
+                fh.write(data)
+                written = len(data)
+                for raw in blob.splitlines(keepends=True):
+                    if written + len(raw) > SNAPSHOT_MAX_BYTES:
+                        break
+                    fh.write(raw)
+                    written += len(raw)
+                    lines += 1
+            os.replace(str(part), str(final))
+        except OSError as exc:
+            self.last_error = "snapshot: %s" % exc
+            self._unlink(part)
+            return
+        self.pending_items.append(
+            {"run_id": self.run_id, "seg": SNAPSHOT_SEG,
+             "pkg": self.seg_pkg or self.pkg, "lines": lines, "bytes": written,
+             "started_at": _now_text(time.time()),
+             "ended_at": _now_text(time.time()),
+             "path": final, "snapshot": True})
+        print("[runlog] %s snapshot %d bytes" % (self.run_id, written))
 
     # ---- events ------------------------------------------------------------
     def _event(self, payload):
@@ -673,25 +769,39 @@ class RunLogCapture(threading.Thread):
 
     def _finalize(self):
         with self.lock:
+            self._close_gaps_locked("run 结束")
             self._close_segment_locked()
-        if not self.discard:
-            try:
-                self._collect_diag()
-            except Exception as exc:  # noqa: BLE001 - 诊断段失败不影响主日志
-                self.last_error = "diag: %s" % exc
-        self.upload_q.put(None)
-        deadline = time.time() + 300
-        while self.uploader.is_alive() and time.time() < deadline:
-            self.uploader.join(timeout=1)
-        if self.discard:
+        # 只有 fail 结单才保留并上传；状态未知（如 agent 被关掉）也不留。
+        keep = (not self.discard) and self.status == "fail"
+        if not keep:
+            self._delete_local_group()
+            self.pending_items = []
+            print("[runlog] %s status=%s, local logs dropped"
+                  % (self.run_id, self.status or "-"))
             return
-        error = self.last_error[:120] if self.upload_errors else ""
+        try:
+            self._collect_diag()
+        except Exception as exc:  # noqa: BLE001 - 诊断段失败不影响主日志
+            self.last_error = "diag: %s" % exc
+        try:
+            self._collect_snapshot()
+        except Exception as exc:  # noqa: BLE001 - 快照失败不影响分段日志
+            self.last_error = "snapshot: %s" % exc
+        items, self.pending_items = self.pending_items, []
+        for item in items:
+            try:
+                if self.upload_cb:
+                    self.upload_cb(item)
+            except Exception:  # noqa: BLE001
+                pass
+        error = self.last_error[:120]
         self._event({"kind": "stopped", "seg_total": self.closed_segments,
                      "lines": self.total_lines, "bytes": self.total_bytes,
+                     "gaps": self.gaps, "gap_seconds": int(self.gap_seconds),
                      "error": error})
-        print("[runlog] %s stopped seg=%d uploaded=%d lines=%d%s"
-              % (self.run_id, self.closed_segments, self.uploaded_segments,
-                 self.total_lines, (" error=" + error) if error else ""))
+        print("[runlog] %s stopped seg=%d lines=%d gaps=%d%s"
+              % (self.run_id, self.closed_segments, self.total_lines,
+                 self.gaps, (" error=" + error) if error else ""))
 
 
 class RunLogManager:
@@ -711,6 +821,49 @@ class RunLogManager:
         self.upload_base = ("http://%s:%d" % (u.hostname, u.port or 8765)
                             if u.hostname else "")
         self.token = parse_qs(u.query).get("token", [""])[0]
+        # 常驻上传队列：失败一直重试；agent 重启后先扫 spool 补传。
+        self.upload_q = queue.Queue()
+        self.upload_stop = threading.Event()
+        self.discarded_runs = set()
+        self.remaining = 0
+        self.remaining_lock = threading.Lock()
+        self.uploader = threading.Thread(target=self._upload_loop, daemon=True)
+        self.uploader.start()
+        self._resume_spooled()
+
+    def _resume_spooled(self):
+        """把上次没传完的分段重新排队；服务端已丢弃/已存在的段会被 409 拒收。"""
+        try:
+            files = sorted(self.spool_dir.glob("*.log.gz"))
+        except OSError:
+            return
+        resumed = 0
+        for path in files:
+            m = SPOOL_RE.match(path.name)
+            if not m:
+                continue
+            self._enqueue({"run_id": m.group(1), "seg": int(m.group(2)),
+                           "pkg": "", "lines": 0, "bytes": 0,
+                           "started_at": "", "ended_at": "",
+                           "path": path, "resumed": True})
+            resumed += 1
+        if resumed:
+            print("[runlog] resume %d spooled segment(s) from %s"
+                  % (resumed, self.spool_dir))
+
+    def _enqueue(self, item):
+        run_id = str(item.get("run_id") or "")
+        if not self.upload_base or not RUN_RE.match(run_id):
+            return
+        if run_id in self.discarded_runs:
+            try:
+                Path(item["path"]).unlink()
+            except OSError:
+                pass
+            return
+        with self.remaining_lock:
+            self.remaining += 1
+        self.upload_q.put(item)
 
     def start(self, msg):
         run_id = str(msg.get("run_id") or "")
@@ -739,17 +892,22 @@ class RunLogManager:
             max_bytes = 50 * 1024 * 1024
         cap = RunLogCapture(run_id, pkg, self.adb, self.serial, self.spool_dir,
                             self.upload_base, self.token, segment_seconds,
-                            max_bytes, self.send_event, mock=self.mock)
+                            max_bytes, self.send_event, mock=self.mock,
+                            upload_cb=self._enqueue)
         with self.lock:
             self.captures[run_id] = cap
         cap.start()
 
-    def stop(self, run_id, discard):
+    def stop(self, run_id, discard, status=""):
+        run_id = str(run_id or "")
         with self.lock:
-            cap = self.captures.pop(str(run_id or ""), None)
+            cap = self.captures.pop(run_id, None)
+        if discard:
+            self.discarded_runs.add(run_id)
         if cap:
-            cap.finish(discard)
-            print("[runlog] %s stop discard=%s" % (run_id, bool(discard)))
+            cap.finish(discard, status)
+            print("[runlog] %s stop discard=%s status=%s"
+                  % (run_id, bool(discard), status or "-"))
 
     def set_pkg(self, pkg):
         self.pkg = str(pkg or "")
@@ -763,15 +921,120 @@ class RunLogManager:
             caps = list(self.captures.values())
             self.captures.clear()
         for cap in caps:
-            cap.finish(discard=False)
+            cap.finish(discard=False, status=cap.status)
         for cap in caps:
             cap.join(timeout=15)
+        # 给队列一点时间把已排队的段传完；传不完的文件留在本地，下次启动补传。
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            with self.remaining_lock:
+                if self.remaining <= 0:
+                    break
+            time.sleep(0.2)
+        self.upload_stop.set()
+        self.upload_q.put(None)
+        self.uploader.join(timeout=5)
+
+    # ---- upload loop -------------------------------------------------------
+    def _upload_one(self, item):
+        """单次尝试；返回 (是否终结, 错误文本)。"""
+        path = Path(item.get("path") or "")
+        if not path.is_file():
+            return True, ""
+        try:
+            body, boundary = build_multipart(
+                [("pkg", item.get("pkg") or ""),
+                 ("lines", item.get("lines") or 0),
+                 ("started_at", item.get("started_at") or ""),
+                 ("ended_at", item.get("ended_at") or "")], path)
+        except OSError as exc:
+            return True, str(exc)
+        url = "%s/api/test/log/upload?run=%s&seg=%d&token=%s" % (
+            self.upload_base, quote(item["run_id"]), int(item["seg"]),
+            quote(self.token))
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type":
+                     "multipart/form-data; boundary=%s" % boundary})
+        try:
+            with _NO_PROXY.open(req, timeout=UPLOAD_TIMEOUT) as resp:
+                resp.read()
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return True, ""
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:120]
+            except OSError:
+                pass
+            error = "HTTP %s %s" % (exc.code, detail)
+            if exc.code in (401, 403):
+                return False, error        # 鉴权恢复后还能再传
+            if 400 <= exc.code < 500:
+                # 已存在 / 已丢弃 / 太大：重试没有意义
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                return True, error
+            return False, error
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            return False, str(exc)
+
+    def _upload_loop(self):
+        pending = []       # heap: (due, seq, item)
+        seq = 0
+        while True:
+            if self.upload_stop.is_set() and not pending:
+                return
+            now = time.time()
+            if pending and pending[0][0] <= now:
+                _, _, item = heapq.heappop(pending)
+                if item["run_id"] in self.discarded_runs:
+                    try:
+                        Path(item["path"]).unlink()
+                    except OSError:
+                        pass
+                    final, error = True, ""
+                else:
+                    final, error = self._upload_one(item)
+                if final:
+                    with self.remaining_lock:
+                        self.remaining = max(0, self.remaining - 1)
+                    if error:
+                        print("[runlog] %s seg %s uploaded/final: %s"
+                              % (item["run_id"], item["seg"], error))
+                    continue
+                attempts = int(item.get("attempts") or 0) + 1
+                item["attempts"] = attempts
+                delay = min(UPLOAD_BACKOFF * (2 ** min(attempts - 1, 4)),
+                            UPLOAD_MAX_BACKOFF)
+                if attempts in (1, 5) or attempts % 20 == 0:
+                    print("[runlog] %s seg %s upload failed (%s), retry in %ds"
+                          % (item["run_id"], item["seg"], error, int(delay)))
+                heapq.heappush(pending, (now + delay, seq, item))
+                seq += 1
+                continue
+            wait = 0.5 if not pending else min(0.5, max(0.05,
+                                                      pending[0][0] - now))
+            try:
+                item = self.upload_q.get(timeout=wait)
+            except queue.Empty:
+                continue
+            if item is None:
+                if not pending:
+                    return
+                continue
+            heapq.heappush(pending, (time.time(), seq, item))
+            seq += 1
 
     def stats(self):
         with self.lock:
             caps = list(self.captures.values())
-        return ", ".join("%s(seg=%d up=%d)" % (c.run_id, c.closed_segments,
-                                               c.uploaded_segments)
+        return ", ".join("%s(seg=%d)" % (c.run_id, c.closed_segments)
                          for c in caps)
 
     def _report(self, run_id, kind, **fields):

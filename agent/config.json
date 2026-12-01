@@ -1,5 +1,5 @@
 {
-  "server": "ws://127.0.0.1:8765/ws?role=agent&token=perfbox",
+  "server": "ws://192.168.31.109:8765/ws?role=agent&token=65a497ca907364066c64e62b34efe148adea9ce78652aa00",
   "agent_id": "",
   "adb_path": "adb",
   "adb_connect": "",

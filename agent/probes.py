@@ -7,12 +7,14 @@ Each probe has its own long-lived adb shell and its own cadence; the reporter
 aligns whatever is currently known onto a 1 s grid.
 """
 
+import heapq
 import math
 import random
 import re
 import sys
 import threading
 import time
+from array import array
 from collections import deque
 
 from adb_shell import AdbShell, AdbShellError
@@ -28,6 +30,34 @@ METRIC_KEYS = [
     "sys_total_ram_mb", "sys_free_ram_mb", "sys_used_ram_mb", "sys_lost_ram_mb",
     "zram_used_mb", "psi_some_avg10", "psi_full_avg10",
 ]
+
+# Session-level frame-interval accumulation for 1% Low / P99. Long stalls must
+# survive here even though the per-second window metrics discard >500 ms gaps.
+ACC_MAX_MS = 60000.0
+
+
+def frame_stats(intervals):
+    """Tail stats from frame intervals (ms), PerfDog-style.
+
+    p99_frame_ms: 99th percentile, nearest-rank.
+    low1_fps: frame rate of the slowest 1% of frames taken together, i.e.
+              k frames / their summed duration (harmonic mean of those frame
+              rates), not the reciprocal of the average frame time.
+    """
+    n = len(intervals)
+    if n <= 0:
+        return None, None, 0, 0
+    slow_k = max(1, int(math.ceil(n * 0.01)))
+    p99_rank = max(1, int(math.ceil(n * 0.99)))
+    from_top = n - p99_rank + 1
+    take = max(slow_k, from_top)
+    # nlargest keeps this O(n log k) instead of a full sort of a long session.
+    top = heapq.nlargest(min(n, take), intervals)
+    slow = top[:slow_k]
+    total_ms = sum(slow)
+    low1 = round(1000.0 * len(slow) / total_ms, 1) if total_ms > 0 else None
+    p99 = round(top[from_top - 1], 1)
+    return p99, low1, n, slow_k
 
 
 def _mb(kb):
@@ -143,6 +173,13 @@ class FrameProbe(Probe):
         self.buckets = deque()
         self.frame_window = deque()   # (local monotonic, device frame ts in ns)
         self.source = "surfaceflinger"
+        # Per-session, per-package frame intervals for 1% Low / P99. Kept out
+        # of the 1.25 s window so long hangs are not clipped.
+        self.acc_lock = threading.Lock()
+        self.acc_active = False
+        self.acc = {}                 # pkg -> array('f') of intervals (ms)
+        self.acc_sf_prev = None
+        self.acc_prev_pkg = ""
 
     # Container/helper layers are listed by SurfaceFlinger but have no frame
     # history (--latency returns all-zero rows for them).
@@ -252,7 +289,7 @@ class FrameProbe(Probe):
         intervals = []
         prev = self.gfx_last_vsync
         for _, vsync in new:
-            if prev and 0 < vsync - prev < 500000000:
+            if prev and 0 < vsync - prev < ACC_MAX_MS * 1e6:
                 intervals.append((vsync - prev) / 1e6)
             prev = vsync
         if new:
@@ -277,6 +314,11 @@ class FrameProbe(Probe):
             self.no_frame_ticks = 0
             self.buckets.clear()
             self.frame_window.clear()
+            # A new layer/package has a different timestamp domain; never let
+            # the session accumulator bridge the gap with a bogus interval.
+            with self.acc_lock:
+                self.acc_sf_prev = None
+                self.acc_prev_pkg = ""
             self.clear_values()
             if self.layer:
                 try:
@@ -336,6 +378,7 @@ class FrameProbe(Probe):
         formula under-counted the denominator by one sampling period and
         reported ~79 fps for a game actually running at ~55 fps.
         """
+        self._acc_frames(frames)
         w = self.frame_window
         for ts in frames:
             w.append((now, ts))
@@ -353,6 +396,7 @@ class FrameProbe(Probe):
         self._write(intervals, span, fps)
 
     def _emit_gfx(self, count, intervals, now):
+        self._acc_gfx(intervals)
         self.buckets.append((now, count, intervals))
         cutoff = now - 1.25
         while self.buckets and self.buckets[0][0] < cutoff:
@@ -387,6 +431,83 @@ class FrameProbe(Probe):
         self.snap.set("jank", round(jank, 1))
         self.snap.set("frame_p95_ms", round(p95, 1) if p95 else None)
         self.snap.set("frame_max_ms", round(fmax, 1) if fmax else None)
+
+    # ---- per-session tail stats (1% Low / P99) -----------------------------
+    def begin_session(self, session_id=""):
+        """Reset the per-package frame-interval histograms for a new session."""
+        with self.acc_lock:
+            self.acc_active = True
+            self.acc = {}
+            self.acc_sf_prev = None
+            self.acc_prev_pkg = ""
+
+    def end_session(self):
+        """Flush session tail stats, split per package seen during the run."""
+        with self.acc_lock:
+            self.acc_active = False
+            buckets = [(pkg, buf) for pkg, buf in self.acc.items() if len(buf)]
+            self.acc = {}
+            self.acc_sf_prev = None
+            self.acc_prev_pkg = ""
+        items = []
+        for pkg, buf in buckets:
+            p99, low1, n, slow = frame_stats(buf)
+            if n:
+                items.append({"pkg": pkg, "p99_frame_ms": p99,
+                              "low1_fps": low1, "frame_count": n,
+                              "slow_frame_count": slow})
+        items.sort(key=lambda it: it["frame_count"], reverse=True)
+        return items
+
+    def _acc_buf(self, pkg):
+        # caller holds acc_lock
+        buf = self.acc.get(pkg)
+        if buf is None:
+            buf = array("f")
+            self.acc[pkg] = buf
+        return buf
+
+    def _acc_frames(self, frames):
+        if not frames or not self.acc_active:
+            return
+        with self.acc_lock:
+            if not self.acc_active:
+                return
+            pkg = self.pkg
+            if not pkg:
+                return
+            if pkg != self.acc_prev_pkg:
+                # Package switch: the previous package's last timestamp is not
+                # a valid predecessor for this one, so drop that pair instead
+                # of charging the gap to the new app.
+                self.acc_prev_pkg = pkg
+                self.acc_sf_prev = None
+            buf = self._acc_buf(pkg)
+            prev = self.acc_sf_prev
+            for ts in frames:
+                if prev is not None:
+                    ms = (ts - prev) / 1e6
+                    if 0 < ms < ACC_MAX_MS:
+                        buf.append(ms)
+                prev = ts
+            self.acc_sf_prev = prev
+
+    def _acc_gfx(self, intervals):
+        if not intervals or not self.acc_active:
+            return
+        with self.acc_lock:
+            if not self.acc_active:
+                return
+            pkg = self.pkg
+            if not pkg:
+                return
+            buf = self._acc_buf(pkg)
+            for ms in intervals:
+                if 0 < ms < ACC_MAX_MS:
+                    buf.append(ms)
+            # gfxinfo and SurfaceFlinger use different clocks; the next SF
+            # batch must not be paired with an old gfxinfo timestamp.
+            self.acc_sf_prev = None
 
 
 class CpuProbe(Probe):
@@ -717,9 +838,22 @@ class MockProbe(threading.Thread):
         self.snap = snap
         self.hz = max(0.2, float(hz))
         self.stop_event = threading.Event()
+        self._pkg = ""
+        self._stats_active = False
 
     def set_pkg(self, pkg):
-        pass
+        self._pkg = pkg
+
+    def begin_session(self, session_id=""):
+        self._stats_active = True
+
+    def end_session(self):
+        if not self._stats_active:
+            return []
+        self._stats_active = False
+        return [{"pkg": self._pkg or "mock", "p99_frame_ms": 16.9,
+                 "low1_fps": 47.5, "frame_count": 600,
+                 "slow_frame_count": 6}]
 
     def run(self):
         t0 = time.monotonic()

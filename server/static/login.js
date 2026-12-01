@@ -12,11 +12,18 @@
     try {
       const u = new URL(raw, location.origin);
       if (u.origin !== location.origin) return "/test.html";
-      if (u.pathname.indexOf("/test.html") !== 0) return "/test.html";
+      const okPage = u.pathname === "/" || u.pathname === "/index.html"
+        || u.pathname.indexOf("/test.html") === 0;
+      if (!okPage) return "/test.html";
       return u.pathname + u.search + u.hash;
     } catch (e) {
       return "/test.html";
     }
+  }
+
+  function csrfToken() {
+    const m = document.cookie.match(/(?:^|;\s*)perfbox_csrf=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "";
   }
 
   function show(panel) {
@@ -30,10 +37,12 @@
     el.classList.toggle("ok", !!ok);
   }
 
-  async function post(url, body, token) {
+  async function post(url, body) {
     const headers = { "Content-Type": "application/json" };
-    if (token) headers.Authorization = "Bearer " + token;
+    const csrf = csrfToken();
+    if (csrf) headers["X-CSRF-Token"] = csrf;
     const resp = await fetch(url, { method: "POST", headers: headers,
+                                    credentials: "same-origin",
                                     body: JSON.stringify(body || {}) });
     let data = {};
     try { data = await resp.json(); } catch (e) { data = {}; }
@@ -47,8 +56,9 @@
   }
 
   function storeSession(data) {
+    // The session itself lives in an HttpOnly cookie; only non-sensitive UI
+    // hints are kept here so the page can paint before /api/auth/me answers.
     const payload = {
-      token: data.token || "",
       person: data.person || null,
       role: data.role || (data.person && data.person.role) || "tester",
       must_change_password: !!data.must_change_password,
@@ -57,11 +67,6 @@
     };
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(payload));
     return payload;
-  }
-
-  function readSession() {
-    try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null"); }
-    catch (e) { return null; }
   }
 
   let pendingLogin = null; // kept to change the initial password right away
@@ -106,40 +111,35 @@
       message("change-msg", "两次输入的新密码不一致");
       return;
     }
-    const current = readSession();
-    if (!current || !current.token) {
-      show("login");
-      message("login-msg", "登录状态已失效，请重新登录");
-      return;
-    }
     button.disabled = true;
     try {
       const data = await post("/api/auth/password", {
         old_password: (pendingLogin && pendingLogin.oldPassword) || "",
         new_password: next,
-      }, current.token);
+      });
       storeSession(data);
       message("change-msg", "密码已更新，正在进入…", true);
       location.replace(NEXT);
     } catch (err) {
-      message("change-msg", err.message || "修改密码失败");
+      if (err.status === 401) {
+        show("login");
+        message("login-msg", "登录状态已失效，请重新登录");
+      } else {
+        message("change-msg", err.message || "修改密码失败");
+      }
     } finally {
       button.disabled = false;
     }
   });
 
-  // Already logged in? Skip the form. Expired tokens fall back to the form.
+  // Already logged in (HttpOnly cookie)? Skip the form. A stale cookie falls
+  // back to the form because /api/auth/me answers 401.
   (async function boot() {
-    const current = readSession();
-    if (!current || !current.token) {
-      $("login-username").focus();
-      return;
-    }
     try {
-      const resp = await fetch("/api/auth/me", {
-        headers: { Authorization: "Bearer " + current.token } });
+      const resp = await fetch("/api/auth/me", { credentials: "same-origin" });
       if (!resp.ok) throw new Error("expired");
       const me = await resp.json();
+      storeSession(me);
       if (me.must_change_password) {
         show("change");
         $("change-new").focus();

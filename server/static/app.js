@@ -1,7 +1,31 @@
 (function () {
   "use strict";
 
-  const TOKEN = new URLSearchParams(location.search).get("token") || "perfbox";
+  const TOKEN = new URLSearchParams(location.search).get("token") || "";
+  function authSuffix() {
+    return TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "";
+  }
+  function authQuery() {
+    return TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "";
+  }
+  function ensureLogin() {
+    // With no legacy token the dashboard relies on the HttpOnly session cookie.
+    if (TOKEN) return Promise.resolve();
+    return fetch("/api/auth/me", { credentials: "same-origin" }).then((r) => {
+      if (r.status === 401) {
+        location.replace("/login.html?next=" + encodeURIComponent("/"));
+      }
+    }).catch(() => {});
+  }
+  function getJson(path) {
+    return fetch(path + (path.includes("?") ? authSuffix() : authQuery()),
+                 { credentials: "same-origin" }).then((r) => {
+      if (r.status === 401 && !TOKEN) {
+        location.replace("/login.html?next=" + encodeURIComponent("/"));
+      }
+      return r.json();
+    });
+  }
   const $ = (id) => document.getElementById(id);
 
   const CONFIG = {
@@ -1185,8 +1209,9 @@
     return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
   }
 
-  // 录像接口同样校验 token，<video> 不会自动带页面参数，必须显式拼接
+  // 录像接口同样校验身份；旧 ?token= 链接仍显式拼接，cookie 会话则自动带上
   function mediaUrl(url) {
+    if (!TOKEN) return url;
     return url + (url.indexOf("?") >= 0 ? "&" : "?") +
       "token=" + encodeURIComponent(TOKEN);
   }
@@ -1202,8 +1227,7 @@
   // 旧版服务端不在 WebSocket 的 history 消息里带 video 时，单独查一次接口
   function fetchVideoInfo(sid) {
     if (!sid) return;
-    fetch("/api/history?session=" + encodeURIComponent(sid))
-      .then((r) => r.json())
+    getJson("/api/history?session=" + encodeURIComponent(sid))
       .then((data) => {
         if (!state.replay || state.session !== sid) return;
         loadVideoInfo(sid, data && data.video);
@@ -1801,7 +1825,7 @@
 
   function connect() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const url = proto + "//" + location.host + "/ws?role=viewer&token=" + encodeURIComponent(TOKEN);
+    const url = proto + "//" + location.host + "/ws?role=viewer" + authSuffix();
     const ws = new WebSocket(url);
     state.ws = ws;
     ws.onopen = () => {
@@ -1841,7 +1865,7 @@
   }
 
   function loadSessions() {
-    fetch("/api/sessions").then((r) => r.json()).then((data) => {
+    getJson("/api/sessions").then((data) => {
       const sel = $("sessions");
       const current = sel.value;
       sel.innerHTML = '<option value="">实时数据</option>';
@@ -1870,11 +1894,11 @@
   };
   $("btn-csv").onclick = () => {
     const sid = state.session || "";
-    window.open("/api/csv?session=" + encodeURIComponent(sid), "_blank");
+    window.open("/api/csv?session=" + encodeURIComponent(sid) + authSuffix(), "_blank");
   };
   // 回放页只做展示：唯一出口是回到测试结果页（回放通常是从那里新标签打开的）
   $("btn-back-results").onclick = () => {
-    location.href = "/test.html?token=" + encodeURIComponent(TOKEN) + "#results";
+    location.href = "/test.html" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "") + "#results";
   };
 
   // 录像控制：播放/暂停、±0.1 秒对齐微调、进度条拖动
@@ -1931,7 +1955,7 @@
   }
 
   setTab(location.hash === "#errors" ? "errors" : "perf", false);
-  const sysBase = "/test.html?token=" + encodeURIComponent(TOKEN);
+  const sysBase = "/test.html" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
   $("nav-home").href = sysBase;
   $("nav-tests").href = sysBase + "#cases";
   $("nav-assign").href = sysBase + "#assign";
@@ -1939,6 +1963,8 @@
   $("nav-stations").href = sysBase + "#stations";
   refreshStatus();
   renderDevices();
-  loadSessions();
-  connect();
+  ensureLogin().finally(() => {
+    loadSessions();
+    connect();
+  });
 })();

@@ -84,6 +84,11 @@ def api(method, path, body=None, headers=None, raw=None, timeout=10):
         return exc.code, dict(exc.headers), exc.read()
 
 
+def legacy_url(path):
+    """Dashboard/agent endpoints now also require the shared token."""
+    return BASE + path + ("&" if "?" in path else "?") + "token=" + TOKEN
+
+
 def multipart(field, filename, blob, boundary):
     return b"".join([
         ("--%s\r\n" % boundary).encode(),
@@ -108,7 +113,7 @@ def wait_health(timeout=10):
     end = time.time() + timeout
     while time.time() < end:
         try:
-            with urllib.request.urlopen(BASE + "/api/health", timeout=1) as resp:
+            with urllib.request.urlopen(legacy_url("/api/health"), timeout=1) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -320,19 +325,19 @@ def main():
         acked_spool_empty = not spool.exists() or not spool.read_text(encoding="utf-8").strip()
         check("spool drained by server ack", acked_spool_empty)
 
-        with urllib.request.urlopen(BASE + "/api/sessions", timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/sessions"), timeout=3) as resp:
             sessions = json.load(resp)["sessions"]
         check("session persisted", len(sessions) >= 1 and sessions[0]["n"] >= 5,
               "rows=%s" % (sessions[0]["n"] if sessions else 0))
 
-        with urllib.request.urlopen(BASE + "/api/csv?session=" + sessions[0]["id"], timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/csv?session=" + sessions[0]["id"]), timeout=3) as resp:
             csv_text = resp.read().decode("utf-8-sig")
         rows = [l for l in csv_text.strip().splitlines() if l]
         check("csv export", len(rows) >= 6 and rows[0].startswith("time,ts_ms")
               and "psi_full_avg10" in rows[0] and "java_heap_mb" in rows[0],
               "%d lines" % len(rows))
 
-        with urllib.request.urlopen(BASE + "/api/errors?session=" + sessions[0]["id"],
+        with urllib.request.urlopen(legacy_url("/api/errors?session=" + sessions[0]["id"]),
                                     timeout=3) as resp:
             errdata = json.load(resp)
         check("error summary clusters by fingerprint",
@@ -345,11 +350,11 @@ def main():
               any(str(s.get("fingerprint", "")).startswith("exc:")
                   for s in errdata.get("summary", [])))
 
-        with urllib.request.urlopen(BASE + "/api/version", timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/version"), timeout=3) as resp:
             ver = json.load(resp)
         check("update version endpoint", len(str(ver.get("hash") or "")) == 12,
               str(ver))
-        with urllib.request.urlopen(BASE + "/api/update", timeout=10) as resp:
+        with urllib.request.urlopen(legacy_url("/api/update"), timeout=10) as resp:
             zipdata = resp.read()
         znames = zipfile.ZipFile(io.BytesIO(zipdata)).namelist()
         check("update payload carries agent code",
@@ -876,7 +881,7 @@ def main():
               (len(ua_before_ids), ua_after.get("total"),
                ua_tree.get("total"), ua_types.get("total"), cid in ua_ids))
 
-        with urllib.request.urlopen(BASE + "/api/devices", timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/devices"), timeout=3) as resp:
             dev0 = json.load(resp)["devices"][0]["device"]
         st, _, body = api("POST", "/api/test/stations", {"name": "自测工位-" + tag, "device": dev0})
         station = json.loads(body)
@@ -913,9 +918,14 @@ def main():
         # Let the mock agent feed samples into the session opened by the run.
         time.sleep(3.0)
 
-        st_res, _, body_res = api("POST", "/api/test/runs/%s/result" % rid, {"status": "pass"})
-        st_dup, _, body_dup = api("POST", "/api/test/runs/%s/result" % rid, {"status": "pass"})
-        st_bad, _, body_bad = api("POST", "/api/test/runs/%s/result" % rid, {"status": "fail"})
+        # 录像/日志只对 fail 保留：这条基础 run 用 fail 结单，后续录像用例才有意义。
+        rid_bugs = [{"title": "基础录像用例缺陷", "severity": "major",
+                     "description": "录像上传链路自测"}]
+        st_res, _, body_res = api("POST", "/api/test/runs/%s/result" % rid,
+                                  {"status": "fail", "bugs": rid_bugs})
+        st_dup, _, body_dup = api("POST", "/api/test/runs/%s/result" % rid,
+                                  {"status": "fail", "bugs": rid_bugs})
+        st_bad, _, body_bad = api("POST", "/api/test/runs/%s/result" % rid, {"status": "pass"})
         check("test result idempotent",
               st_res == 200 and json.loads(body_res).get("expect_video") is True
               and json.loads(body_res).get("recorder_online") is False
@@ -1010,6 +1020,41 @@ def main():
               "status=%s samples=%s" %
               (st_hist, len(hist.get("samples") or [])))
 
+        # pass 不留录像：采集期可以传，结单后整组删除，迟到上传直接拒收。
+        # 单独建用例，避免污染后面「每用例每人只取最新」的断言。
+        _, _, pv_case_body = api("POST", "/api/test/cases", {
+            "suite": "录像保留自测", "title": "pass 不留录像 " + tag,
+            "steps": ["录一段"], "expected": "不保留", "priority": 1})
+        pv_cid = json.loads(pv_case_body or "{}").get("id")
+        conn = sqlite3.connect(str(db))
+        try:
+            pv_pid = conn.execute(
+                "INSERT INTO persons(name,code,active,created_at) VALUES(?,?,1,?)",
+                ("录像保留自测人 " + tag, "", time.time())).lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+        st_pr, _, body_pr = api("POST", "/api/test/runs", {
+            "case_id": pv_cid, "person_id": pv_pid, "station_id": sid})
+        prid = json.loads(body_pr or "{}").get("run_id")
+        st_prup, _, _ = api("POST", "/api/test/upload?run=" + prid,
+                            headers=upload_headers, raw=payload)
+        st_prres, _, _ = api("POST", "/api/test/runs/%s/result" % prid,
+                             {"status": "pass"})
+        st_prlate, _, body_prlate = api("POST", "/api/test/upload?run=" + prid,
+                                        headers=upload_headers, raw=payload)
+        prlate = json.loads(body_prlate or "{}")
+        _, _, prrbody = api("GET", "/api/test/results?case_id=%s&page_size=100" % pv_cid)
+        prrow = next((r for r in (json.loads(prrbody).get("results") or [])
+                      if r.get("run_id") == prid), {})
+        check("pass run discards its video on submit",
+              st_pr == 201 and st_prup == 200 and st_prres == 200
+              and not list(art_dir.glob(prid + "*.mp4"))
+              and prrow.get("video_state") == "discarded"
+              and st_prlate == 409 and prlate.get("error") == "video_discarded",
+              "run=%s up=%s res=%s late=%s state=%s" %
+              (prid, st_prup, st_prres, st_prlate, prrow.get("video_state")))
+
         # 打包：还没打过时「打开文件夹」必须明确返回 not_packaged（不弹资源管理器）。
         st_rev0, _, body_rev0 = api("POST", "/api/test/runs/%s/reveal" % rid)
         rev0 = json.loads(body_rev0 or "{}")
@@ -1046,8 +1091,9 @@ def main():
         vdel = json.loads(body_vdel)
         st_vdel_again, _, body_vdel_again = api(
             "DELETE", "/api/test/runs/%s/video" % rid)
-        _, _, after_body = api("GET", "/api/test/results?case_id=%s" % cid)
-        after_row = (json.loads(after_body).get("results") or [{}])[0]
+        _, _, after_body = api("GET", "/api/test/results?case_id=%s&page_size=100" % cid)
+        after_row = next((r for r in (json.loads(after_body).get("results") or [])
+                          if r.get("run_id") == rid), {})
         st_vgone, _, _ = api("GET", "/api/test/video/%s.mp4" % rid)
         check("test video delete removes the whole run group",
               st_vdel == 200 and vdel.get("files") == 2
@@ -1618,7 +1664,7 @@ def main():
               linked is not None and linked[0] == rid,
               "session=%s case_run_id=%s" % (run_session, linked[0] if linked else None))
 
-        with urllib.request.urlopen(BASE + "/api/csv?session=" + run_session,
+        with urllib.request.urlopen(legacy_url("/api/csv?session=" + run_session),
                                     timeout=3) as resp:
             csv_rows = len(resp.read().decode("utf-8-sig").strip().splitlines()) - 1
         check("test perf summary matches csv",
@@ -1641,6 +1687,12 @@ def main():
         old_run, new_run = "20260101-010101-aaaa", "20260202-020202-bbbb"
         for run_id in (old_run, new_run):
             pstore.create_run(run_id, 1, 1, 1, "DEV-P")
+        # 保留期按采集时间（run.started_at）计算，不能只靠文件 mtime。
+        pstore.db.execute("UPDATE runs SET started_at=? WHERE id=?",
+                          (now - 10 * 86400, old_run))
+        pstore.db.execute("UPDATE runs SET started_at=? WHERE id=?",
+                          (now - 3600, new_run))
+        pstore.db.commit()
         old_files = [old_run + ".mp4", old_run + "-01.mp4", old_run + "-02.mp4"]
         fresh_files = [new_run + ".mp4", new_run + "-01.mp4"]
         for name in old_files + fresh_files:
@@ -1664,6 +1716,15 @@ def main():
               and by_size["groups_removed"] == 1 and not list(purge_dir.glob("*.mp4")),
               "old_left=%s fresh=%d states=%s/%s" %
               (old_left, len(fresh_left), state_old, state_new))
+        # 录制端只有在 rec_stop 明确 keep=true（fail）时才上传，其余结果删本地。
+        m_fail = testapi.rec_command_message(
+            pstore, {"id": old_run, "case_id": 1, "status": "fail"}, "stop")
+        m_pass = testapi.rec_command_message(
+            pstore, {"id": old_run, "case_id": 1, "status": "pass"}, "stop")
+        check("rec_stop tells the recorder whether to keep footage",
+              m_fail.get("keep") is True and m_fail.get("status") == "fail"
+              and m_pass.get("keep") is False and m_pass.get("status") == "pass",
+              "fail=%s pass=%s" % (m_fail.get("keep"), m_pass.get("keep")))
         pstore.db.close()
 
         # --- recorder APK channel: hello / rec_start / rec_stop / replay ----
@@ -2024,7 +2085,7 @@ def main():
         tasks4_json = json.loads(tasks4)
         todo4 = [a.get("id") for a in tasks4_json.get("todo", [])]
         running4 = [r.get("run_id") for r in tasks4_json.get("running", [])]
-        with urllib.request.urlopen(BASE + "/api/sessions", timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/sessions"), timeout=3) as resp:
             board_ids = [s.get("id") for s in json.load(resp)["sessions"]]
         session4 = run4.get("session_id") or ""
         check("test cancel voids run, releases assignment, leaves board",
@@ -2299,14 +2360,14 @@ def main():
         time.sleep(1.2)
         check("new-session command",
               any(m.get("type") == "session" and m.get("running") for m in messages))
-        with urllib.request.urlopen(BASE + "/api/sessions", timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/sessions"), timeout=3) as resp:
             after = len(json.load(resp)["sessions"])
         check("new session row created", after > before, "%d -> %d" % (before, after))
 
         # --- LAN outage: kill the server, let the agent buffer, then restart ---
-        with urllib.request.urlopen(BASE + "/api/sessions", timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/sessions"), timeout=3) as resp:
             sid = json.load(resp)["sessions"][0]["id"]
-        with urllib.request.urlopen(BASE + "/api/csv?session=" + sid, timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/csv?session=" + sid), timeout=3) as resp:
             before_rows = len(resp.read().decode("utf-8-sig").strip().splitlines())
         server.terminate()
         try:
@@ -2323,7 +2384,7 @@ def main():
               and app_rs.get("beat_source") != "",
               "app=%s" % (app_rs,))
         time.sleep(4.0)
-        with urllib.request.urlopen(BASE + "/api/csv?session=" + sid, timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/csv?session=" + sid), timeout=3) as resp:
             after_rows = len(resp.read().decode("utf-8-sig").strip().splitlines())
         check("offline samples replayed after reconnect", after_rows >= before_rows + 3,
               "%d -> %d rows" % (before_rows, after_rows))
@@ -2348,7 +2409,7 @@ def main():
         end = time.time() + 8
         devs = []
         while time.time() < end:
-            with urllib.request.urlopen(BASE + "/api/devices", timeout=3) as resp:
+            with urllib.request.urlopen(legacy_url("/api/devices"), timeout=3) as resp:
                 devs = json.load(resp)["devices"]
             if len(devs) >= 2 and all(d["sample_count"] > 0 for d in devs):
                 break
@@ -2361,7 +2422,7 @@ def main():
 
         histories = {}
         for dev, sid in sids.items():
-            with urllib.request.urlopen(BASE + "/api/history?session=" + sid, timeout=3) as resp:
+            with urllib.request.urlopen(legacy_url("/api/history?session=" + sid), timeout=3) as resp:
                 histories[dev] = json.load(resp)["samples"]
         check("samples isolated per device",
               all(rows and all(r["device"] == dev for r in rows)
@@ -2371,7 +2432,7 @@ def main():
         target = "MOCK-DEVICE-2"
         viewer.send_json({"type": "command", "cmd": "start", "device": target})
         time.sleep(1.0)
-        with urllib.request.urlopen(BASE + "/api/devices", timeout=3) as resp:
+        with urllib.request.urlopen(legacy_url("/api/devices"), timeout=3) as resp:
             devs2 = {d["device"]: d["session_id"] for d in json.load(resp)["devices"]}
         check("targeted start affects only that device",
               devs2.get(target) != sids.get(target) and
@@ -2692,6 +2753,15 @@ def main():
         # 结束主 run（fail：日志按口径保留），释放工位后验证取消 run 拒收迟到段。
         # 「失败必须带缺陷」是现行规则，缺缺陷的旧写法会在建下一个 run 时
         # 因工位仍被占用而 409，让本组日志用例整体失真。
+        # 模拟「仍在采集」：对账用例把状态推到了 partial，这里还原成 pending，
+        # 否则 stop_run_log 认为采集已结束，不会下发 log_stop。
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("UPDATE runs SET log_state='pending', log_expected=2 "
+                         "WHERE id=?", (log_rid,))
+            conn.commit()
+        finally:
+            conn.close()
         st_fail_log, _, body_fail_log = api("POST", "/api/test/runs/%s/result" % log_rid, {
             "status": "fail", "bugs": [
                 {"title": "日志用例自测缺陷", "severity": "major",
@@ -2711,6 +2781,28 @@ def main():
               and ("设备：" in auto_env or "工位：" in auto_env),
               "status=%s probability=%r env=%r" % (st_fail_log, run_bug.get("probability"),
                                                    auto_env[:40]))
+        fail_stop = [m for m in log_msgs if m.get("type") == "log_stop"
+                     and m.get("run_id") == log_rid]
+        check("fail log_stop carries status and keeps logs",
+              bool(fail_stop) and fail_stop[-1].get("status") == "fail"
+              and fail_stop[-1].get("discard") is False,
+              "stop=%s" % (fail_stop[-1] if fail_stop else None))
+
+        # fail 结单补采的全量快照走 seg 0：服务端接受，并把迟到段回填成 uploaded。
+        snap_body, snap_ct = _log_multipart(log_rid, 0, "com.example.game", gz1)
+        snap = _post_multipart("/api/test/log/upload?run=%s&seg=0" % log_rid,
+                               snap_body, snap_ct)
+        _, _, res_snap = api("GET", "/api/test/results?case_id=%s&page_size=100" % cid)
+        srow = next((r for r in json.loads(res_snap).get("results") or []
+                     if r.get("run_id") == log_rid), {})
+        slogs = srow.get("logs") or {}
+        ssegs = [d.get("seg") for d in slogs.get("segments_detail") or []]
+        check("full logcat snapshot (seg 0) is accepted and completes the run",
+              snap[0] == 200 and slogs.get("segments") == 3 and 0 in ssegs
+              and slogs.get("state") == "uploaded",
+              "upload=%s/%s logs=%s segs=%s" %
+              (snap[0], snap[2][:80], slogs, ssegs))
+
         st_cr, _, body_cr = api("POST", "/api/test/runs", {
             "case_id": cid, "person_id": pid, "station_id": log_sid})
         cancel_rid = json.loads(body_cr).get("run_id")
@@ -2763,7 +2855,8 @@ def main():
               and not plogs.get("segments_detail") and not pleft
               and late2[0] == 409
               and json.loads(late2[2]).get("error") == "log_discarded"
-              and bool(disc_msgs) and disc_msgs[-1].get("discard") is True,
+              and bool(disc_msgs) and disc_msgs[-1].get("discard") is True
+              and disc_msgs[-1].get("status") == "pass",
               "run=%s up=%s logs=%s left=%s late=%s/%s stop=%s" %
               (pass_rid, pv_up[0], plogs, [p.name for p in pleft],
                late2[0], late2[2][:80], disc_msgs[-1:]))
@@ -2793,7 +2886,8 @@ def main():
               and parsed.get("file", ("",))[0] == "agentlog-01.log.gz",
               "parts=%s" % {k: (v[0], bytes(v[1])[:40]) for k, v in parsed.items()})
 
-        # I) 采集端过滤：目标进程的 D/V 必须留下，其他进程只放行 W+。
+        # I) 采集端过滤：目标进程的 D/V 必须留下；系统侧白名单放宽到 I，
+        #    其他无关进程仍然只放行 W+。
         tt = parse_line("11-21 11:05:56.123  4242  4300 D Unity   : native audio init")
         legacy = parse_line("11-21 11:05:56.123 E/GameEngine( 4242): boom")
         lg = RunLogCapture.__new__(RunLogCapture)
@@ -2808,7 +2902,9 @@ def main():
               and lg._keep("E", "SomeOtherApp", 9999, "noise") is False
               and lg._keep("E", "AndroidRuntime", 9999, "FATAL EXCEPTION") is True
               and lg._keep("D", "NnsdkYoloPose", 2819, "runCost:17") is True
-              and lg._keep("I", "ActivityManager", 999, "start com.x") is False,
+              and lg._keep("I", "ActivityManager", 999, "start com.x") is True
+              and lg._keep("I", "ActivityTaskManager", 999, "ANR in com.x") is True
+              and lg._keep("I", "InputDispatcher", 999, "timeout") is True,
               "tt=%s legacy=%s" % (tt, legacy))
 
         # F) 保留策略：年龄与总量两条规则都按 run 整组删。
@@ -2818,6 +2914,12 @@ def main():
         old_id, new_id = "20260101-000001-aaaa", "20260101-000002-bbbb"
         rdb.create_run(old_id, ret_case, ret_person, 0)
         rdb.create_run(new_id, ret_case, ret_person, 0)
+        stamp = time.time()
+        rdb.db.execute("UPDATE runs SET started_at=? WHERE id=?",
+                       (stamp - 40 * 86400, old_id))
+        rdb.db.execute("UPDATE runs SET started_at=? WHERE id=?",
+                       (stamp - 60, new_id))
+        rdb.db.commit()
         for rid_ in (old_id, new_id):
             rdb.set_run_log_state(rid_, "pending")
             rdb.upsert_log_segment(rid_, 1, "com.x", 100, 1)
@@ -2827,7 +2929,6 @@ def main():
         new_file = rdir / (new_id + "-01.log.gz")
         old_file.write_bytes(b"x" * 100)
         new_file.write_bytes(b"y" * 100)
-        stamp = time.time()
         os.utime(old_file, (stamp - 40 * 86400,) * 2)
         os.utime(new_file, (stamp - 60,) * 2)
         age = testapi.purge_logs(rdb, 14, 0, logs_dir=rdir, now=stamp)

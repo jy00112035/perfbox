@@ -68,13 +68,15 @@ class RecorderService : Service() {
     @Volatile
     private var armedSeg: Int = -1
 
-    private val uploadedSegs = HashSet<Int>()
-
     @Volatile
     private var recording = false
 
     @Volatile
     private var stopping = false
+
+    /** stop 正在进行时又收到带结果的 rec_stop：先记下，停完再按它上传/删除。 */
+    @Volatile
+    private var pendingKeep: Boolean? = null
 
     @Volatile
     private var startedElapsed: Long = 0L
@@ -123,7 +125,8 @@ class RecorderService : Service() {
         wsThread?.interrupt()
         if (recording || RecorderState.starting) {
             stopping = true
-            finishRecording("service_destroyed", upload = true)
+            // 结果还不知道：段先留在本地，重连后按服务端 rec_stop 的 keep 处理。
+            finishRecording("service_destroyed", keep = null)
         } else {
             releaseEngine()
         }
@@ -338,7 +341,8 @@ class RecorderService : Service() {
         if (target.isEmpty()) return
         when (action) {
             "start" -> beginRecording(target, message.optString("case_title"))
-            "stop" -> requestStop("server", target)
+            // rec_stop 由服务端结单时下发：只有 fail 才带 keep=true。
+            "stop" -> requestStop("server", target, message.optBoolean("keep", false))
             "cancel" -> requestCancel(target)
         }
     }
@@ -398,7 +402,7 @@ class RecorderService : Service() {
         currentSeg = 0
         armedSeg = -1
         stopping = false
-        synchronized(uploadedSegs) { uploadedSegs.clear() }
+        pendingKeep = null
         RecorderState.starting = true
         RecorderState.runId = target
         RecorderState.caseTitle = caseTitle
@@ -694,8 +698,8 @@ class RecorderService : Service() {
         armedSeg = -1
         currentSeg = armed
         if (previous >= 0) {
+            // 切片只落本地；等结单结果出来再决定上传或删除。
             closeDescriptor(previous)
-            enqueueSegment(target, previous)
         }
         RecorderState.segment = armed
         armNextSegment(armed + 1)
@@ -743,19 +747,39 @@ class RecorderService : Service() {
         }
     }
 
-    private fun requestStop(reason: String, expectedRun: String? = null) {
+    private fun requestStop(reason: String, expectedRun: String? = null,
+                            keep: Boolean? = null) {
         val active = runId
         if (active == null) {
-            if (expectedRun != null) sendRecEvent(expectedRun, "stopped", "already_stopped")
+            if (expectedRun != null) {
+                decideLocal(expectedRun, keep)
+                sendRecEvent(expectedRun, "stopped", "already_stopped")
+            }
             return
         }
         if (expectedRun != null && expectedRun != active) {
+            decideLocal(expectedRun, keep)
             sendRecEvent(expectedRun, "stopped", "already_stopped")
             return
         }
-        if (stopping) return
+        if (stopping) {
+            // 已经有停止流程在跑：把结果记下来，finishRecording 会用最新决定。
+            if (keep != null && (expectedRun == null || expectedRun == active)) {
+                pendingKeep = keep
+            }
+            return
+        }
         stopping = true
-        io.execute { finishRecording(reason, upload = true) }
+        io.execute { finishRecording(reason, keep) }
+    }
+
+    /** 已经停录、还没拿到结果的 run：按结单结果上传或删除本地文件。 */
+    private fun decideLocal(target: String, keep: Boolean?) {
+        when (keep) {
+            true -> uploads.uploadRun(target)
+            false -> uploads.discardRun(target)
+            null -> Unit
+        }
     }
 
     private fun requestCancel(target: String) {
@@ -767,14 +791,17 @@ class RecorderService : Service() {
         }
         if (stopping) return
         stopping = true
-        io.execute { finishRecording("cancelled", upload = false) }
+        io.execute { finishRecording("cancelled", false) }
     }
 
     /**
-     * 停止录制。upload=false 表示 rec_cancel：全部段删除，不上传。
+     * 停止录制。keep 的含义：
+     *   true  -> 结单结果为 fail：段全部入队上传；
+     *   false -> 结单结果不是 fail：本地段全部删除；
+     *   null  -> 本地原因自行停录（断网/相机异常）：先留在本地，等 rec_stop 带结果再决定。
      * 本方法只从 io 线程（或 onDestroy）调用。
      */
-    private fun finishRecording(reason: String, upload: Boolean) {
+    private fun finishRecording(reason: String, keep: Boolean?) {
         val target = runId
         val lastSeg = currentSeg
         val wasRecording = recording
@@ -805,26 +832,30 @@ class RecorderService : Service() {
             releaseEngine()
         }
         if (wasRecording) promptRecordingStopped()
+        val decision = keep ?: pendingKeep
+        pendingKeep = null
         if (target != null) {
-            if (upload && wasRecording) {
-                for (seg in 0..lastSeg) {
-                    val file = RecorderFiles.file(this, target, seg)
-                    if (file.isFile && file.length() > 0L) {
-                        enqueueSegment(target, seg)
-                    }
+            when (decision) {
+                true -> {
+                    // fail：全量入队上传（含已切片和最后一段）
+                    uploads.uploadRun(target)
+                    RecorderFiles.runFiles(this, target)
+                        .filter { it.length() == 0L }
+                        .forEach { it.delete() }
+                    sendRecEvent(target, "stopped", reason)
                 }
-                // 预开但没来得及写入的下一段空文件直接清掉
-                RecorderFiles.runFiles(this, target)
-                    .filter { it.length() == 0L }
-                    .forEach { it.delete() }
-                sendRecEvent(target, "stopped", reason)
-            } else if (upload) {
-                // 起录还没真正开始就被停止：没有可上传内容
-                for (seg in 0..lastSeg) RecorderFiles.file(this, target, seg).delete()
-                sendRecEvent(target, "stopped", reason)
-            } else {
-                uploads.cancelRun(target)
-                sendRecEvent(target, "stopped", "cancelled")
+                false -> {
+                    uploads.discardRun(target)
+                    val why = if (reason == "cancelled") "cancelled" else "discarded"
+                    sendRecEvent(target, "stopped", why)
+                }
+                null -> {
+                    // 结果未知：有数据的段留着等结单；预开的空文件直接清掉。
+                    RecorderFiles.runFiles(this, target)
+                        .filter { it.length() == 0L }
+                        .forEach { it.delete() }
+                    sendRecEvent(target, "stopped", reason)
+                }
             }
         }
         runId = null
@@ -832,7 +863,6 @@ class RecorderService : Service() {
         currentSeg = 0
         armedSeg = -1
         stopping = false
-        synchronized(uploadedSegs) { uploadedSegs.clear() }
         releaseWakeLock()
         RecorderState.resetRecording()
         updateNotification()
@@ -881,11 +911,6 @@ class RecorderService : Service() {
                 }
             }
         }
-    }
-
-    private fun enqueueSegment(target: String, seg: Int) {
-        val added = synchronized(uploadedSegs) { uploadedSegs.add(seg) }
-        if (added) uploads.enqueue(target, seg)
     }
 
     private fun chooseCamera(manager: CameraManager): String {

@@ -69,6 +69,20 @@ CREATE TABLE IF NOT EXISTS samples (
     UNIQUE(session_id, device, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_samples_session ON samples(session_id, ts);
+-- One row per (session, device, package): PerfDog-style tail stats reported
+-- once when the agent stops a session. Segmenting by pkg keeps a run that
+-- switches apps from mixing two distributions together.
+CREATE TABLE IF NOT EXISTS session_stats (
+    session_id TEXT NOT NULL,
+    device TEXT NOT NULL DEFAULT '',
+    pkg TEXT NOT NULL DEFAULT '',
+    p99_frame_ms REAL,
+    low1_fps REAL,
+    frame_count INTEGER NOT NULL DEFAULT 0,
+    slow_frame_count INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL,
+    PRIMARY KEY(session_id, device, pkg)
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT, ts REAL, label TEXT, device TEXT
@@ -509,6 +523,7 @@ class Store:
             self._ensure_column("runs", "log_segments", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "log_bytes", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "log_error", "TEXT DEFAULT ''")
+            self._ensure_column("runs", "log_expected", "INTEGER DEFAULT 0")
             # ---- M1/M2/M3 additive columns (old code ignores them) ----------
             for column, decl in ACCOUNT_COLUMNS:
                 self._ensure_column("persons", column, decl)
@@ -1287,6 +1302,44 @@ class Store:
                 (device, pkg, pkg, agent, time.time(), session_id),
             )
             self.db.commit()
+
+    def set_session_stats(self, session_id, device, stat):
+        """Upsert one per-package frame-tail summary for a session.
+
+        INSERT OR REPLACE keeps spool replay idempotent: the agent resends the
+        same session_stats record until it is acked, and a replay must not
+        duplicate or double-count the row.
+        """
+        def num(value):
+            try:
+                return None if value is None else float(value)
+            except (TypeError, ValueError):
+                return None
+
+        try:
+            frames = int(stat.get("frame_count") or 0)
+            slow = int(stat.get("slow_frame_count") or 0)
+        except (TypeError, ValueError):
+            frames, slow = 0, 0
+        pkg = str(stat.get("pkg") or "")[:120]
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO session_stats"
+                "(session_id,device,pkg,p99_frame_ms,low1_fps,frame_count,"
+                "slow_frame_count,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                (session_id, device, pkg, num(stat.get("p99_frame_ms")),
+                 num(stat.get("low1_fps")), frames, slow, time.time()),
+            )
+            self.db.commit()
+
+    def session_stats(self, session_id):
+        """Per-package tail stats for a session, largest segment first."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT pkg,p99_frame_ms,low1_fps,frame_count,slow_frame_count "
+                "FROM session_stats WHERE session_id=? "
+                "ORDER BY frame_count DESC", (session_id,)).fetchall()
+        return [dict(r) for r in rows]
 
     def active_sessions(self):
         """Latest still-open session per device, used to resume after a restart.
@@ -3138,6 +3191,15 @@ class Store:
             self.db.commit()
             return cur.rowcount
 
+    def discard_video_group(self, run_id):
+        """非 fail 结单：录像按口径不保留，文件已由调用方删除。"""
+        with self.lock:
+            self.db.execute(
+                "UPDATE runs SET video='', video_state='discarded', "
+                "uploaded_bytes=0 WHERE id=? OR video=? OR video LIKE ?",
+                (run_id, run_id + ".mp4", run_id + "-%.mp4"))
+            self.db.commit()
+
     # ---- run log capture (stage 5) -----------------------------------------
     def set_run_log_state(self, rid, state, error=None):
         """Only the log aggregate columns; never touches the run status."""
@@ -3184,11 +3246,22 @@ class Store:
             row = self.db.execute(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b "
                 "FROM run_log_segments WHERE run_id=?", (run_id,)).fetchone()
+            # 对账只数普通分段：0 号段是 fail 结单补采的全量快照，算进去会
+            # 让“还差一段”的 run 提前显示 uploaded。
+            norm = self.db.execute(
+                "SELECT COUNT(*) FROM run_log_segments "
+                "WHERE run_id=? AND seg>0", (run_id,)).fetchone()[0]
             self.db.execute(
                 "UPDATE runs SET log_segments=?, log_bytes=?, "
-                "log_state=CASE WHEN log_state IN ('none','pending') "
-                "THEN 'pending' ELSE log_state END WHERE id=?",
-                (int(row["n"]), int(row["b"]), run_id))
+                "log_state=CASE "
+                "WHEN log_state IN ('none','pending') THEN "
+                " CASE WHEN COALESCE(log_expected,0)>0 AND ? >= log_expected "
+                " THEN 'uploaded' ELSE 'pending' END "
+                "WHEN log_state='partial' AND COALESCE(log_expected,0)>0 "
+                " AND ? >= log_expected THEN 'uploaded' "
+                "ELSE log_state END WHERE id=?",
+                (int(row["n"]), int(row["b"]), int(norm),
+                 int(norm), run_id))
             self.db.commit()
             return created
 
@@ -3217,8 +3290,8 @@ class Store:
             else:
                 state = "partial"
             self.db.execute(
-                "UPDATE runs SET log_state=?, log_error=? WHERE id=?",
-                (state, str(error or "")[:120], run_id))
+                "UPDATE runs SET log_state=?, log_error=?, log_expected=? WHERE id=?",
+                (state, str(error or "")[:120], want, run_id))
             self.db.commit()
             return state
 
@@ -3626,11 +3699,21 @@ class Store:
         def rnd(v):
             return None if v is None else round(float(v), 1)
 
-        return {"session": sid, "samples": int(row["n"]),
-                "fps_avg": rnd(row["fps"]), "frame_p95_ms": rnd(row["p95"]),
-                "cpu_app_avg": rnd(row["cpu"]), "mem_pss_max": rnd(row["mem"]),
-                "errors_total": int(errors or 0),
-                "duration_s": rnd((row["t1"] or 0) - (row["t0"] or 0))}
+        out = {"session": sid, "samples": int(row["n"]),
+               "fps_avg": rnd(row["fps"]), "frame_p95_ms": rnd(row["p95"]),
+               "cpu_app_avg": rnd(row["cpu"]), "mem_pss_max": rnd(row["mem"]),
+               "errors_total": int(errors or 0),
+               "duration_s": rnd((row["t1"] or 0) - (row["t0"] or 0))}
+        # Tail stats arrive once at session stop; a run may have switched apps,
+        # so expose every segment and put the largest one in the top-level keys.
+        segments = self.session_stats(sid)
+        if segments:
+            primary = segments[0]
+            out["p99_frame_ms"] = rnd(primary.get("p99_frame_ms"))
+            out["low1_fps"] = rnd(primary.get("low1_fps"))
+            out["frame_count"] = int(primary.get("frame_count") or 0)
+        out["segments"] = segments
+        return out
 
     # ---- shared update helper ----------------------------------------------
     def _update(self, table, rid, fields, allowed):

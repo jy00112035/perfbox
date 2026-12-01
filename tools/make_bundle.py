@@ -190,7 +190,7 @@ def main():
         # Bypass the system proxy: a local Clash-style proxy answers LAN IPs
         # with 403/407, which would look like a broken server.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open("http://%s:%d/api/health" % (HOST, PORT),
+        with opener.open("http://%s:%d/api/health?token=%s" % (HOST, PORT, TOKEN),
                          timeout=3) as resp:
             health = json.load(resp)
         check("server HTTP health", health.get("ok") is True, str(health))

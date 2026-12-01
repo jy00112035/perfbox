@@ -1,6 +1,7 @@
 /* PerfBox test platform UI -- vanilla JS, no third-party code.
    Links that still carry ?token= keep working during the compatibility window;
-   everyone else signs in on /login.html and the token lives in sessionStorage. */
+   everyone else signs in on /login.html and the server holds the session in an
+   HttpOnly cookie (no token ever reaches JavaScript). */
 (() => {
   'use strict';
 
@@ -10,7 +11,13 @@
   let SESSION = null;
   try { SESSION = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); }
   catch (err) { SESSION = null; }
-  if (!SESSION && !LEGACY_TOKEN) {
+
+  function cookieValue(name) {
+    const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  if (!LEGACY_TOKEN && !cookieValue('perfbox_csrf')) {
     location.replace('/login.html?next=' +
       encodeURIComponent(location.pathname + location.search + location.hash));
     return;
@@ -60,31 +67,33 @@
 
   function authHeaders(extra) {
     const headers = Object.assign({ 'Content-Type': 'application/json' }, extra || {});
-    if (SESSION && SESSION.token) headers.Authorization = 'Bearer ' + SESSION.token;
+    const csrf = cookieValue('perfbox_csrf');
+    if (csrf) headers['X-CSRF-Token'] = csrf;
     return headers;
   }
 
-  function logout() {
-    const current = SESSION;
+  async function logout() {
     sessionStorage.removeItem(SESSION_KEY);
-    if (current && current.token) {
-      fetch('/api/auth/logout', { method: 'POST', headers: authHeaders() })
-        .catch(() => {});
-    }
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', headers: authHeaders(),
+                                        credentials: 'same-origin' });
+    } catch (err) { /* already signed out locally */ }
     location.replace('/login.html?next=' + encodeURIComponent(location.pathname));
   }
 
   async function api(path, options) {
     let url = path;
-    if (!SESSION) {
-      url += (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
+    if (LEGACY_TOKEN) {
+      url += (path.includes('?') ? '&' : '?') +
+        'token=' + encodeURIComponent(LEGACY_TOKEN);
     }
     const opts = Object.assign({}, options || {});
     opts.headers = authHeaders(opts.headers);
+    opts.credentials = 'same-origin';
     const resp = await fetch(url, opts);
     let data = {};
     try { data = await resp.json(); } catch (err) { data = {}; }
-    if (resp.status === 401 && SESSION) {
+    if (resp.status === 401 && !LEGACY_TOKEN) {
       sessionStorage.removeItem(SESSION_KEY);
       location.replace('/login.html?next=' +
         encodeURIComponent(location.pathname + location.search));
@@ -824,8 +833,11 @@
     if (state.projectId) q.set('project_id', state.projectId);
     const form = new FormData();
     form.append('file', file, file.name);
+    const headers = {};
+    const csrf = cookieValue('perfbox_csrf');
+    if (csrf) headers['X-CSRF-Token'] = csrf;
     const resp = await fetch('/api/test/cases/import?' + q.toString(),
-      { method: 'POST', body: form });
+      { method: 'POST', headers: headers, body: form, credentials: 'same-origin' });
     let data = {};
     try { data = await resp.json(); } catch (err) { data = {}; }
     return { ok: resp.ok, status: resp.status, data };
@@ -1417,7 +1429,7 @@
       ['running', '执行中'], ['error', '异常']] },
     video: { label: '视频', kind: 'select', options: () => [
       ['none', '无视频'], ['pending', '待上传'], ['uploaded', '已上传'],
-      ['expired', '已过期'], ['deleted', '已删除']] },
+      ['expired', '已过期'], ['deleted', '已删除'], ['discarded', '不保留']] },
     log: { label: '日志', kind: 'select', options: () => [
       ['none', '无日志'], ['pending', '待上传'], ['uploaded', '已上传'],
       ['partial', '部分上传'], ['failed', '采集失败'], ['discarded', '不保留'],
@@ -1566,7 +1578,9 @@
       let perf = '<span class="dim">无采样</span>';
       if (r.perf) {
         perf = 'FPS ' + (r.perf.fps_avg == null ? '—' : r.perf.fps_avg) +
-          ' · P95 ' + (r.perf.frame_p95_ms == null ? '—' : r.perf.frame_p95_ms) + 'ms<br>' +
+          ' · P95 ' + (r.perf.frame_p95_ms == null ? '—' : r.perf.frame_p95_ms) + 'ms' +
+          ' · 1%Low ' + (r.perf.low1_fps == null ? '—' : r.perf.low1_fps) +
+          ' · P99 ' + (r.perf.p99_frame_ms == null ? '—' : r.perf.p99_frame_ms) + 'ms<br>' +
           '内存 ' + (r.perf.mem_pss_max == null ? '—' : Math.round(r.perf.mem_pss_max) + 'MB') +
           ' · 错误 ' + r.perf.errors_total;
       } else if (r.session) {
@@ -1588,6 +1602,8 @@
         video = '<span class="status-tag expired">已过期</span>';
       } else if (r.video_state === 'deleted') {
         video = '<span class="status-tag expired">已删除</span>';
+      } else if (r.video_state === 'discarded') {
+        video = '<span class="status-tag expired" title="只有 fail 保留录像">不保留</span>';
       }
       return '<tr><td class="mono">' + fmtTime(r.started_at) + '</td>' +
         '<td><button class="op-link case-link" data-case="' + r.case.id + '" ' +
@@ -1664,7 +1680,7 @@
   };
   const VIDEO_TEXT = {
     none: '无录像', pending: '待上传', uploaded: '已上传',
-    expired: '已过期', deleted: '已删除',
+    expired: '已过期', deleted: '已删除', discarded: '不保留',
   };
 
   function logCell(r) {
@@ -1794,6 +1810,7 @@
   }
 
   function withToken(url) {
+    if (!TOKEN) return url;
     return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
   }
 

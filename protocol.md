@@ -468,6 +468,16 @@ Server 落库到 `runs.rec_state`（`start_pending/started/stop_pending/stopped/
 ```
 采集范围：被测应用进程的错误级及以上日志 + 系统 tag 白名单（`ActivityManager` 的 ANR/死亡行、`lowmemorykiller`、`DEBUG`/`libc`/`tombstoned` 的 native 崩溃）；指纹对数字/十六进制地址归一化，同类错误重复出现只累计 `count`。走与样本相同的 spool/ack 通道，`errors` 表唯一约束 `(session_id, device, rec_seq, item_idx)`，重放幂等。配置：`log_capture`（默认开）、`log_level`（E/W）、`log_keywords`（正则白名单，命中即抓不看级别）、`log_raw_path`（原始行只追加落盘，不自动滚动删除）。
 
+**`session_stats`** — 会话停止时上报一次帧耗时尾部分布，按被测应用分段（一次会话中途换包会产生多条 `items`）
+```json
+{"type":"session_stats","session":"20261110-140218-82b5",
+ "device":"192.168.1.50:5555","agent":"win-agent-01",
+ "pkg":"com.yourcompany.game","ts":1762754600.0,"seq":900,
+ "items":[{"pkg":"com.yourcompany.game","p99_frame_ms":48.2,
+           "low1_fps":38.5,"frame_count":3620,"slow_frame_count":37}]}
+```
+口径：`p99_frame_ms` 为帧间隔的 99 分位（nearest-rank）；`low1_fps` 为 **最慢 1% 帧合起来的平均帧率**（最慢 1% 帧数 / 其总耗时，即这些帧帧率的调和平均，PerfDog 口径）。帧间隔在采集端按会话累积，长卡顿不受 1 s 窗口 500 ms 过滤影响。走样本相同的 spool/ack 通道，服务端按 `(session_id, device, pkg)` 幂等写入，重放不重复。
+
 **`status`** — 预留，用于 Agent 心跳与设备状态更新。
 
 **`log_event`** — run 日志采集的生命周期事件（不参与 seq/spool/ack，失败只记服务端日志，不影响 run）

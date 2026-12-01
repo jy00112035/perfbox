@@ -930,6 +930,29 @@ class Hub:
                                 "session": sid, "items": live})
             conn.send_json({"type": "ack", "seq": seq, "session": sid})
             return
+        if kind == "session_stats":
+            # One-shot frame-tail summary (P99 / 1% Low) sent when the agent
+            # stops a session. Acked like samples so an offline agent can
+            # replay it; storage upserts by session+device+pkg, so replays are
+            # idempotent.
+            seq = msg.get("seq")
+            items = msg.get("items")
+            if not isinstance(seq, int) or not isinstance(items, list):
+                return
+            with self.lock:
+                device = str(msg.get("device")
+                             or self.conn_device.get(conn) or "").strip()
+                if not device:
+                    device = self._primary_unlocked() or "unknown-device"
+                st = self._state(device)
+                st.online = True
+                st.last_seen = time.time()
+                sid = str(msg.get("session") or "")[:64] or st.session_id
+            for item in items:
+                if isinstance(item, dict):
+                    self.store.set_session_stats(sid, device, item)
+            conn.send_json({"type": "ack", "seq": seq, "session": sid})
+            return
         if kind == "log_event":
             # Stage 5 lifecycle reports; validation lives in testapi and an
             # invalid event is ignored without affecting the sampling channel.
@@ -1078,13 +1101,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         for key, value in (extra or {}).items():
-            self.send_header(key, value)
+            if isinstance(value, (list, tuple)):
+                for item in value:   # e.g. two Set-Cookie headers
+                    self.send_header(key, item)
+            else:
+                self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _json(self, obj, status=200):
-        self._send(json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8", status)
+    def _json(self, obj, status=200, extra=None):
+        self._send(json.dumps(obj, ensure_ascii=False),
+                   "application/json; charset=utf-8", status, extra)
 
     def _resolve_session(self, q):
         sid = (q.get("session") or [None])[0]
@@ -1101,6 +1129,13 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _require_auth(self, q):
+        """Session cookie / bearer / legacy shared token; 401 when none match."""
+        principal = testapi.authenticate(self, q)
+        if not principal:
+            self._json({"error": "auth_required", "message": "请先登录"}, 401)
+        return principal
+
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
@@ -1116,6 +1151,16 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self._json({"error": "missing static file"}, 404)
             return
+        # Legacy dashboard APIs. They used to be world-readable to anyone who
+        # could reach the port; now they accept the session cookie, a bearer
+        # token, or the shared token the agent/GUI/App still sends.
+        # /api/version + /api/update stay open on purpose: executors that are
+        # still running the old code call them without a token, and locking
+        # them would block the very update that teaches them to send one.
+        if p in ("/api/health", "/api/devices", "/api/sessions", "/api/labels",
+                 "/api/history", "/api/errors", "/api/csv"):
+            if not self._require_auth(q):
+                return
         if p == "/api/health":
             self._json({"ok": True, "session": self.hub.session_id,
                         "running": self.hub.running, "version": "0.2",
@@ -1190,15 +1235,21 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- websocket upgrade --------------------------------------------------
     def _upgrade(self, q):
+        role = q.get("role", ["viewer"])[0]
         token = q.get("token", [""])[0]
-        if token != self.hub.token:
+        authorized = token == self.hub.token
+        # Browsers cannot set headers on the WS handshake but do send cookies.
+        # Only viewers may use a session cookie: agents/recorders are services
+        # and must present the shared token.
+        if not authorized and role == "viewer":
+            authorized = bool(testapi.authenticate(self, q, allow_legacy=False))
+        if not authorized:
             self._json({"error": "bad token"}, 401)
             return
         key = self.headers.get("Sec-WebSocket-Key", "")
         if not key or self.headers.get("Upgrade", "").lower() != "websocket":
             self._json({"error": "expected websocket upgrade"}, 400)
             return
-        role = q.get("role", ["viewer"])[0]
         response = (
             "HTTP/1.1 101 Switching Protocols\r\n"
             "Upgrade: websocket\r\n"
@@ -1301,18 +1352,16 @@ def main():
     ap.add_argument("--keep-days", type=int, default=0,
                     help="delete samples/errors/events older than N days at startup "
                          "and every 6 h; 0 (default) keeps them forever")
-    ap.add_argument("--artifact-days", type=float, default=0,
-                    help="delete test videos older than N days; 0 (default) disables "
-                         "automatic deletion")
+    ap.add_argument("--artifact-days", type=float, default=30,
+                    help="按采集时间清理 fail 录像的天数，默认 30；0 关闭")
     ap.add_argument("--artifact-gb", type=float, default=0,
                     help="delete oldest test videos above N GB; 0 (default) disables "
                          "automatic deletion")
     ap.add_argument("--run-logcat-devices", default="",
                     help="comma-separated devices allowed to capture run logs; "
                          "empty (default) disables the whole feature")
-    ap.add_argument("--log-days", type=float, default=0,
-                    help="delete run logs older than N days; 0 (default) disables "
-                         "automatic deletion")
+    ap.add_argument("--log-days", type=float, default=30,
+                    help="按采集时间清理 fail 运行日志的天数，默认 30；0 关闭")
     ap.add_argument("--log-gb", type=float, default=0,
                     help="delete oldest run logs above N GB; 0 (default) disables "
                          "automatic deletion")
