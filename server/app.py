@@ -1164,7 +1164,12 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/health":
             self._json({"ok": True, "session": self.hub.session_id,
                         "running": self.hub.running, "version": "0.2",
-                        "devices": self.hub.devices_status()})
+                        "devices": self.hub.devices_status(),
+                        "run_log": {
+                            "devices": sorted(getattr(self.hub, "log_devices", ())),
+                            "full": bool(getattr(self.hub, "log_full", False)),
+                            "max_total_mb": int(getattr(
+                                self.hub, "log_max_total_bytes", 0)) // (1024 * 1024)}})
             return
         if p == "/api/devices":
             self._json({"devices": self.hub.devices_status()})
