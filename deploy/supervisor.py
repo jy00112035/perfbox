@@ -17,6 +17,7 @@ Only stdlib; runs on python:3.12-slim.
 """
 import hashlib
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -66,9 +67,10 @@ def build_command():
     args_file = APP_DIR / "perfbox.args"
     try:
         if args_file.is_file():
-            extra += [line.strip() for line in args_file.read_text(
-                encoding="utf-8").splitlines()
-                if line.strip() and not line.strip().startswith("#")]
+            for line in args_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    extra += shlex.split(line)
     except OSError:
         pass
     cmd = [
