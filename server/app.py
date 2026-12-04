@@ -1375,6 +1375,12 @@ def main():
                          "space than this (warning only)")
     ap.add_argument("--log-max-mb", type=int, default=50,
                     help="max size of one uploaded log segment in MB")
+    ap.add_argument("--log-full", action="store_true",
+                    help="capture ALL processes and levels (-b all '*:V'); "
+                         "logs are only kept for failed runs")
+    ap.add_argument("--log-max-total-mb", type=int, default=2048,
+                    help="local spool cap per run in MB (0 = unlimited); "
+                         "oldest segments are dropped first (default 2048)")
     ap.add_argument("--apk-dir", default="",
                     help="where app install packages + index.json live "
                          "(default server/apks, or PERFBOX_APKS; never touched "
@@ -1434,6 +1440,8 @@ def main():
                          daemon=True).start()
     srv = Server((args.host, args.port), Handler, store, args.token)
     srv.hub.log_devices = log_devices
+    srv.hub.log_full = bool(args.log_full)
+    srv.hub.log_max_total_bytes = max(0, int(args.log_max_total_mb)) * 1024 * 1024
     srv.hub.warn_video_bytes = max(0.0, args.warn_video_gb) * 1024 ** 3
     srv.hub.warn_log_bytes = max(0.0, args.warn_log_gb) * 1024 ** 3
     srv.hub.warn_free_bytes = max(0.0, args.warn_disk_free_gb) * 1024 ** 3
@@ -1458,8 +1466,10 @@ def main():
                               args.warn_disk_free_gb))
     print("  apks      : %s (app auto-update, no retention)" % testapi.APK_DIR)
     print("  run logs  : %s" % (
-        ("on for %s -> %s (auto-delete %s, %d MB per segment)"
+        ("on for %s -> %s (%s, auto-delete %s, %d MB per segment)"
          % (", ".join(sorted(log_devices)), testapi.LOG_DIR,
+            ("FULL all-process/all-level, local cap %d MB" % args.log_max_total_mb)
+            if args.log_full else "filtered (target app + system I+)",
             ("days %.0f, cap %.0f GB" % (args.log_days, args.log_gb))
             if args.log_days > 0 or args.log_gb > 0 else "OFF",
             testapi.LOG_MAX_UPLOAD // (1024 * 1024)))

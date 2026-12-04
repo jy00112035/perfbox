@@ -62,6 +62,15 @@ def build_command():
     port = os.environ.get("PERFBOX_PORT", "8765")
     db = os.environ.get("PERFBOX_DB", "/data/perfbox.db")
     extra = os.environ.get("PERFBOX_EXTRA_ARGS", "").split()
+    # 可选的本地参数文件（改完写 RESTART 生效，不用重建容器）
+    args_file = APP_DIR / "perfbox.args"
+    try:
+        if args_file.is_file():
+            extra += [line.strip() for line in args_file.read_text(
+                encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")]
+    except OSError:
+        pass
     cmd = [
         sys.executable, "server/app.py",
         "--host", "0.0.0.0",

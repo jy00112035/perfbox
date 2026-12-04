@@ -132,7 +132,7 @@ class RunLogCapture(threading.Thread):
 
     def __init__(self, run_id, pkg, adb, serial, spool_dir, upload_base,
                  token, segment_seconds, max_segment_bytes, send_event,
-                 mock=False, upload_cb=None):
+                 mock=False, upload_cb=None, full=False, max_total_bytes=0):
         super().__init__(daemon=True)
         self.run_id = run_id
         self.pkg = pkg
@@ -144,6 +144,10 @@ class RunLogCapture(threading.Thread):
         self.upload_cb = upload_cb   # 段关闭后交给 manager 的常驻上传队列
         self.segment_seconds = max(60.0, float(segment_seconds or 900))
         self.max_segment_bytes = max(1024 * 1024, int(max_segment_bytes or 50 * 1024 * 1024))
+        self.full = bool(full)      # True: 所有进程、所有级别（-b all '*:V'）
+        self.max_total_bytes = max(0, int(max_total_bytes or 0))  # 0 = 不限制
+        self.spool_disk_bytes = 0
+        self.dropped_segments = 0
         self.send_event = send_event
         self.mock = mock
         self.header = []            # 段首注释行：设备/版本/抓取口径
@@ -239,7 +243,8 @@ class RunLogCapture(threading.Thread):
         # 全缓冲区 + 全级别：目标包与伴生进程的 D/V 都要留，否则引擎与业务日志全被砍掉。
         # 整条命令作为字符串下发：-T 的时间戳带空格，拆成 argv 会被设备 shell 截断。
         main_spec = "logcat -v threadtime " + (
-            ("-T '%s' " % start) if start else "") + self.MAIN_SPEC
+            ("-T '%s' " % start) if start else "") + (
+            self.FULL_SPEC if self.full else self.MAIN_SPEC)
         # 先起 events 流（不需要 -T 校验），避免校验 main 的那 1 秒漏掉崩溃事件。
         self._start_stream("events", "logcat -v threadtime " + self.EVENTS_SPEC)
         self._start_stream("main", main_spec, validate=True)
@@ -271,6 +276,7 @@ class RunLogCapture(threading.Thread):
             self._close_segment_locked()
 
     MAIN_SPEC = "-b main -b system -b crash '*:V'"
+    FULL_SPEC = "-b all '*:V'"          # 所有缓冲区、所有进程、所有级别
     EVENTS_SPEC = ("-b events am_anr:V am_crash:V am_proc_died:V am_kill:V "
                    "am_wtf:V am_low_memory:V am_proc_start:V '*:S'")
 
@@ -284,7 +290,8 @@ class RunLogCapture(threading.Thread):
             if proc.poll() not in (None, 0):
                 # 老盒子 logcat 不认 -T：退回不带起点，宁可带回历史也别不采
                 self._kill_one(name)
-                fallback = "logcat -v threadtime " + self.MAIN_SPEC
+                fallback = "logcat -v threadtime " + (
+                    self.FULL_SPEC if self.full else self.MAIN_SPEC)
                 print("[runlog] %s logcat -T unsupported, fallback" % self.run_id)
                 proc = self._spawn(name, fallback)
                 if proc is None:
@@ -534,7 +541,10 @@ class RunLogCapture(threading.Thread):
             "apk=%s" % d.get("apk", "?"),
             "device=%s" % self.serial,
             "window=%s" % (self.capture_window or "-"),
-            "capture=main+system+crash+events; 目标包及伴生进程 V~F 全留，引擎/音频/系统关键 tag 兜底",
+            "capture=%s" % (
+                "ALL buffers (all) + ALL processes + ALL levels (V~F), fail-only retention"
+                if self.full else
+                "main+system+crash+events; 目标包及伴生进程 V~F 全留，引擎/音频/系统关键 tag 兜底"),
             "started=%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
         ]
         return ["# PerfBox run log | " + " | ".join(meta),
@@ -588,6 +598,8 @@ class RunLogCapture(threading.Thread):
                 self._write_locked(line)
 
     def _keep(self, level, tag, pid, msg):
+        if self.full:
+            return True
         rank = LEVEL_RANK.get(level, 0)
         if tag == "libc":
             return bool(_LIBC_CRASH_RE.search(msg))
@@ -644,6 +656,11 @@ class RunLogCapture(threading.Thread):
         self.seg_lines = 0
         for line in self.header:
             self._write_locked(line)
+        if self.dropped_segments:
+            self._write_locked(
+                "# 已丢弃最早 %d 段（本地上限 %.1f GB），更早的日志不再保留"
+                % (self.dropped_segments,
+                   self.max_total_bytes / 1073741824.0))
 
     def _write_locked(self, line):
         try:
@@ -684,8 +701,32 @@ class RunLogCapture(threading.Thread):
         self.closed_segments += 1
         self.total_lines += self.seg_lines
         self.total_bytes += self.seg_bytes
+        try:
+            self.spool_disk_bytes += final.stat().st_size
+        except OSError:
+            pass
         # 先留在本地：结单时只有 fail 才上传；pass/skip/blocked 直接删掉。
         self.pending_items.append(item)
+        self._enforce_spool_cap_locked()
+
+    def _enforce_spool_cap_locked(self):
+        """全量采集时限制本地占用：超过上限先丢最旧的已关闭段。"""
+        if not self.max_total_bytes:
+            return
+        while (self.spool_disk_bytes > self.max_total_bytes
+               and len(self.pending_items) > 1):
+            old = self.pending_items.pop(0)
+            path = Path(str(old.get("path") or ""))
+            size = 0
+            try:
+                size = path.stat().st_size
+                path.unlink()
+            except OSError:
+                pass
+            self.spool_disk_bytes = max(0, self.spool_disk_bytes - size)
+            self.dropped_segments += 1
+            print("[runlog] %s spool cap reached, dropped seg %s"
+                  % (self.run_id, old.get("seg")))
 
     def _unlink(self, path):
         if not path:
@@ -796,6 +837,7 @@ class RunLogCapture(threading.Thread):
                 pass
         error = self.last_error[:120]
         self._event({"kind": "stopped", "seg_total": self.closed_segments,
+                     "dropped": self.dropped_segments,
                      "lines": self.total_lines, "bytes": self.total_bytes,
                      "gaps": self.gaps, "gap_seconds": int(self.gap_seconds),
                      "error": error})
@@ -890,10 +932,15 @@ class RunLogManager:
             max_bytes = int(msg.get("max_segment_bytes") or 50 * 1024 * 1024)
         except (TypeError, ValueError):
             max_bytes = 50 * 1024 * 1024
+        try:
+            max_total = int(msg.get("max_total_bytes") or 0)
+        except (TypeError, ValueError):
+            max_total = 0
         cap = RunLogCapture(run_id, pkg, self.adb, self.serial, self.spool_dir,
                             self.upload_base, self.token, segment_seconds,
                             max_bytes, self.send_event, mock=self.mock,
-                            upload_cb=self._enqueue)
+                            upload_cb=self._enqueue, full=bool(msg.get("full")),
+                            max_total_bytes=max_total)
         with self.lock:
             self.captures[run_id] = cap
         cap.start()

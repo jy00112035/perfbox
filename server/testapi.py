@@ -2154,10 +2154,11 @@ LOG_DISCARD_STATUSES = ("pass", "skip", "blocked")
 
 
 def _log_enabled(hub, device):
-    return bool(device) and device in getattr(hub, "log_devices", ())
+    allowed = getattr(hub, "log_devices", ())
+    return bool(device) and ("*" in allowed or device in allowed)
 
 
-def log_start_message(run):
+def log_start_message(run, hub=None):
     return {
         "type": "log_start",
         "run_id": run["id"],
@@ -2165,6 +2166,8 @@ def log_start_message(run):
         "pkg": run.get("pkg") or "",
         "segment_seconds": LOG_SEGMENT_SECONDS,
         "max_segment_bytes": LOG_MAX_UPLOAD,
+        "full": bool(getattr(hub, "log_full", False)),
+        "max_total_bytes": int(getattr(hub, "log_max_total_bytes", 0) or 0),
         "server_time": time.time(),
     }
 
@@ -2190,7 +2193,8 @@ def maybe_start_log(hub, run):
         return "failed"
     hub.store.set_run_log_state(run["id"], "pending")
     try:
-        sent = hub.send_agent(run.get("device") or "", log_start_message(run))
+        sent = hub.send_agent(run.get("device") or "",
+                              log_start_message(run, hub))
     except Exception:  # noqa: BLE001 - log capture is best effort
         sent = False
     if not sent:

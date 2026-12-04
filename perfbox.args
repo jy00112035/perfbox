@@ -1,0 +1,6 @@
+# PerfBox 运行日志参数（改完在 app/ 下写 RESTART 让服务端重启；
+# supervisor 自身只在容器重启时重新读取本文件）
+# 所有盒子默认开启；全部进程、全部级别；仅 fail 保留（pass/skip/blocked 直接丢弃）
+--run-logcat-devices *
+--log-full
+--log-max-total-mb 2048
