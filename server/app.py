@@ -1362,9 +1362,9 @@ def main():
     ap.add_argument("--artifact-gb", type=float, default=0,
                     help="delete oldest test videos above N GB; 0 (default) disables "
                          "automatic deletion")
-    ap.add_argument("--run-logcat-devices", default="",
+    ap.add_argument("--run-logcat-devices", default="*",
                     help="comma-separated devices allowed to capture run logs; "
-                         "empty (default) disables the whole feature")
+                         "'*' (default here) means all devices")
     ap.add_argument("--log-days", type=float, default=30,
                     help="按采集时间清理 fail 运行日志的天数，默认 30；0 关闭")
     ap.add_argument("--log-gb", type=float, default=0,
@@ -1380,9 +1380,11 @@ def main():
                          "space than this (warning only)")
     ap.add_argument("--log-max-mb", type=int, default=50,
                     help="max size of one uploaded log segment in MB")
-    ap.add_argument("--log-full", action="store_true",
+    ap.add_argument("--log-full", action="store_true", default=True,
                     help="capture ALL processes and levels (-b all '*:V'); "
-                         "logs are only kept for failed runs")
+                         "logs are only kept for failed runs (default on)")
+    ap.add_argument("--log-filtered", dest="log_full", action="store_false",
+                    help="opt out of full capture: target app + system I+ only")
     ap.add_argument("--log-max-total-mb", type=int, default=2048,
                     help="local spool cap per run in MB (0 = unlimited); "
                          "oldest segments are dropped first (default 2048)")
