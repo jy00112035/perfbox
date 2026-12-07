@@ -1320,22 +1320,36 @@ def rec_command_message(store, run, action):
         "device": run.get("device") or "",
         "pkg": run.get("pkg") or "",
         # 录制端据此决定 rec_stop 后上传还是删除本地段：只有 fail 才 keep。
+        # Fail 点击即停录时 run 还是 running，靠 rec_keep 显式标记保留；
+        # 这个值会落库，录制端离线重放时也不会丢。
         "status": run.get("status") or "",
-        "keep": (run.get("status") or "") == "fail",
+        "keep": action == "stop" and (
+            bool(run.get("rec_keep") or 0)
+            or (run.get("status") or "") == "fail"),
         "server_time": time.time(),
     }
 
 
-def recorder_command(hub, run, action):
+def recorder_command(hub, run, action, keep=None):
     """Relay start/stop/cancel to the run's recorder APK over WS.
 
     A run that picked a recorder is sent to that exact connection (recorders
     may be unbound and float between stations). Only legacy rows without a
     uid fall back to the old station/device match.
 
+    `keep` is only meaningful for stop: the executor app's fail click uses
+    keep=True before the defect form is submitted, so the video is uploaded
+    while the run is still running. It is persisted on the run for replay.
+
     The run flow never blocks on the recorder: the command is marked pending
     in the DB and replayed by Hub.replay_rec() when the APK reconnects.
     Returns whether a recorder was online at call time."""
+    if action == "stop" and keep is not None:
+        hub.store.set_run_rec_keep(run["id"], bool(keep))
+        run = hub.store.get_run(run["id"]) or run
+    elif action in ("start", "cancel"):
+        hub.store.set_run_rec_keep(run["id"], False)
+        run = hub.store.get_run(run["id"]) or run
     hub.store.set_run_rec(run["id"], REC_STATES[action])
     msg = rec_command_message(hub.store, run, action)
     uid = str(run.get("recorder_uid") or "")
@@ -2608,7 +2622,14 @@ def _run_result(handler, hub, run_id):
     if st and st.running and run.get("session_id") and st.session_id == run["session_id"]:
         hub.stop_session(st)
     finished = hub.store.get_run(run_id)
-    recorder_online = recorder_command(hub, finished, "stop")
+    rec_state = str(finished.get("rec_state") or "")
+    if rec_state in ("stopped", "cancelled", "failed"):
+        # Fail 点击时已经停过录像（或录制端已报停），不要再发一次 stop：
+        # 重复 stop 会把 rec_state 打回 stop_pending，且可能重复入队上传。
+        recorder_online = hub.recorder_online_uid(
+            str(finished.get("recorder_uid") or ""))
+    else:
+        recorder_online = recorder_command(hub, finished, "stop")
     if not keep_media:
         # 非 fail 不保留录像：已上传的段整组删掉，迟到上传由 _upload 拒收，
         # 录制端收到 409 后会自行删除本地文件。
@@ -2709,6 +2730,9 @@ def _run_rec(handler, hub, run_id):
         action = kind[4:]
     if action not in ("start", "stop", "cancel"):
         raise ApiError(400, "action_invalid", "action must be start/stop/cancel")
+    keep = body.get("keep", None)
+    if keep is not None and not isinstance(keep, bool):
+        raise ApiError(400, "keep_invalid", "keep must be true or false")
     if action == "cancel":
         info = _cancel_run(hub, run)
         handler._json({"ok": True, "run_id": run_id, "action": action,
@@ -2718,7 +2742,8 @@ def _run_rec(handler, hub, run_id):
         return
     if run["status"] == "cancelled":
         raise ApiError(409, "run_cancelled", "run was cancelled")
-    online = recorder_command(hub, run, action)
+    online = recorder_command(hub, run, action,
+                              keep=keep if action == "stop" else None)
     handler._json({"ok": True, "run_id": run_id, "action": action,
                    "recorder_online": online,
                    "rec_state": hub.store.get_run(run_id)["rec_state"]})

@@ -49,6 +49,9 @@ class CaseActivity : Activity() {
     private var perfMessage = ""
     private var submitting = false
 
+    /** Fail 点击后已成功下发停录（或录制端已停）；表单取消时要作废 run。 */
+    private var recordingStopped = false
+
     private val timer = object : Runnable {
         override fun run() {
             if (runId.isEmpty()) return
@@ -355,12 +358,13 @@ class CaseActivity : Activity() {
         }
     }
 
-    private fun editBug(index: Int) {
+    private fun editBug(index: Int, onCancel: (() -> Unit)? = null) {
         val existing = bugs.getOrNull(index)
         Deficiencies.showBugEditor(
             this,
             existing,
-            defaultTitle = caseJson.optString("title") + " 失败"
+            defaultTitle = caseJson.optString("title") + " 失败",
+            onCancel = onCancel
         ) { bug ->
             if (index in bugs.indices) bugs[index] = bug else bugs.add(bug)
             renderBugs()
@@ -442,6 +446,7 @@ class CaseActivity : Activity() {
     }
 
     private fun startRunNow() {
+        recordingStopped = false
         startButton?.isEnabled = false
         startButton?.text = "开始中…"
         val payload = JSONObject()
@@ -511,16 +516,103 @@ class CaseActivity : Activity() {
     private fun onFail() {
         if (submitting) return
         if (bugs.isEmpty()) {
-            editBug(-1)
+            confirmStopRecordingThenEditBug()
             return
         }
         confirmSubmit("fail")
     }
 
+    /**
+     * Fail 点击先停在点击时刻，再打开缺陷表单。确认后本次执行已按失败
+     * 处理：填单取消只能作废本次执行，不能恢复录像。
+     */
+    private fun confirmStopRecordingThenEditBug() {
+        AlertDialog.Builder(this)
+            .setTitle("标记为 fail 失败")
+            .setMessage(
+                "确认后将立即停止本工位录像，填写缺陷的时间不会被录进去。\n\n" +
+                    "停止后不能恢复录像；如果取消填单，本次执行会被作废。"
+            )
+            .setNegativeButton("取消", null)
+            .setPositiveButton("停止录像并填写缺陷") { _, _ ->
+                stopRecordingThenEditBug()
+            }
+            .show()
+    }
+
+    private fun stopRecordingThenEditBug() {
+        if (submitting) return
+        if (runId.isEmpty()) {
+            openFailBugEditor()
+            return
+        }
+        submitting = true
+        updateResultButtons()
+        Thread {
+            val ok = try {
+                Api.stopRecordingKeep(this@CaseActivity, runId)
+                true
+            } catch (e: Exception) {
+                false
+            }
+            runOnUiThread {
+                submitting = false
+                updateResultButtons()
+                recordingStopped = ok
+                if (!ok) {
+                    toast("停止录像指令发送失败，录像可能仍在继续；提交结果时会再停一次")
+                }
+                openFailBugEditor()
+            }
+        }.start()
+    }
+
+    private fun openFailBugEditor() {
+        editBug(-1) {
+            if (recordingStopped && bugs.isEmpty()) askCancelStoppedRun()
+        }
+    }
+
+    private fun askCancelStoppedRun() {
+        AlertDialog.Builder(this)
+            .setTitle("录像已停止")
+            .setMessage(
+                "取消本次执行会把这条记录作废：录像和日志丢弃，用例回到待执行。\n\n" +
+                    "继续则回到缺陷填写。"
+            )
+            .setNegativeButton("继续填写") { _, _ -> openFailBugEditor() }
+            .setPositiveButton("取消本次执行") { _, _ -> cancelStoppedRun() }
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun cancelStoppedRun() {
+        if (submitting) return
+        submitting = true
+        updateResultButtons()
+        Thread {
+            try {
+                Api.postJson(
+                    this@CaseActivity,
+                    "/api/test/runs/$runId/cancel",
+                    JSONObject(),
+                    retries = 1
+                )
+                runOnUiThread { finish() }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    submitting = false
+                    updateResultButtons()
+                    toast("取消执行失败：${e.message ?: "网络异常"}")
+                }
+            }
+        }.start()
+    }
+
     private fun confirmSubmit(status: String) {
         if (submitting) return
         if (status == "fail" && bugs.isEmpty()) {
-            editBug(-1)
+            confirmStopRecordingThenEditBug()
             return
         }
         val message = if (status == "fail") {

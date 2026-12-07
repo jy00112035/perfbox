@@ -52,6 +52,18 @@ object Api {
     ): JSONObject = request(ctx, "POST", path, emptyMap(), body, retries, session)
 
     /**
+     * Fail 点击即停录：此时 run 还是 running，keep=true 让录制端立刻停止、
+     * 保留并上传已录段，而不是等缺陷表单提交后才停。
+     */
+    fun stopRecordingKeep(ctx: Context, runId: String): JSONObject =
+        postJson(
+            ctx,
+            "/api/test/runs/$runId/rec",
+            JSONObject().put("action", "stop").put("keep", true),
+            retries = 1
+        )
+
+    /**
      * 工位心跳：服务端只按 `station_heartbeats` 里最后一次心跳判定「执行 App 在线」，
      * 不再靠「多久前有过接口请求」推测。没选工位（0）不发；失败静默，下一轮自动重试。
      */

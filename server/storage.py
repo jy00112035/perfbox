@@ -212,6 +212,7 @@ CREATE TABLE IF NOT EXISTS runs (
     rec_state TEXT DEFAULT '',
     rec_reason TEXT DEFAULT '',
     rec_updated_at REAL DEFAULT 0,
+    rec_keep INTEGER DEFAULT 0,
     created_at REAL,
     version_id INTEGER DEFAULT 0,
     executor_version TEXT DEFAULT '',
@@ -505,6 +506,7 @@ class Store:
             self._ensure_column("runs", "rec_state", "TEXT DEFAULT ''")
             self._ensure_column("runs", "rec_reason", "TEXT DEFAULT ''")
             self._ensure_column("runs", "rec_updated_at", "REAL DEFAULT 0")
+            self._ensure_column("runs", "rec_keep", "INTEGER DEFAULT 0")
             for column, decl in NEW_CASE_COLUMNS:
                 self._ensure_column("cases", column, decl)
             self._ensure_column("assignments", "version_id", "INTEGER DEFAULT 0")
@@ -3054,6 +3056,16 @@ class Store:
             if not run or run["status"] != "running":
                 return {"ok": False, "run": dict(run) if run else {},
                         "bugs": [], "duplicates": 0}
+            # A fail click may already have stopped the recorder and uploaded
+            # video before the defect form was submitted. Do not downgrade that
+            # state back to pending: the upload is done and no second upload
+            # will arrive to flip it back.
+            existing_uploaded = (run["video_state"] or "none") == "uploaded"
+            if status == "fail":
+                video_state = "uploaded" if existing_uploaded else "pending"
+            else:
+                video_state = "none"
+            rec_keep = 1 if (status == "fail" and int(run["rec_keep"] or 0)) else 0
             snap = {}
             if run["case_id"]:
                 row = self.db.execute(
@@ -3090,9 +3102,9 @@ class Store:
                 inserted.append(self._insert_bug_row(fields, actor_person_id, now))
             cur = self.db.execute(
                 "UPDATE runs SET status=?, note=?, ended_at=?, video_state=?, "
-                "block_type=?, skip_reason=?, client_version=? "
+                "rec_keep=?, block_type=?, skip_reason=?, client_version=? "
                 "WHERE id=? AND status='running'",
-                (status, note, now, video_state, str(block_type or "")[:40],
+                (status, note, now, video_state, rec_keep, str(block_type or "")[:40],
                  str(skip_reason or "")[:1000], str(client_version or "")[:32], rid))
             if cur.rowcount and status == "skip" and run["assignment_id"]:
                 other = self.db.execute(
@@ -3116,7 +3128,7 @@ class Store:
                                   (rid,)).fetchone()
             cur = self.db.execute(
                 "UPDATE runs SET status='cancelled', note=?, ended_at=?, "
-                "video='', video_state='none', uploaded_bytes=0 "
+                "video='', video_state='none', uploaded_bytes=0, rec_keep=0 "
                 "WHERE id=? AND status='running'",
                 (note, time.time(), rid))
             if cur.rowcount and row and row["assignment_id"]:
@@ -3129,6 +3141,18 @@ class Store:
         with self.lock:
             self.db.execute("UPDATE runs SET session_id=?, pkg=? WHERE id=?",
                             (session_id, pkg, rid))
+            self.db.commit()
+
+    def set_run_rec_keep(self, rid, keep):
+        """Persist the keep flag for a stop that may be replayed later.
+
+        A fail click can stop the recorder before the run is finished; if the
+        recorder is offline, replay_rec must still know this stop keeps the
+        video instead of deleting it.
+        """
+        with self.lock:
+            self.db.execute("UPDATE runs SET rec_keep=? WHERE id=?",
+                            (1 if keep else 0, rid))
             self.db.commit()
 
     def set_run_rec(self, rid, state, reason=""):

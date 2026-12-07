@@ -117,6 +117,7 @@ object Deficiencies {
         activity: Activity,
         existing: PendingBug?,
         defaultTitle: String,
+        onCancel: (() -> Unit)? = null,
         onSave: (PendingBug) -> Unit
     ) {
         val pad = Ui.dp(activity, 16)
@@ -219,8 +220,9 @@ object Deficiencies {
             .setTitle(if (existing == null) "添加缺陷" else "编辑缺陷")
             .setView(scroll)
             .setPositiveButton("保存", null)
-            .setNegativeButton("取消", null)
+            .setNegativeButton("取消") { _, _ -> onCancel?.invoke() }
             .create()
+        dialog.setOnCancelListener { onCancel?.invoke() }
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val t = title.text.toString().trim()
