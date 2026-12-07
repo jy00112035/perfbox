@@ -2891,6 +2891,7 @@ def main():
         tt = parse_line("11-21 11:05:56.123  4242  4300 D Unity   : native audio init")
         legacy = parse_line("11-21 11:05:56.123 E/GameEngine( 4242): boom")
         lg = RunLogCapture.__new__(RunLogCapture)
+        lg.full = False
         lg.app_pids = {4242}
         lg.pkg = "com.example.game"
         check("run log keeps target-pid verbose lines only",
