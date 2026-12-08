@@ -10,6 +10,7 @@ only leaves the fields (runs.session_id / runs.pkg) for stage 3 to fill.
 """
 
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -20,6 +21,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -27,7 +29,7 @@ import zipfile
 import caseimport
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from storage import (BLOCK_TYPES, BUG_PROBABILITIES, BUG_PROBABILITY_LABELS,
                      BUG_SEVERITIES, BUG_STATES, BUG_STATE_LABELS)
@@ -46,6 +48,8 @@ APK_DIR = Path(os.environ.get("PERFBOX_APKS") or (ROOT / "apks"))
 LOG_DIR = Path(os.environ.get("PERFBOX_LOGS") or (ROOT / "logs"))
 # 结果页「打包」产物；固定目录便于「打开文件夹」定位，环境变量给自测隔离用。
 EXPORTS = Path(os.environ.get("PERFBOX_EXPORTS") or (ROOT / "exports"))
+# 同一时间只让一个线程写 zip：大录像复制耗时，两个请求共用 .part 会互相踩。
+_PACKAGE_LOCK = threading.Lock()
 LOG_MAX_UPLOAD = 50 * 1024 * 1024   # --log-max-mb
 LOG_SEGMENT_SECONDS = 900           # 15-minute slices, agent-timed from log_start
 LOG_PART_TTL = 24 * 3600            # leftover *.part is a failed upload
@@ -3696,12 +3700,17 @@ def _package_file(run_id):
     return max(hits, key=lambda p: p.stat().st_mtime) if hits else None
 
 
-def _package_run(handler, hub, run_id):
+def _build_run_package(hub, run_id, shot=""):
+    """Build one zip for a run and return (path, name, contents).
+
+    Kept separate from the HTTP handler so the defect-detail route can reuse it
+    without parsing/answering a request. Videos are already compressed, so they
+    are stored as-is; deflating a 1 GB mp4 only burns CPU.
+    """
     run = hub.store.get_run(run_id)
     if not run:
         raise ApiError(404, "run_not_found", "该执行记录不存在")
-    body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
-    shot = str(body.get("screenshot") or "").strip()
+    shot = str(shot or "").strip()
     case = hub.store.get_case(run["case_id"]) or {}
     person = hub.store.get_person(run["person_id"]) or {}
     station = hub.store.get_station(run["station_id"]) or {}
@@ -3709,73 +3718,161 @@ def _package_run(handler, hub, run_id):
     name = _package_name(run, case)
     final = EXPORTS / name
     part = EXPORTS / (name + ".part")
-    added = {"logs": [], "video": [], "replay": False}
-    try:
-        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
-            seg_meta = {}
-            try:
-                seg_meta = {int(r["seg"]): r for r in hub.store.get_log_segments(run_id)}
-            except Exception:  # noqa: BLE001 - 元数据缺失时只影响说明文字
-                seg_meta = {}
-            log_rows = []
-            for _seg, path, _st in _log_files(run_id):
-                zf.write(path, "logs/" + path.name)
-                added["logs"].append(path.name)
-                log_rows.append((_seg, path.name))
-            for _seg, path, _st in _run_group_files(run_id):
-                zf.write(path, "video/" + path.name)
-                added["video"].append(path.name)
-            if shot:
-                raw = shot.split(",", 1)[-1] if shot.startswith("data:") else shot
-                try:
-                    blob = base64.b64decode(raw, validate=True)
-                except Exception:
-                    blob = b""
-                if blob:
-                    zf.writestr("replay.png", blob)
-                    added["replay"] = True
-            if not (added["logs"] or added["video"] or added["replay"]):
-                raise ApiError(400, "nothing_to_package",
-                               "该执行没有日志、视频或回放截图可打包")
-            lines = [
-                "PerfBox 执行打包",
-                "用例：%s %s" % (case.get("case_no") or "", case.get("title") or ""),
-                "run：%s" % run_id,
-                "执行人：%s  工位：%s" % (person.get("name") or "",
-                                        station.get("name") or ""),
-                "设备：%s" % (run.get("device") or ""),
-                "日志：%d 个（口径：main/system/crash/events，目标进程 V~F 全留、系统关键 tag 留 W+，起点回溯 10 秒）"
-                % len(added["logs"]),
-                "日志保留：仅失败/阻塞/跳过保留，pass 结单即丢",
-                "视频：%d 段" % len(added["video"]),
-                "回放截图：%s" % ("有" if added["replay"] else "无"),
-                "CPU 占用率：cpu_app（应用进程，多核按单核 100% 计，可超过 100%）",
-                "内存占用率：PSS/设备总内存；该 run 未采到总内存时按 "
-                "PSS/(PSS+可用内存) 估算，截图里会标注“估算”",
-            ]
-            for _seg, _name in log_rows:
-                meta = seg_meta.get(_seg) or {}
-                lines.append("  · 日志段 %02d：%s ~ %s（%s 行）"
-                             % (_seg, meta.get("started_at") or "-",
-                                meta.get("ended_at") or "-",
-                                meta.get("lines") or "-"))
-            zf.writestr("README.txt", "\n".join(lines) + "\n")
-        os.replace(str(part), str(final))
-        # 用例编号改过时旧名字的包也算同一个 run：只留最新这一个。
-        for old in list(EXPORTS.glob("*_run%s_*.zip" % run_id)):
-            if old.name != name:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-    except Exception:
+    added = {"logs": [], "video": [], "replay": False, "merged_log": ""}
+    with _PACKAGE_LOCK:
         try:
-            part.unlink()
-        except OSError:
-            pass
-        raise
+            with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
+                seg_meta = {}
+                try:
+                    seg_meta = {int(r["seg"]): r
+                                for r in hub.store.get_log_segments(run_id)}
+                except Exception:  # noqa: BLE001 - 元数据缺失时只影响说明文字
+                    seg_meta = {}
+                log_files = _log_files(run_id)
+                log_rows = []
+                for _seg, path, _st in log_files:
+                    zf.write(path, "logs/" + path.name,
+                             compress_type=zipfile.ZIP_DEFLATED)
+                    added["logs"].append(path.name)
+                    log_rows.append((_seg, path.name))
+                if log_files:
+                    merged = "logs/run.log"
+                    with zf.open(merged, "w") as dst:
+                        for _seg, path, _st in log_files:
+                            dst.write(("\n===== %s =====\n" % path.name)
+                                      .encode("utf-8"))
+                            try:
+                                with gzip.open(path, "rb") as src:
+                                    shutil.copyfileobj(src, dst)
+                            except OSError as exc:
+                                dst.write(("[PerfBox] 无法解压该日志段：%s\n" % exc)
+                                          .encode("utf-8"))
+                    added["merged_log"] = merged
+                for _seg, path, _st in _run_group_files(run_id):
+                    zf.write(path, "video/" + path.name,
+                             compress_type=zipfile.ZIP_STORED)
+                    added["video"].append(path.name)
+                if shot:
+                    raw = shot.split(",", 1)[-1] if shot.startswith("data:") else shot
+                    try:
+                        blob = base64.b64decode(raw, validate=True)
+                    except Exception:
+                        blob = b""
+                    if blob:
+                        zf.writestr("replay.png", blob)
+                        added["replay"] = True
+                if not (added["logs"] or added["video"] or added["replay"]):
+                    raise ApiError(400, "nothing_to_package",
+                                   "该执行没有日志、视频或回放截图可打包")
+                lines = [
+                    "PerfBox 执行打包",
+                    "用例：%s %s" % (case.get("case_no") or "", case.get("title") or ""),
+                    "run：%s" % run_id,
+                    "执行人：%s  工位：%s" % (person.get("name") or "",
+                                            station.get("name") or ""),
+                    "设备：%s" % (run.get("device") or ""),
+                    "日志：%d 个（口径：main/system/crash/events，目标进程 V~F 全留、系统关键 tag 留 W+，起点回溯 10 秒）"
+                    % len(added["logs"]),
+                    "合并日志：%s" % (added["merged_log"] or "无"),
+                    "日志保留：仅失败/阻塞/跳过保留，pass 结单即丢",
+                    "视频：%d 段" % len(added["video"]),
+                    "回放截图：%s" % ("有" if added["replay"] else "无"),
+                    "CPU 占用率：cpu_app（应用进程，多核按单核 100% 计，可超过 100%）",
+                    "内存占用率：PSS/设备总内存；该 run 未采到总内存时按 "
+                    "PSS/(PSS+可用内存) 估算，截图里会标注“估算”",
+                ]
+                for _seg, _name in log_rows:
+                    meta = seg_meta.get(_seg) or {}
+                    lines.append("  · 日志段 %02d：%s ~ %s（%s 行）"
+                                 % (_seg, meta.get("started_at") or "-",
+                                    meta.get("ended_at") or "-",
+                                    meta.get("lines") or "-"))
+                zf.writestr("README.txt", "\n".join(lines) + "\n")
+            os.replace(str(part), str(final))
+            # 用例编号改过时旧名字的包也算同一个 run：只留最新这一个。
+            for old in list(EXPORTS.glob("*_run%s_*.zip" % run_id)):
+                if old.name != name:
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+        except Exception:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise
+    return final, name, added
+
+
+def _package_run(handler, hub, run_id):
+    body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
+    shot = str(body.get("screenshot") or "").strip()
+    final, name, added = _build_run_package(hub, run_id, shot)
     handler._json({"ok": True, "path": str(final), "name": name,
                    "bytes": final.stat().st_size, "contents": added})
+
+
+def _package_bug(handler, hub, bug_id):
+    """Package the run linked to one defect, for the defect-detail download."""
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found", "该缺陷不存在")
+    _bug_visible(handler, hub, bug)
+    run_id = str(bug.get("run_id") or "").strip()
+    if not run_id:
+        raise ApiError(400, "no_run", "该缺陷没有关联执行记录，无法打包日志和录像")
+    final, name, added = _build_run_package(hub, run_id)
+    handler._json({
+        "ok": True,
+        "name": name,
+        "bytes": final.stat().st_size,
+        "contents": added,
+        "download_url": "/api/test/bugs/%d/package/download" % bug_id,
+    })
+
+
+def _download_bug_package(handler, hub, bug_id):
+    """Stream the latest package for the defect's run as a zip attachment."""
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found", "该缺陷不存在")
+    _bug_visible(handler, hub, bug)
+    run_id = str(bug.get("run_id") or "").strip()
+    if not run_id:
+        raise ApiError(400, "no_run", "该缺陷没有关联执行记录，无法打包日志和录像")
+    path = _package_file(run_id)
+    if not path:
+        raise ApiError(404, "not_packaged", "还没有打包，请先点「打包下载」")
+    try:
+        if path.resolve().parent != EXPORTS.resolve():
+            raise ApiError(404, "not_packaged", "压缩包不存在，请重新打包")
+        size = path.stat().st_size
+    except OSError:
+        raise ApiError(404, "not_packaged", "压缩包不存在，请重新打包")
+    name = path.name
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") \
+        or "perfbox-package.zip"
+    disposition = ('attachment; filename="%s"; filename*=UTF-8\'\'%s'
+                   % (ascii_name, quote(name, safe="")))
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/zip")
+    handler.send_header("Content-Length", str(size))
+    handler.send_header("Content-Disposition", disposition)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    if handler.command == "HEAD":
+        return
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+    except OSError:
+        handler.close_connection = True
 
 
 def _reveal_package(handler, hub, run_id):
@@ -4246,8 +4343,10 @@ _TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
 _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
                   r"history/[0-9A-Za-z._-]+", r"app/download/.+",
                   r"video/.+", r"log/.+", r"bugs(/\d+)?",
+                  r"bugs/\d+/package/download",
                   r"bugs/\d+/regression", r"recorders")
 _TESTER_POST_RE = (r"runs/[^/]+/(result|cancel|rec)",
+                   r"bugs/\d+/package",
                    r"bugs/\d+/regression/result")
 
 
@@ -4402,6 +4501,9 @@ def handle(handler, method, path, query):
                 return _bugs_mine(handler, hub, query)
             if route == "regressions":
                 return _list_regressions(handler, hub, query)
+            m = re.fullmatch(r"bugs/(\d+)/package/download", route)
+            if m:
+                return _download_bug_package(handler, hub, int(m.group(1)))
             m = re.fullmatch(r"bugs/(\d+)/regression", route)
             if m:
                 return _bug_regression(handler, hub, int(m.group(1)))
@@ -4473,6 +4575,9 @@ def handle(handler, method, path, query):
                 return _create_person(handler, hub)
             if route == "bugs":
                 return _create_bug(handler, hub)
+            m = re.fullmatch(r"bugs/(\d+)/package", route)
+            if m:
+                return _package_bug(handler, hub, int(m.group(1)))
             m = re.fullmatch(r"bugs/(\d+)/state", route)
             if m:
                 return _bug_state(handler, hub, int(m.group(1)))

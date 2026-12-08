@@ -1087,6 +1087,34 @@ def main():
               len(pkg_zips) == 1 and pkg_zips[0].is_file(),
               "zips=%s" % [p.name for p in pkg_zips])
 
+        # 缺陷详情打包：复用 run 包，并提供 ZIP 附件下载。
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("UPDATE bugs SET run_id=? WHERE id=?", (rid, bug["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+        st_bpkg, _, body_bpkg = api_auth(
+            "POST", "/api/test/bugs/%s/package" % bug["id"], {})
+        bpkg = json.loads(body_bpkg or "{}")
+        st_bdl, hdr_bdl, blob_bdl = api_auth(
+            "GET", "/api/test/bugs/%s/package/download" % bug["id"])
+        check("bug detail package downloads the linked run as a zip",
+              st_bpkg == 200 and st_bdl == 200
+              and (hdr_bdl.get("Content-Type") or "") == "application/zip"
+              and "attachment" in (hdr_bdl.get("Content-Disposition") or "")
+              and blob_bdl[:2] == b"PK"
+              and bpkg.get("download_url") ==
+              "/api/test/bugs/%s/package/download" % bug["id"],
+              "package=%s download=%s type=%s bytes=%s" %
+              (st_bpkg, st_bdl, hdr_bdl.get("Content-Type"), len(blob_bdl)))
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("UPDATE bugs SET run_id='' WHERE id=?", (bug["id"],))
+            conn.commit()
+        finally:
+            conn.close()
+
         st_vdel, _, body_vdel = api("DELETE", "/api/test/runs/%s/video" % rid)
         vdel = json.loads(body_vdel)
         st_vdel_again, _, body_vdel_again = api(
@@ -2747,7 +2775,9 @@ def main():
               st_lpkg == 200 and lcontents.get("logs") == ["%s-01.log.gz" % log_rid,
                                                            "%s-02.log.gz" % log_rid]
               and lcontents.get("video") == [] and lcontents.get("replay") is False
-              and ("logs/%s-01.log.gz" % log_rid) in lnames,
+              and lcontents.get("merged_log") == "logs/run.log"
+              and ("logs/%s-01.log.gz" % log_rid) in lnames
+              and "logs/run.log" in lnames,
               "status=%s contents=%s names=%s" % (st_lpkg, lcontents, lnames))
 
         # 结束主 run（fail：日志按口径保留），释放工位后验证取消 run 拒收迟到段。

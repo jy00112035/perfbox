@@ -37,6 +37,7 @@
     resultPage: 1, resultPageSize: 50, resultTotal: 0,
     resultFilters: { station: '', video: '', log: '' },
     packaging: new Set(), packages: {},
+    bugPackaging: new Set(),
     me: null, role: (SESSION && SESSION.role) || 'tester',
     permissions: (SESSION && SESSION.permissions) || null,
     bugs: [], bugPage: 1, bugTotal: 0, bugFilters: {}, bugFocus: null,
@@ -2025,6 +2026,37 @@
     }
   }
 
+  async function packageBug(bugId, btn) {
+    if (state.bugPackaging.has(bugId)) return;
+    state.bugPackaging.add(bugId);
+    const label = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '打包中…';
+    }
+    try {
+      const res = await api('/api/test/bugs/' + encodeURIComponent(bugId) + '/package', {
+        method: 'POST',
+      });
+      toast('已打包 ' + res.name + '（' + fmtSize(res.bytes) + '），开始下载…');
+      const a = document.createElement('a');
+      a.href = res.download_url ||
+        ('/api/test/bugs/' + encodeURIComponent(bugId) + '/package/download');
+      a.download = res.name || '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      state.bugPackaging.delete(bugId);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = label || '打包下载';
+      }
+    }
+  }
+
   async function revealPackage(runId) {
     try {
       const res = await api('/api/test/runs/' + encodeURIComponent(runId) + '/reveal',
@@ -3605,6 +3637,9 @@
         links.push('<a class="op-link" href="' + esc(run.video) +
           '" target="_blank">录像</a>');
       }
+      links.push('<button class="btn" data-bug-package="' + esc(data.bug.id) +
+        '" title="把该执行记录的运行日志和录像打成一个 ZIP，下载到本地">' +
+        '打包下载（日志+录像）</button>');
       $('bm-run-links').innerHTML = links.join(' ');
     } else {
       $('bm-run-links').innerHTML = '';
@@ -4112,6 +4147,11 @@
       if (hit) moveBug(hit.dataset.bugState).catch((e) => toast(e.message, true));
     });
     $('bm-run-links').addEventListener('click', (ev) => {
+      const pack = ev.target.closest('[data-bug-package]');
+      if (pack) {
+        packageBug(pack.dataset.bugPackage, pack);
+        return;
+      }
       const hit = ev.target.closest('[data-log-run]');
       if (hit) openLogs(hit.dataset.logRun);
     });
