@@ -3588,6 +3588,49 @@
       (state.bugFilters.run_id ? ' · 已按执行记录过滤' : '');
   }
 
+  async function exportBugs(btn) {
+    // 导出当前筛选下的全部缺陷，不带 page/page_size，服务端一次返回 xlsx。
+    const params = new URLSearchParams(bugQuery());
+    params.delete('page');
+    params.delete('page_size');
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '导出中…';
+    try {
+      const res = await fetch(withToken('/api/test/bugs/export?' + params.toString()),
+                              { credentials: 'same-origin' });
+      if (!res.ok) {
+        let data = {};
+        try { data = await res.json(); } catch (err) { data = {}; }
+        throw new Error(data.message || data.error || ('HTTP ' + res.status));
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('Content-Disposition') || '';
+      let name = 'PerfBox_缺陷清单.xlsx';
+      const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+      const plain = /filename="?([^";]+)"?/i.exec(cd);
+      if (star) {
+        try { name = decodeURIComponent(star[1]); } catch (err) { name = star[1]; }
+      } else if (plain) {
+        name = plain[1];
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('已导出 ' + name);
+    } catch (err) {
+      toast('导出失败：' + err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
   async function openBug(bugId) {
     const data = await api('/api/test/bugs/' + bugId);
     state.bugDetail = data.bug;
@@ -4092,6 +4135,9 @@
       state.bugPage = 1;
       state.bugFilters = {};
       loadBugs().catch((e) => toast(e.message, true));
+    });
+    $('bug-export').addEventListener('click', () => {
+      exportBugs($('bug-export')).catch((e) => toast(e.message, true));
     });
     $('bug-q').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') $('bug-search').click();

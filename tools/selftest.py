@@ -519,6 +519,41 @@ def main():
         check("bug update rejects an unknown probability",
               st_upd_bad == 400, "status=%s" % st_upd_bad)
 
+        # 缺陷清单导出：当前筛选（这里用唯一标题）→ xlsx，且不受列表分页影响。
+        exp_query = urllib.parse.urlencode({"q": "概率字段自测 " + tag})
+        st_exp, exp_headers, exp_body = api_auth(
+            "GET", "/api/test/bugs/export?" + exp_query)
+        exp_rows = []
+        if st_exp == 200:
+            try:
+                exp_rows, _ = caseimport._read_xlsx(exp_body)
+            except Exception:
+                exp_rows = []
+        exp_header = exp_rows[0] if exp_rows else []
+        exp_col = {name: i for i, name in enumerate(exp_header)}
+        exp_data = exp_rows[1:] if len(exp_rows) > 1 else []
+        exp_bug_idx = exp_col.get("缺陷编号")
+        exp_row = next((r for r in exp_data
+                        if exp_bug_idx is not None and exp_bug_idx < len(r)
+                        and r[exp_bug_idx] == bug.get("bug_no")), [])
+        check("bug export returns a filtered xlsx with Chinese labels",
+              st_exp == 200
+              and "spreadsheetml.sheet" in (exp_headers.get("Content-Type") or "")
+              and exp_body[:2] == b"PK"
+              and exp_col.get("缺陷编号") is not None
+              and bool(exp_row)
+              and exp_row[exp_col["严重程度"]] == "一般"
+              and exp_row[exp_col["出现概率"]] == "高概率"
+              and exp_row[exp_col["标题"]] == "概率字段自测 " + tag,
+              "status=%s rows=%s" % (st_exp, len(exp_data)))
+
+        st_exp_bad, _, exp_bad_body = api_auth(
+            "GET", "/api/test/bugs/export?severity=bogus")
+        check("bug export rejects an unknown severity filter",
+              st_exp_bad == 400
+              and json.loads(exp_bad_body).get("error") == "severity_invalid",
+              "status=%s" % st_exp_bad)
+
         _, _, scoped_body = api("GET", "/api/test/cases?q=%s&version_id=%s" %
                                 (tag, base_ver.get("id")))
         scoped = (json.loads(scoped_body).get("cases") or [{}])[0]

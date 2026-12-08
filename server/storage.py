@@ -437,6 +437,10 @@ BUG_STATE_LABELS = {
 }
 BUG_TERMINAL_STATES = ("closed", "rejected")
 BUG_SEVERITIES = ("blocker", "critical", "major", "minor", "trivial")
+BUG_SEVERITY_LABELS = {
+    "blocker": "致命", "critical": "严重", "major": "一般",
+    "minor": "轻微", "trivial": "提示",
+}
 # 出现概率：空串表示「未标注」，老数据一律留空，不臆测。
 BUG_PROBABILITIES = ("always", "high", "occasional", "rare", "once")
 BUG_PROBABILITY_LABELS = {

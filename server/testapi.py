@@ -27,12 +27,14 @@ import traceback
 import uuid
 import zipfile
 import caseimport
+import xlsxout
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
 from storage import (BLOCK_TYPES, BUG_PROBABILITIES, BUG_PROBABILITY_LABELS,
-                     BUG_SEVERITIES, BUG_STATES, BUG_STATE_LABELS)
+                     BUG_SEVERITIES, BUG_SEVERITY_LABELS, BUG_STATES,
+                     BUG_STATE_LABELS)
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -650,6 +652,88 @@ def _bugs(handler, hub, query):
                        {"value": s, "label": BUG_STATE_LABELS[s]} for s in BUG_STATES],
                    "severities": list(BUG_SEVERITIES),
                    "probabilities": _probability_options()})
+
+
+BUG_EXPORT_MAX = 10000
+_REG_STATE_LABELS = {"none": "未分配", "todo": "待回归", "doing": "回归中",
+                     "passed": "回归通过", "failed": "回归不通过",
+                     "cancelled": "已取消"}
+
+
+def _fmt_bug_time(ts):
+    try:
+        value = float(ts or 0)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M")
+
+
+def _export_bugs(handler, hub, query):
+    """导出当前筛选下的全部缺陷（忽略分页），返回 .xlsx 附件。
+
+    列表页的筛选参数原样复用；tester 仍按「自己提交/负责」收敛，和列表
+    接口保持同一可见范围。导出只读，不写数据库。
+    """
+    principal = handler._perfbox_principal
+    filters = _bug_filters(hub, query)
+    filters.pop("page", None)
+    filters.pop("page_size", None)
+    filters.pop("limit", None)
+    filters.pop("offset", None)
+    if principal and not principal.get("legacy") and principal["role"] == "tester":
+        filters["person_id"] = int(principal["person_id"] or 0)
+    rows, total = hub.store.list_bugs(limit=BUG_EXPORT_MAX, offset=0, **filters)
+    if total > BUG_EXPORT_MAX:
+        raise ApiError(400, "too_many_bugs",
+                       "筛选结果超过 %d 条，请缩小范围后再导出" % BUG_EXPORT_MAX)
+
+    project_names = {int(p["id"]): p.get("name") or ""
+                     for p in hub.store.list_projects(active_only=False)}
+    headers = ["缺陷编号", "标题", "严重程度", "状态", "项目", "版本",
+               "用例编号", "用例标题", "模块", "提交人", "处理人",
+               "出现概率", "概率说明", "测试环境", "来源", "关联执行记录",
+               "提交时间", "问题描述", "处理结果", "关闭时间", "回归状态"]
+    data = []
+    for row in rows:
+        reg_state = _regression_summary(hub, row["id"]).get("state") or "none"
+        data.append([
+            row.get("bug_no") or "",
+            row.get("title") or "",
+            BUG_SEVERITY_LABELS.get(row.get("severity"), row.get("severity") or ""),
+            BUG_STATE_LABELS.get(row.get("state"), row.get("state") or ""),
+            project_names.get(int(row.get("project_id") or 0), ""),
+            row.get("version_name") or "",
+            row.get("case_no_snapshot") or "",
+            row.get("case_title_snapshot") or "",
+            row.get("module_snapshot") or "",
+            row.get("reporter_name") or "",
+            row.get("assignee_name") or "",
+            BUG_PROBABILITY_LABELS.get(row.get("probability") or "", "未标注"),
+            row.get("probability_detail") or "",
+            row.get("environment") or "",
+            "执行端提交" if row.get("source") == "run" else "手工新建",
+            row.get("run_id") or "",
+            _fmt_bug_time(row.get("created_at")),
+            row.get("description") or "",
+            row.get("resolution") or "",
+            _fmt_bug_time(row.get("closed_at")),
+            _REG_STATE_LABELS.get(reg_state, reg_state),
+        ])
+
+    blob = xlsxout.build_xlsx(
+        headers, data, sheet_name="缺陷清单",
+        widths=[14, 44, 10, 10, 16, 12, 18, 42, 24, 10, 10, 10, 18, 32,
+                12, 24, 18, 70, 36, 18, 12])
+    filename = "PerfBox_缺陷清单_%s.xlsx" % datetime.now().strftime("%Y%m%d_%H%M")
+    ascii_name = "perfbox-bugs-%s.xlsx" % datetime.now().strftime("%Y%m%d-%H%M")
+    handler._send(blob, xlsxout.XLSX_TYPE, 200, {
+        "Content-Disposition":
+            'attachment; filename="%s"; filename*=UTF-8\'\'%s'
+            % (ascii_name, quote(filename)),
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 def _bug_detail(handler, hub, bug_id):
@@ -4337,7 +4421,8 @@ def _auth_handle(handler, hub, method, route, query):
 
 _TESTER_GET = ("bootstrap", "cases", "cases/tree", "cases/types", "cases/ids",
                "projects", "versions", "tasks", "results", "results/history",
-               "persons", "stations", "app/version", "bugs/mine", "regressions")
+               "persons", "stations", "app/version", "bugs/mine",
+               "bugs/export", "regressions")
 _TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
                 "app/report", "bugs")
 _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
@@ -4497,6 +4582,8 @@ def handle(handler, method, path, query):
                 return _results_history(handler, hub, query)
             if route == "bugs":
                 return _bugs(handler, hub, query)
+            if route == "bugs/export":
+                return _export_bugs(handler, hub, query)
             if route == "bugs/mine":
                 return _bugs_mine(handler, hub, query)
             if route == "regressions":
