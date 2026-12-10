@@ -11,6 +11,7 @@ object Runs {
         "fail" -> "fail 失败"
         "skip" -> "skip 暂缓"
         "blocked" -> "blocked 阻塞"
+        "duplicate" -> "dup 重复"
         "running" -> "执行中"
         "voided" -> "已作废"
         else -> status.ifEmpty { "未知" }
@@ -21,6 +22,7 @@ object Runs {
         "fail" -> Ui.FAIL
         "skip", "voided" -> Ui.SKIP
         "blocked" -> Ui.WARN
+        "duplicate" -> 0xFF6D28D9.toInt()
         "running" -> Ui.ACCENT
         else -> Ui.MUTED
     }

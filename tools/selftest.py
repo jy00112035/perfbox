@@ -1043,6 +1043,85 @@ def main():
                row.get("executor_version"), row.get("executor_code"),
                perf.get("samples")))
 
+        # 第五种执行结果「重复 bug」：必须关联同项目已存在缺陷，不新建/不回写。
+        # 用独立的人跑这条，避免污染后面按 pid 统计的「今日完成」列表。
+        base_bug = (json.loads(body_res).get("bugs") or [{}])[0]
+        _, _, dper_body = api("POST", "/api/test/persons",
+                              {"name": "自测重复员-" + tag})
+        dpid = json.loads(dper_body).get("id")
+        _, _, dv_body = api("GET", "/api/test/cases?version_id=%s&page_size=50" % avid)
+        dv_cases = [c for c in json.loads(dv_body).get("cases") or [] if c["id"] != cid]
+        dcase_id = dv_cases[0]["id"] if dv_cases else cid
+        _, _, drun_body = api("POST", "/api/test/runs", {
+            "case_id": dcase_id, "person_id": dpid, "station_id": sid,
+            "version_id": avid})
+        drid = json.loads(drun_body).get("run_id")
+        st_dcan, _, dcan_body = api(
+            "GET", "/api/test/runs/%s/duplicate-bugs" % drid)
+        dcan = json.loads(dcan_body or "{}")
+        st_dsearch, _, dsearch_body = api(
+            "GET", "/api/test/runs/%s/duplicate-bugs?q=%s"
+            % (drid, urllib.parse.quote(str(base_bug.get("bug_no") or ""))))
+        dsearch = json.loads(dsearch_body or "{}")
+        st_dneed, _, dneed = api("POST", "/api/test/runs/%s/result" % drid,
+                                 {"status": "duplicate"})
+        st_dmiss, _, dmiss = api("POST", "/api/test/runs/%s/result" % drid, {
+            "status": "duplicate", "dup_bug_id": 99999999})
+        st_dok, _, dok = api("POST", "/api/test/runs/%s/result" % drid, {
+            "status": "duplicate", "dup_bug_id": base_bug.get("id")})
+        dout = json.loads(dok or "{}")
+        _, _, dlist_body = api("GET", "/api/test/results?case_id=%s&page_size=10"
+                               % dcase_id)
+        drow = (json.loads(dlist_body).get("results") or [{}])[0]
+        st_dexp, dhdr, dblob = api(
+            "GET", "/api/test/results/export?case_id=%s" % dcase_id)
+        sheet_xml = ""
+        try:
+            with zipfile.ZipFile(io.BytesIO(dblob)) as zf:
+                sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        except Exception:
+            sheet_xml = ""
+        conn = sqlite3.connect(str(db))
+        try:
+            run_row = conn.execute(
+                "SELECT dup_bug_id, dup_bug_no, video_state, log_state "
+                "FROM runs WHERE id=?", (drid,)).fetchone()
+            bug_state = conn.execute("SELECT state FROM bugs WHERE id=?",
+                                     (base_bug.get("id"),)).fetchone()
+        finally:
+            conn.close()
+        check("test duplicate result links an existing bug without side effects",
+              st_dcan == 200 and dcan.get("mode") == "suggest"
+              and st_dsearch == 200
+              and any(b.get("id") == base_bug.get("id")
+                      for b in dsearch.get("bugs") or [])
+              and st_dneed == 400 and json.loads(dneed).get("error") == "dup_bug_required"
+              and st_dmiss == 400
+              and json.loads(dmiss).get("error") == "dup_bug_not_found"
+              and st_dok == 200 and dout.get("status") == "duplicate"
+              and dout.get("dup_bug_no") == base_bug.get("bug_no")
+              and dout.get("bugs") == []
+              and drow.get("status") == "duplicate"
+              and drow.get("dup_bug_no") == base_bug.get("bug_no")
+              and drow.get("bug_count") == 0
+              and run_row and run_row[0] == base_bug.get("id")
+              and run_row[1] == base_bug.get("bug_no")
+              and run_row[2] in ("none", "discarded") and run_row[3] == "none"
+              and bug_state and bug_state[0] == "pending",
+              "need=%s miss=%s ok=%s row=%s run=%s" %
+              (st_dneed, st_dmiss, st_dok,
+               (drow.get("status"), drow.get("dup_bug_no"), drow.get("bug_count")),
+               run_row))
+        check("test results xlsx export includes duplicate status and bug number",
+              st_dexp == 200 and "spreadsheetml" in
+              (dhdr.get("Content-Type") or "")
+              and "关联缺陷编号" in sheet_xml
+              and "重复" in sheet_xml
+              and str(base_bug.get("bug_no")) in sheet_xml,
+              "status=%s type=%s hit=%s" %
+              (st_dexp, dhdr.get("Content-Type"),
+               str(base_bug.get("bug_no")) in sheet_xml))
+
         # 回放数据也能走 HTTP：结果页「打包」靠它在前端重绘快照。
         st_hist, _, body_hist = api("GET", "/api/test/history/%s" % run_session)
         hist = json.loads(body_hist or "{}")

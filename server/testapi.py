@@ -76,7 +76,10 @@ MAX_UPLOAD = 500 * 1024 * 1024      # single-file cap, --artifact-max-mb
 PART_TTL = 24 * 3600                # leftover *.part is a failed upload
 VIDEO_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}(?:-[0-9]{2})?\.mp4$")
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
-RESULT_STATUSES = ("pass", "fail", "skip", "blocked")
+RESULT_STATUSES = ("pass", "fail", "skip", "blocked", "duplicate")
+# 重复 bug 弹框：默认两段各列 10 条；搜索最多返回 50 条。
+DUP_CANDIDATE_LIMIT = 10
+DUP_SEARCH_LIMIT = 50
 LOG_STATES = ("none", "pending", "uploaded", "partial", "failed",
               "expired", "deleted", "discarded")
 VIDEO_STATES = ("none", "pending", "uploaded", "expired", "deleted", "discarded")
@@ -2261,7 +2264,7 @@ def _run_case(hub, case_id):
 # 口径：只有 fail 保留日志。pass/skip/blocked 结单瞬间丢弃（服务端删段 + 通知
 # 采集端删本地）；采集端平时照常采集，保证 fail 时能回溯到当时的现场。
 # 取消/删除/过期同样不再接收迟到段。
-LOG_DISCARD_STATUSES = ("pass", "skip", "blocked")
+LOG_DISCARD_STATUSES = ("pass", "skip", "blocked", "duplicate")
 
 
 def _log_enabled(hub, device):
@@ -2634,7 +2637,8 @@ def _run_result(handler, hub, run_id):
     body = _json_body(handler)
     status = str(body.get("status") or "")
     if status not in RESULT_STATUSES:
-        raise ApiError(400, "status_invalid", "status must be pass/fail/skip/blocked")
+        raise ApiError(400, "status_invalid",
+                       "status must be pass/fail/skip/blocked/duplicate")
     note = str(body.get("note") or "")[:2000]
     block_type = _text(body.get("block_type"), 40)
     skip_reason = str(body.get("skip_reason") or "")[:1000]
@@ -2650,6 +2654,8 @@ def _run_result(handler, hub, run_id):
         if run["status"] == status:
             handler._json({"ok": True, "duplicate": True, "run_id": run_id,
                            "expect_video": run["video_state"] == "pending",
+                           "dup_bug_id": int(run.get("dup_bug_id") or 0),
+                           "dup_bug_no": run.get("dup_bug_no") or "",
                            "bugs": [{"id": b["id"], "bug_no": b["bug_no"]}
                                     for b in hub.store.bugs_for_run(run_id)]})
             return
@@ -2697,18 +2703,42 @@ def _run_result(handler, hub, run_id):
         if not note.strip():
             raise ApiError(400, "block_note_required",
                            "阻塞必须填写说明")
-    # 只有 fail 保留录像与日志；pass/skip/blocked 结单即丢。
+    # 重复 bug：只能关联当前项目里已存在的缺陷。不新建、不回写原缺陷，
+    # 只在 runs 上记录关联编号；找不到 / 跨项目直接拒绝，不存中间态。
+    dup_bug_id = _int_field(body.get("dup_bug_id") or 0, "dup_bug_id", 0)
+    dup_bug_no = ""
+    if status == "duplicate":
+        if dup_bug_id <= 0:
+            raise ApiError(400, "dup_bug_required",
+                           "提交「重复」必须关联一条已存在的缺陷")
+        bug = hub.store.get_bug(dup_bug_id)
+        if not bug or int(bug.get("deleted_at") or 0):
+            raise ApiError(400, "dup_bug_not_found",
+                           "关联的缺陷不存在或已删除")
+        case = hub.store.get_case(int(run["case_id"])) or {}
+        run_project = int(case.get("project_id") or 0)
+        if int(bug.get("project_id") or 0) != run_project:
+            raise ApiError(400, "dup_bug_project_mismatch",
+                           "只能关联当前项目的缺陷，不能跨项目")
+        dup_bug_no = bug.get("bug_no") or ""
+    elif dup_bug_id:
+        raise ApiError(400, "dup_bug_not_allowed",
+                       "只有「重复」可以关联已有缺陷")
+    # 只有 fail 保留录像与日志；pass/skip/blocked/duplicate 结单即丢。
     keep_media = status == "fail"
     video_state = "pending" if keep_media else "none"
     outcome = hub.store.finish_run_with_bugs(
         run_id, status, note, video_state, bugs=bugs, block_type=block_type,
         skip_reason=skip_reason, client_version=client_version,
+        dup_bug_id=dup_bug_id, dup_bug_no=dup_bug_no,
         actor_person_id=int(run.get("person_id") or 0))
     if not outcome.get("ok"):  # raced with another submit
         run = hub.store.get_run(run_id)
         if run["status"] == status:
             handler._json({"ok": True, "duplicate": True, "run_id": run_id,
                            "expect_video": run["video_state"] == "pending",
+                           "dup_bug_id": int(run.get("dup_bug_id") or 0),
+                           "dup_bug_no": run.get("dup_bug_no") or "",
                            "bugs": [{"id": b["id"], "bug_no": b["bug_no"]}
                                     for b in hub.store.bugs_for_run(run_id)]})
             return
@@ -2741,6 +2771,7 @@ def _run_result(handler, hub, run_id):
         _purge_log_group(hub, run_id, "discarded")
     handler._json({"ok": True, "duplicate": False, "run_id": run_id,
                    "status": status, "expect_video": video_state == "pending",
+                   "dup_bug_id": dup_bug_id, "dup_bug_no": dup_bug_no,
                    "recorder_online": recorder_online,
                    "rec_state": hub.store.get_run(run_id)["rec_state"],
                    "bugs": [{"id": b["id"], "bug_no": b["bug_no"],
@@ -2896,6 +2927,8 @@ def _result_row(hub, row, stats=None):
         "status": row["status"], "note": row.get("note") or "",
         "block_type": row.get("block_type") or "",
         "skip_reason": row.get("skip_reason") or "",
+        "dup_bug_id": int(row.get("dup_bug_id") or 0),
+        "dup_bug_no": row.get("dup_bug_no") or "",
         "client_version": row.get("client_version") or "",
         "bug_count": int(row.get("bug_count") or 0),
         "started_at": row.get("started_at"), "ended_at": row.get("ended_at"),
@@ -3056,6 +3089,143 @@ def _results_history(handler, hub, query):
                    "include_voided": include_voided, "q": q})
 
 
+def _run_duplicate_bugs(handler, hub, run_id, query):
+    """重复 bug 的候选缺陷：先本用例历史，再同模块近期；有 q 时全项目模糊搜。
+
+    只返回当前项目、未删除的缺陷；不会创建或修改任何缺陷。
+    """
+    run = hub.store.get_run(run_id)
+    if not run:
+        raise ApiError(404, "run_not_found")
+    if run.get("status") != "running":
+        raise ApiError(409, "run_finished", "本次执行已结单，不能再关联缺陷")
+    case = hub.store.get_case(int(run["case_id"])) or {}
+    project_id = int(case.get("project_id") or 0)
+    if not project_id:
+        raise ApiError(400, "project_required", "当前用例没有关联项目，无法选择缺陷")
+    q = _q(query, "q", "").strip()[:100]
+    if q:
+        rows, _ = hub.store.list_bugs(project_id=project_id, q=q,
+                                      limit=DUP_SEARCH_LIMIT)
+        handler._json({"mode": "search", "q": q,
+                       "bugs": [_dup_bug_row(r) for r in rows]})
+        return
+    case_rows, _ = hub.store.list_bugs(
+        project_id=project_id, case_id=int(run["case_id"]),
+        limit=DUP_CANDIDATE_LIMIT)
+    module = " / ".join(
+        [x for x in (case.get("module_l1"), case.get("module_l2"),
+                     case.get("module_l3")) if x])
+    module_rows = []
+    if module:
+        rows, _ = hub.store.list_bugs(
+            project_id=project_id, module=module,
+            limit=DUP_CANDIDATE_LIMIT * 2)
+        seen = {int(r["id"]) for r in case_rows}
+        module_rows = [r for r in rows if int(r["id"]) not in seen][:DUP_CANDIDATE_LIMIT]
+    handler._json({
+        "mode": "suggest", "project_id": project_id,
+        "case_bugs": [_dup_bug_row(r) for r in case_rows],
+        "module_bugs": [_dup_bug_row(r) for r in module_rows],
+    })
+
+
+def _dup_bug_row(row):
+    return {
+        "id": int(row["id"]),
+        "bug_no": row.get("bug_no") or "",
+        "title": row.get("title") or "",
+        "severity": row.get("severity") or "",
+        "state": row.get("state") or "",
+        "module": row.get("module_snapshot") or "",
+    }
+
+
+_RESULT_STATUS_LABELS = {"pass": "通过", "fail": "失败", "skip": "跳过",
+                         "blocked": "阻塞", "duplicate": "重复",
+                         "error": "异常", "running": "执行中",
+                         "cancelled": "已作废"}
+RESULTS_EXPORT_MAX = 10000
+
+
+def _results_export(handler, hub, query):
+    """导出当前筛选下的执行结果（不分页），返回 .xlsx 附件。"""
+    case_id = _q(query, "case_id", "")
+    person_id = _q(query, "person_id", "")
+    version_id = _q(query, "version_id", "")
+    project_id = _q(query, "project_id", "")
+    status = _q(query, "status", "")
+    station_id = _q(query, "station_id", "")
+    log_state = _q(query, "log_state", "")
+    video_state = _q(query, "video_state", "")
+    q = _q(query, "q", "").strip()[:100]
+    if status and status not in RESULT_STATUSES + ("running", "error", "cancelled"):
+        raise ApiError(400, "status_invalid")
+    latest = _q(query, "latest", "1") not in ("0", "false", "no")
+    kind = _q(query, "kind", "")
+    if kind and kind not in ("case", "regression", "all"):
+        raise ApiError(400, "kind_invalid")
+    day_start = day_end = None
+    date_text = _q(query, "date", "")
+    if date_text:
+        day_start, day_end = _day_range(date_text)
+    rows, total = hub.store.list_results(
+        case_id=_int_field(case_id, "case_id", 1) if case_id else None,
+        person_id=_int_field(person_id, "person_id", 1) if person_id else None,
+        status=status or None,
+        ended_start=None if (not day_start or status == "running") else day_start,
+        ended_end=None if (not day_start or status == "running") else day_end,
+        limit=RESULTS_EXPORT_MAX, offset=0,
+        version_id=_int_field(version_id, "version_id", 0) if version_id else 0,
+        project_id=_int_field(project_id, "project_id", 0) if project_id else 0,
+        station_id=_int_field(station_id, "station_id", 1) if station_id else 0,
+        log_state=log_state or "", video_state=video_state or "",
+        latest=latest, q=q, kind=kind or None)
+    if total > RESULTS_EXPORT_MAX:
+        raise ApiError(400, "too_many_results",
+                       "筛选结果超过 %d 条，请缩小范围后再导出" % RESULTS_EXPORT_MAX)
+    counts = hub.store.bug_counts_by_run([r["id"] for r in rows])
+    headers = ["开始时间", "结束时间", "用例编号", "用例标题", "模块",
+               "执行人", "工位", "结果", "关联缺陷编号", "缺陷数", "备注",
+               "版本", "耗时(秒)", "执行端版本", "录制端版本"]
+    data = []
+    for row in rows:
+        duration = ""
+        if row.get("ended_at") and row.get("started_at"):
+            duration = round(float(row["ended_at"]) - float(row["started_at"]), 1)
+        module = " / ".join(
+            [x for x in (row.get("module_l1"), row.get("module_l2"),
+                         row.get("module_l3")) if x])
+        data.append([
+            _fmt_bug_time(row.get("started_at")),
+            _fmt_bug_time(row.get("ended_at")),
+            row.get("case_no") or "",
+            row.get("case_title") or "",
+            module,
+            row.get("person_name") or "",
+            row.get("station_name") or "",
+            _RESULT_STATUS_LABELS.get(row["status"], row["status"]),
+            row.get("dup_bug_no") or "",
+            counts.get(row["id"], 0),
+            row.get("note") or "",
+            row.get("version_name") or "",
+            duration,
+            row.get("executor_version") or "",
+            row.get("recorder_version") or "",
+        ])
+    blob = xlsxout.build_xlsx(
+        headers, data, sheet_name="执行结果",
+        widths=[18, 18, 16, 44, 24, 10, 16, 10, 16, 8, 40, 14, 10, 14, 14])
+    filename = "PerfBox_执行结果_%s.xlsx" % datetime.now().strftime("%Y%m%d_%H%M")
+    ascii_name = "perfbox-results-%s.xlsx" % datetime.now().strftime("%Y%m%d-%H%M")
+    handler._send(blob, xlsxout.XLSX_TYPE, 200, {
+        "Content-Disposition":
+            'attachment; filename="%s"; filename*=UTF-8\'\'%s'
+            % (ascii_name, quote(filename)),
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 def _completed_row(hub, row, stats):
     stat = (stats or {}).get(row["id"]) or {}
     duration = None
@@ -3070,6 +3240,8 @@ def _completed_row(hub, row, stats):
         "suite": row.get("case_suite") or "",
         "priority": row.get("case_priority"),
         "status": row["status"], "note": row.get("note") or "",
+        "dup_bug_id": int(row.get("dup_bug_id") or 0),
+        "dup_bug_no": row.get("dup_bug_no") or "",
         "started_at": row.get("started_at"), "ended_at": row.get("ended_at"),
         "duration_s": duration,
         "attempt": stat.get("attempt"),
@@ -4736,11 +4908,13 @@ def _auth_handle(handler, hub, method, route, query):
 
 _TESTER_GET = ("bootstrap", "cases", "cases/tree", "cases/types", "cases/ids",
                "projects", "versions", "tasks", "results", "results/history",
+               "results/export",
                "persons", "stations", "app/version", "bugs/mine",
                "bugs/export", "regressions")
 _TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
                 "app/report", "bugs")
 _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
+                  r"runs/[^/]+/duplicate-bugs",
                   r"history/[0-9A-Za-z._-]+", r"app/download/.+",
                   r"video/.+", r"log/.+", r"bugs(/\d+)?",
                   r"bugs/\d+/package/download",
@@ -4783,7 +4957,8 @@ def _scope_query(handler, hub, principal, method, route, query):
         raise ApiError(403, "person_required", "账号未绑定测试员，请联系管理员")
     if method != "GET":
         return
-    if route in ("tasks", "runs/completed", "results", "results/history", "regressions"):
+    if route in ("tasks", "runs/completed", "results", "results/history",
+                 "results/export", "regressions"):
         current = _q(query, "person_id", "")
         if current and _int_field(current, "person_id", 0) != pid:
             raise ApiError(403, "forbidden", "只能查看自己的数据")
@@ -4799,7 +4974,7 @@ def _scope_run(handler, hub, principal, route):
     """A tester may only submit/cancel/record their own runs."""
     if principal.get("legacy") or principal["role"] != "tester":
         return
-    m = re.fullmatch(r"runs/([^/]+)/(result|cancel|rec)", route)
+    m = re.fullmatch(r"runs/([^/]+)/(result|cancel|rec|duplicate-bugs)", route)
     if not m:
         return
     run = hub.store.get_run(m.group(1))
@@ -4891,6 +5066,11 @@ def handle(handler, method, path, query):
                 return _tasks(handler, hub, query)
             if route == "results":
                 return _results(handler, hub, query)
+            if route == "results/export":
+                return _results_export(handler, hub, query)
+            m = re.fullmatch(r"runs/([^/]+)/duplicate-bugs", route)
+            if m:
+                return _run_duplicate_bugs(handler, hub, m.group(1), query)
             m = re.fullmatch(r"history/([0-9A-Za-z._-]+)", route)
             if m:
                 return _replay_history(handler, hub, m.group(1))

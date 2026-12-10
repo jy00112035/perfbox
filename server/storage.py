@@ -224,7 +224,9 @@ CREATE TABLE IF NOT EXISTS runs (
     log_segments INTEGER DEFAULT 0,
     log_bytes INTEGER DEFAULT 0,
     log_error TEXT DEFAULT '',
-    kind TEXT NOT NULL DEFAULT 'case'
+    kind TEXT NOT NULL DEFAULT 'case',
+    dup_bug_id INTEGER DEFAULT 0,
+    dup_bug_no TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_runs_case ON runs(case_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_assignment ON runs(assignment_id);
@@ -546,6 +548,9 @@ class Store:
             self._ensure_column("assignments", "kind", "TEXT NOT NULL DEFAULT 'case'")
             self._ensure_column("assignments", "bug_id", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "kind", "TEXT NOT NULL DEFAULT 'case'")
+            # 重复 bug：只记录关联的缺陷，不改原缺陷；老库补列后历史行是 0/''。
+            self._ensure_column("runs", "dup_bug_id", "INTEGER DEFAULT 0")
+            self._ensure_column("runs", "dup_bug_no", "TEXT DEFAULT ''")
             self._ensure_column("bug_events", "event_type", "TEXT NOT NULL DEFAULT 'state'")
             self._ensure_column("bug_events", "run_id", "TEXT DEFAULT ''")
             self.db.executescript(POST_MIGRATION_INDEXES)
@@ -3045,7 +3050,8 @@ class Store:
 
     def finish_run_with_bugs(self, rid, status, note="", video_state="none",
                              bugs=None, block_type="", skip_reason="",
-                             client_version="", actor_person_id=0):
+                             client_version="", actor_person_id=0,
+                             dup_bug_id=0, dup_bug_no=""):
         """Close a run, persist its defects and move the assignment atomically.
 
         One transaction covers: defect inserts, the run UPDATE and the skip
@@ -3106,10 +3112,12 @@ class Store:
                 inserted.append(self._insert_bug_row(fields, actor_person_id, now))
             cur = self.db.execute(
                 "UPDATE runs SET status=?, note=?, ended_at=?, video_state=?, "
-                "rec_keep=?, block_type=?, skip_reason=?, client_version=? "
+                "rec_keep=?, block_type=?, skip_reason=?, client_version=?, "
+                "dup_bug_id=?, dup_bug_no=? "
                 "WHERE id=? AND status='running'",
                 (status, note, now, video_state, rec_keep, str(block_type or "")[:40],
-                 str(skip_reason or "")[:1000], str(client_version or "")[:32], rid))
+                 str(skip_reason or "")[:1000], str(client_version or "")[:32],
+                 int(dup_bug_id or 0), str(dup_bug_no or "")[:32], rid))
             if cur.rowcount and status == "skip" and run["assignment_id"]:
                 other = self.db.execute(
                     "SELECT 1 FROM runs WHERE assignment_id=? AND status='running' "
@@ -3458,7 +3466,7 @@ class Store:
         with self.lock:
             row = self.db.execute(
                 "SELECT COUNT(*) FROM runs WHERE kind='case' AND person_id=? "
-                "AND (status IN ('pass','fail','blocked','error') "
+                "AND (status IN ('pass','fail','blocked','error','duplicate') "
                 "     OR (status='skip' AND (? <= 0 OR ended_at < ?))) "
                 "AND ended_at IS NOT NULL AND ended_at>=? AND ended_at<?",
                 (person_id, cutoff, cutoff, day_start, day_end)).fetchone()
@@ -3469,7 +3477,7 @@ class Store:
         with self.lock:
             row = self.db.execute(
                 "SELECT COUNT(*) FROM runs WHERE kind='regression' AND person_id=? "
-                "AND status IN ('pass','fail','blocked','error','skip') "
+                "AND status IN ('pass','fail','blocked','error','skip','duplicate') "
                 "AND ended_at IS NOT NULL AND ended_at>=? AND ended_at<?",
                 (person_id, day_start, day_end)).fetchone()
         return int(row[0])
@@ -3493,7 +3501,7 @@ class Store:
                 "SELECT COUNT(*) FROM runs WHERE status='running'").fetchone()[0]
             reg = self.db.execute(
                 "SELECT COUNT(*) FROM runs WHERE kind='regression' "
-                "AND status IN ('pass','fail','blocked','error','skip') "
+                "AND status IN ('pass','fail','blocked','error','skip','duplicate') "
                 "AND ended_at IS NOT NULL AND ended_at>=? AND ended_at<?",
                 (day_start, day_end)).fetchone()[0]
         counts = {r["status"]: int(r["n"]) for r in rows}
@@ -3507,6 +3515,7 @@ class Store:
             "skip": counts.get("skip", 0),
             "deferred": deferred,
             "blocked": counts.get("blocked", 0),
+            "duplicate": counts.get("duplicate", 0),
             "error": counts.get("error", 0),
             "running": int(running),
             "regression_done_today": int(reg),
@@ -3546,6 +3555,7 @@ class Store:
         pass_n = counts.get("pass", 0)
         fail_n = counts.get("fail", 0)
         blocked_n = counts.get("blocked", 0)
+        duplicate_n = counts.get("duplicate", 0)
         old_skip = counts.get("skip", 0) if cutoff <= 0 else 0
         new_skip = 0
         if cutoff > 0:
@@ -3556,7 +3566,7 @@ class Store:
                     " AND ".join(where),
                     [cutoff] + args).fetchone()[0]
             new_skip = counts.get("skip", 0) - int(old_skip)
-        executed = pass_n + fail_n + blocked_n + int(old_skip)
+        executed = pass_n + fail_n + blocked_n + duplicate_n + int(old_skip)
         done_cases = None
         assigned_cases = None
         completion_rate = None
@@ -3588,7 +3598,7 @@ class Store:
                 bug_args).fetchone()[0]
         # 回归单独统计：不进执行数/通过率/完成率，只在这里单列。
         reg_where = ["r.kind='regression'",
-                     "r.status IN ('pass','fail','blocked','error','skip')"]
+                     "r.status IN ('pass','fail','blocked','error','skip','duplicate')"]
         reg_args = []
         if version_id:
             reg_where.append("COALESCE(r.version_id,0)=?")
@@ -3616,6 +3626,7 @@ class Store:
             "pass": pass_n,
             "fail": fail_n,
             "blocked": blocked_n,
+            "duplicate": duplicate_n,
             "skipped": counts.get("skip", 0),
             "deferred": new_skip,
             "legacy_skipped": int(old_skip),
@@ -3629,7 +3640,8 @@ class Store:
             "defect_density": (round(bugs_total / float(executed), 4)
                                if executed else 0),
             "regression_runs": reg_pass + reg_fail + reg_counts.get("blocked", 0)
-                               + reg_counts.get("error", 0) + reg_counts.get("skip", 0),
+                               + reg_counts.get("error", 0) + reg_counts.get("skip", 0)
+                               + reg_counts.get("duplicate", 0),
             "regression_pass": reg_pass,
             "regression_fail": reg_fail,
             "regression_pass_rate": (round(reg_pass / float(reg_pass + reg_fail), 4)

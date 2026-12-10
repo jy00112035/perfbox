@@ -130,7 +130,8 @@
     return (bytes / 1048576).toFixed(1) + ' MB';
   };
   const STATUS_TEXT = {
-    pass: '通过', fail: '失败', skip: '跳过', blocked: '阻塞', running: '执行中', error: '异常',
+    pass: '通过', fail: '失败', skip: '跳过', blocked: '阻塞', duplicate: '重复',
+    running: '执行中', error: '异常',
   };
   const BLOCK_TEXT = {
     env_not_ready: '环境未就绪', device_issue: '设备问题',
@@ -1427,7 +1428,7 @@
                options: () => state.stations.map((s) => [String(s.id), s.name]) },
     status: { label: '结果', kind: 'select', options: () => [
       ['pass', '通过'], ['fail', '失败'], ['skip', '跳过'], ['blocked', '阻塞'],
-      ['running', '执行中'], ['error', '异常']] },
+      ['duplicate', '重复'], ['running', '执行中'], ['error', '异常']] },
     video: { label: '视频', kind: 'select', options: () => [
       ['none', '无视频'], ['pending', '待上传'], ['uploaded', '已上传'],
       ['expired', '已过期'], ['deleted', '已删除'], ['discarded', '不保留']] },
@@ -1628,6 +1629,7 @@
         (r.skip_reason ? '<div class="mono">暂缓：' + esc(r.skip_reason) + '</div>' : '') +
         noteCell(r) + '</td>' +
         '<td>' + bugCell(r) + '</td>' +
+        '<td>' + dupBugCell(r) + '</td>' +
         '<td class="num">' + (r.duration_s == null ? '—' : r.duration_s + 's') + '</td>' +
         '<td class="num">' + attemptCell(r) + '</td>' +
         '<td class="perf-cell">' + perf + '</td>' +
@@ -1639,10 +1641,17 @@
         '</tr>';
     });
     $('result-rows').innerHTML = rows.length ? rows.join('')
-      : '<tr class="empty-row"><td colspan="14">该条件下没有执行记录</td></tr>';
+      : '<tr class="empty-row"><td colspan="15">该条件下没有执行记录</td></tr>';
     $('result-meta').textContent = '共 ' + (data.total || 0) + ' 条' +
       (data.latest ? '（每人每用例只显示最新一次，看历史可查复测）' : '');
     markResultFilters();
+  }
+
+  // 重复 bug 关联的缺陷编号：只有 duplicate 才有，可点开原缺陷详情。
+  function dupBugCell(r) {
+    if (!r.dup_bug_no) return '<span class="dim">—</span>';
+    return '<button class="op-link mono" data-dup-bug="' + (r.dup_bug_id || 0) +
+      '">' + esc(r.dup_bug_no) + '</button>';
   }
 
   // 缺陷列：失败必须有缺陷，历史数据可能为空，这里如实显示。
@@ -2303,7 +2312,7 @@
   const HOME_LAMP_TEXT = { agent: '采集盒子', app: '执行 App', recorder: '录制手机' };
   const HOME_ORDER = { running: 0, recording: 0, error: 1, idle: 2, offline: 3 };
   const RESULT_TEXT = { pass: '通过', fail: '失败', skip: '跳过', blocked: '阻塞',
-    running: '执行中', error: '异常', cancelled: '已作废' };
+    duplicate: '重复', running: '执行中', error: '异常', cancelled: '已作废' };
 
   const fmtDur = (sec) => {
     const s = Math.max(0, Math.floor(sec || 0));
@@ -2443,6 +2452,10 @@
     if (today.deferred) {
       cards.push({ key: 'deferred', label: '暂缓', value: today.deferred,
         unit: '条', sub: '不计执行数 →' });
+    }
+    if (today.duplicate) {
+      cards.push({ key: 'duplicate', label: '重复', value: today.duplicate,
+        unit: '条', sub: '单列，不计失败 →' });
     }
     $('home-ledger').innerHTML = cards.map((c) =>
       '<button class="ledger-card ' + c.key + (state.homeFilter === c.key ? ' on' : '') +
@@ -2607,7 +2620,7 @@
         return;
       }
       gotoResults(key === 'pass' ? 'pass' : key === 'error' ? 'error'
-        : key === 'deferred' ? 'skip' : '');
+        : key === 'deferred' ? 'skip' : key === 'duplicate' ? 'duplicate' : '');
     });
     $('home-grid').addEventListener('click', (event) => {
       const tile = event.target.closest('[data-station]');
@@ -3206,6 +3219,9 @@
       state.resultPage = 1;
       loadResults().catch((e) => toast(e.message, true));
     });
+    $('result-export').addEventListener('click', () => {
+      exportResults($('result-export')).catch((e) => toast(e.message, true));
+    });
     $('result-prev').addEventListener('click', () => {
       if (state.resultPage <= 1) return;
       state.resultPage -= 1;
@@ -3226,6 +3242,12 @@
       if (caseLink) {
         openCaseDetail(parseInt(caseLink.dataset.case, 10))
           .catch((e) => toast(e.message, true));
+        return;
+      }
+      const dupBug = event.target.closest('[data-dup-bug]');
+      if (dupBug) {
+        const bugId = parseInt(dupBug.dataset.dupBug, 10);
+        if (bugId > 0) openBug(bugId).catch((e) => toast(e.message, true));
         return;
       }
       const logs = event.target.closest('[data-logs]');
@@ -3623,17 +3645,12 @@
       (state.bugFilters.run_id ? ' · 已按执行记录过滤' : '');
   }
 
-  async function exportBugs(btn) {
-    // 导出当前筛选下的全部缺陷，不带 page/page_size，服务端一次返回 xlsx。
-    const params = new URLSearchParams(bugQuery());
-    params.delete('page');
-    params.delete('page_size');
+  async function downloadXlsx(btn, url, fallbackName) {
     const oldText = btn.textContent;
     btn.disabled = true;
     btn.textContent = '导出中…';
     try {
-      const res = await fetch(withToken('/api/test/bugs/export?' + params.toString()),
-                              { credentials: 'same-origin' });
+      const res = await fetch(withToken(url), { credentials: 'same-origin' });
       if (!res.ok) {
         let data = {};
         try { data = await res.json(); } catch (err) { data = {}; }
@@ -3641,7 +3658,7 @@
       }
       const blob = await res.blob();
       const cd = res.headers.get('Content-Disposition') || '';
-      let name = 'PerfBox_缺陷清单.xlsx';
+      let name = fallbackName;
       const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
       const plain = /filename="?([^";]+)"?/i.exec(cd);
       if (star) {
@@ -3649,14 +3666,14 @@
       } else if (plain) {
         name = plain[1];
       }
-      const url = URL.createObjectURL(blob);
+      const url2 = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = url;
+      a.href = url2;
       a.download = name;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => URL.revokeObjectURL(url2), 1000);
       toast('已导出 ' + name);
     } catch (err) {
       toast('导出失败：' + err.message, true);
@@ -3664,6 +3681,34 @@
       btn.disabled = false;
       btn.textContent = oldText;
     }
+  }
+
+  async function exportBugs(btn) {
+    // 导出当前筛选下的全部缺陷，不带 page/page_size，服务端一次返回 xlsx。
+    const params = new URLSearchParams(bugQuery());
+    params.delete('page');
+    params.delete('page_size');
+    return downloadXlsx(btn, '/api/test/bugs/export?' + params.toString(),
+      'PerfBox_缺陷清单.xlsx');
+  }
+
+  async function exportResults(btn) {
+    // 与结果列表同一套筛选；不带分页，服务端一次返回 xlsx。
+    const q = new URLSearchParams();
+    if ($('result-date').value) q.set('date', $('result-date').value);
+    if ($('result-person').value) q.set('person_id', $('result-person').value);
+    if ($('result-status').value) q.set('status', $('result-status').value);
+    if (state.resultFilters.station) q.set('station_id', state.resultFilters.station);
+    if (state.resultFilters.video) q.set('video_state', state.resultFilters.video);
+    if (state.resultFilters.log) q.set('log_state', state.resultFilters.log);
+    const kw = ($('result-q').value || '').trim();
+    if (kw) q.set('q', kw);
+    if ($('result-kind') && $('result-kind').value) q.set('kind', $('result-kind').value);
+    const version = currentVersion();
+    if (version) q.set('version_id', version.id);
+    else if (state.projectId) q.set('project_id', state.projectId);
+    return downloadXlsx(btn, '/api/test/results/export?' + q.toString(),
+      'PerfBox_执行结果.xlsx');
   }
 
   async function openBug(bugId) {
@@ -3979,10 +4024,11 @@
     const data = await api('/api/test/stats/summary?' + params.toString());
     state.stats = data;
     $('stat-cards').innerHTML = [
-      kpiCard('执行数', data.executed, '通过/失败/阻塞'),
+      kpiCard('执行数', data.executed, '通过/失败/阻塞/重复'),
       kpiCard('通过', data.pass, '', 'good'),
       kpiCard('失败', data.fail, '', 'bad'),
       kpiCard('阻塞', data.blocked, '', 'warn'),
+      kpiCard('重复', data.duplicate, '单列，不计失败/通过率', 'warn'),
       kpiCard('暂缓', data.deferred, '不计执行数', 'warn'),
       kpiCard('通过率', pct(data.pass_rate), 'pass/(pass+fail)',
               data.pass_rate >= 0.9 ? 'good' : ''),
@@ -3995,7 +4041,7 @@
     const cutoff = data.skip_cutoff ? new Date(data.skip_cutoff * 1000) : null;
     $('stat-note').textContent =
       '通过率 = 通过 /（通过 + 失败），阻塞与暂缓都不计入分母；' +
-      '执行数 = 通过 + 失败 + 阻塞 + 历史跳过。' +
+      '执行数 = 通过 + 失败 + 阻塞 + 重复 + 历史跳过；重复单列，不计失败。' +
       (cutoff ? (' 跳过语义切点：' + fmtTime(data.skip_cutoff) +
                  ' 之前的跳过仍算执行，之后的跳过是暂缓，回到待执行。') : '');
     $('stat-meta').textContent = '统计完成 · ' + fmtTime(Date.now() / 1000);

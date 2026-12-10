@@ -34,10 +34,13 @@ class CaseActivity : Activity() {
     private var resultButtons: List<Button> = emptyList()
     private var failButton: Button? = null
     private var blockButton: Button? = null
+    private var duplicateButton: Button? = null
     private var bugHost: LinearLayout? = null
     private var bugCountLabel: TextView? = null
 
-    /** 本次执行要随 fail 一起提交的缺陷（可多条，编辑时原位替换）。 */
+    /** 已选择的重复缺陷编号；提交 duplicate 时随请求发送。 */
+    private var dupBugId = 0
+    private var dupBugNo = ""
     private val bugs = ArrayList<PendingBug>()
     private var blockType = ""
 
@@ -128,6 +131,7 @@ class CaseActivity : Activity() {
 
     private fun renderStatus() {
         statusPanel.update(snapshot, statusLoading)
+        updateResultButtons()
     }
 
     // ---- rendering -------------------------------------------------------
@@ -282,6 +286,14 @@ class CaseActivity : Activity() {
         row2.addView(block, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         card.addView(row2)
 
+        card.addView(Ui.spacer(this, 8))
+        val duplicate = Ui.button(this, "dup 重复", 0xFF6D28D9.toInt())
+        card.addView(
+            duplicate,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+        duplicate.setOnClickListener { openDuplicatePicker() }
+
         pass.setOnClickListener { confirmSubmit("pass") }
         // fail / block 始终可点：没缺陷时引导去填缺陷，没备注也不再置灰。
         fail.setOnClickListener { onFail() }
@@ -290,6 +302,7 @@ class CaseActivity : Activity() {
         resultButtons = listOf(pass, fail, skip, block)
         failButton = fail
         blockButton = block
+        duplicateButton = duplicate
         renderBugs()
         updateResultButtons()
 
@@ -507,6 +520,8 @@ class CaseActivity : Activity() {
         resultButtons.forEach { it.isEnabled = !submitting }
         failButton?.isEnabled = !submitting
         blockButton?.isEnabled = !submitting
+        // 断网时重复按钮不可用：关联缺陷必须实时查服务端，不能离线补传。
+        duplicateButton?.isEnabled = !submitting && snapshot?.serverOk != false
     }
 
     /**
@@ -664,13 +679,227 @@ class CaseActivity : Activity() {
         }
     }
 
+    /** 重复 bug：弹框列出本用例历史 + 同模块近期缺陷，也可以按编号/标题搜索。 */
+    private fun openDuplicatePicker() {
+        if (submitting) return
+        if (runId.isEmpty()) {
+            toast("请先开始执行")
+            return
+        }
+        if (snapshot?.serverOk == false) {
+            toast("服务器已断开，无法关联缺陷")
+            return
+        }
+        dupBugId = 0
+        dupBugNo = ""
+        val pad = Ui.dp(this, 14)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, Ui.dp(this@CaseActivity, 6), pad, 0)
+        }
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val input = Ui.editText(this, "输入缺陷编号或标题关键词")
+        searchRow.addView(
+            input,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val searchBtn = Ui.button(this, "搜索", Ui.ACCENT)
+        searchRow.addView(
+            searchBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = Ui.dp(this@CaseActivity, 8) }
+        )
+
+        val host = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(
+            ScrollView(this).apply {
+                addView(host)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this@CaseActivity, 360)
+                )
+            }
+        )
+        box.addView(searchRow)
+        val confirm = Ui.text(this, "请选择一条缺陷", 12f, Ui.MUTED).apply {
+            setPadding(0, Ui.dp(this@CaseActivity, 8), 0, Ui.dp(this@CaseActivity, 4))
+        }
+        box.addView(confirm)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("标记为重复 bug")
+            .setMessage(
+                "只能关联当前项目已有的缺陷。提交后本工位立即停止录像，" +
+                    "日志和录像按 pass 直接丢弃；不会新建或回写原缺陷。"
+            )
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认提交", null)
+            .create()
+        dialog.setOnShowListener {
+            val positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            positive.isEnabled = dupBugId > 0
+            positive.setOnClickListener {
+                if (dupBugId <= 0) {
+                    toast("请先选择一条缺陷")
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                doSubmit("duplicate")
+            }
+            searchBtn.setOnClickListener {
+                loadDuplicateCandidates(input.text.toString().trim(), host, confirm, dialog)
+            }
+        }
+        dialog.show()
+        loadDuplicateCandidates("", host, confirm, dialog)
+    }
+
+    private fun loadDuplicateCandidates(
+        q: String,
+        host: LinearLayout,
+        confirm: TextView,
+        dialog: AlertDialog
+    ) {
+        host.removeAllViews()
+        host.addView(Ui.text(this, "加载中…", 12f, Ui.MUTED))
+        Thread {
+            try {
+                val data = Api.duplicateBugs(this, runId, q)
+                runOnUiThread {
+                    if (dialog.isShowing) {
+                        renderDuplicateCandidates(data, q, host, confirm, dialog)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!dialog.isShowing) return@runOnUiThread
+                    host.removeAllViews()
+                    val offline = e is ApiException && e.httpStatus == 0
+                    host.addView(
+                        Ui.text(
+                            this,
+                            if (offline) "服务器已断开，无法读取缺陷"
+                            else (e.message ?: "加载失败"),
+                            13f, Ui.FAIL
+                        )
+                    )
+                    if (offline) {
+                        snapshot = snapshot?.copy(serverOk = false)
+                        renderStatus()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun renderDuplicateCandidates(
+        data: JSONObject,
+        q: String,
+        host: LinearLayout,
+        confirm: TextView,
+        dialog: AlertDialog
+    ) {
+        host.removeAllViews()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = dupBugId > 0
+        if (q.isNotEmpty()) {
+            val bugs = data.optJSONArray("bugs") ?: JSONArray()
+            if (bugs.length() == 0) {
+                host.addView(Ui.text(this, "没有匹配的缺陷，换个编号或标题关键词再试", 12f, Ui.MUTED))
+                return
+            }
+            host.addView(duplicateSection("搜索结果（${bugs.length()} 条）"))
+            for (i in 0 until bugs.length()) {
+                bugs.optJSONObject(i)?.let { host.addView(duplicateRow(it, confirm, dialog)) }
+            }
+            return
+        }
+        val caseBugs = data.optJSONArray("case_bugs") ?: JSONArray()
+        val moduleBugs = data.optJSONArray("module_bugs") ?: JSONArray()
+        if (caseBugs.length() == 0 && moduleBugs.length() == 0) {
+            host.addView(
+                Ui.text(
+                    this,
+                    "当前项目暂时没有可关联的缺陷。可在上方输入编号或标题关键词搜索。",
+                    12f, Ui.MUTED
+                )
+            )
+            return
+        }
+        if (caseBugs.length() > 0) {
+            host.addView(duplicateSection("这条用例历史上报过的缺陷"))
+            for (i in 0 until caseBugs.length()) {
+                caseBugs.optJSONObject(i)?.let { host.addView(duplicateRow(it, confirm, dialog)) }
+            }
+        }
+        if (moduleBugs.length() > 0) {
+            host.addView(duplicateSection("当前模块近期缺陷"))
+            for (i in 0 until moduleBugs.length()) {
+                moduleBugs.optJSONObject(i)?.let { host.addView(duplicateRow(it, confirm, dialog)) }
+            }
+        }
+    }
+
+    private fun duplicateSection(title: String): TextView =
+        Ui.text(this, title, 12f, Ui.MUTED, true).apply {
+            setPadding(0, Ui.dp(this@CaseActivity, 8), 0, Ui.dp(this@CaseActivity, 4))
+        }
+
+    private fun duplicateRow(
+        bug: JSONObject,
+        confirm: TextView,
+        dialog: AlertDialog
+    ): LinearLayout {
+        val severity = bug.optString("severity")
+        val state = bug.optString("state")
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.rounded(0xFFF7F8FA.toInt(), Ui.dp(this@CaseActivity, 8), Ui.LINE)
+            setPadding(
+                Ui.dp(this@CaseActivity, 10), Ui.dp(this@CaseActivity, 8),
+                Ui.dp(this@CaseActivity, 10), Ui.dp(this@CaseActivity, 8)
+            )
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(Ui.text(this, bug.optString("bug_no"), 13f, Ui.ACCENT, true))
+        head.addView(LinearLayout(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        head.addView(Ui.tag(this, Deficiencies.severityLabel(severity), Deficiencies.severityColor(severity)))
+        head.addView(LinearLayout(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        head.addView(
+            Ui.text(this, Regression.bugStateLabel(state), 11f, Regression.bugStateColor(state))
+        )
+        row.addView(head)
+        row.addView(Ui.text(this, bug.optString("title"), 13f, Ui.TEXT))
+        row.setOnClickListener {
+            dupBugId = bug.optInt("id")
+            dupBugNo = bug.optString("bug_no")
+            confirm.text = "将关联：$dupBugNo · ${bug.optString("title")}"
+            confirm.setTextColor(Ui.ACCENT)
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
+        }
+        return row
+    }
+
     private fun doSubmit(status: String, skipReason: String = "") {
         if (submitting || runId.isEmpty()) return
+        if (status == "duplicate" && dupBugId <= 0) {
+            toast("请先选择要关联的缺陷")
+            return
+        }
         submitting = true
-        resultButtons.forEach { it.isEnabled = false }
+        updateResultButtons()
         val note = noteInput?.text?.toString()?.trim() ?: ""
         val bugCount = bugs.size
-        val payload = ResultPayload.build(status, note, ArrayList(bugs), blockType, skipReason)
+        val payload = ResultPayload.build(
+            status, note, ArrayList(bugs), blockType, skipReason, dupBugId
+        )
 
         Thread {
             try {
@@ -682,12 +911,27 @@ class CaseActivity : Activity() {
                             status == "skip" -> "已暂缓，仍在你的待做里"
                             resp.optBoolean("duplicate") -> "结果已提交（重复提交已忽略）"
                             status == "fail" -> "结果已提交（$bugCount 条缺陷）"
+                            status == "duplicate" -> "已标记为重复（$dupBugNo）"
                             else -> "结果已提交"
                         }
                     )
                     finish()
                 }
             } catch (e: ApiException) {
+                if (status == "duplicate") {
+                    // 重复必须实时关联服务端缺陷：断网或校验失败都不进补传队列。
+                    val message = if (e.httpStatus == 0) {
+                        "服务器已断开，重复结果未提交"
+                    } else {
+                        "未提交：${e.message}"
+                    }
+                    runOnUiThread {
+                        submitting = false
+                        updateResultButtons()
+                        toast(message)
+                    }
+                    return@Thread
+                }
                 when {
                     e.httpStatus == 401 -> enqueue(
                         status, note, skipReason,
@@ -707,6 +951,14 @@ class CaseActivity : Activity() {
                     else -> enqueue(status, note, skipReason, message = "网络异常，已加入待同步队列")
                 }
             } catch (e: Exception) {
+                if (status == "duplicate") {
+                    runOnUiThread {
+                        submitting = false
+                        updateResultButtons()
+                        toast("服务器已断开，重复结果未提交")
+                    }
+                    return@Thread
+                }
                 enqueue(status, note, skipReason, message = "网络异常，已加入待同步队列")
             }
         }.start()
@@ -759,6 +1011,7 @@ class CaseActivity : Activity() {
         "pass" -> "pass 通过"
         "fail" -> "fail 失败"
         "blocked" -> "Block 阻塞"
+        "duplicate" -> "dup 重复"
         else -> "skip 暂缓"
     }
 

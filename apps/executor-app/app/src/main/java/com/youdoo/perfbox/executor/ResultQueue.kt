@@ -220,7 +220,8 @@ object ResultPayload {
         note: String,
         bugs: List<PendingBug>,
         blockType: String,
-        skipReason: String
+        skipReason: String,
+        dupBugId: Int = 0
     ): JSONObject {
         val body = JSONObject()
             .put("status", status)
@@ -229,6 +230,7 @@ object ResultPayload {
         if (status == "fail") body.put("bugs", bugArray(bugs))
         if (status == "blocked" && blockType.isNotEmpty()) body.put("block_type", blockType)
         if (status == "skip" && skipReason.isNotEmpty()) body.put("skip_reason", skipReason)
+        if (status == "duplicate" && dupBugId > 0) body.put("dup_bug_id", dupBugId)
         return body
     }
 

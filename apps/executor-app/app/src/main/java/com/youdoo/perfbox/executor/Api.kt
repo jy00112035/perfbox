@@ -247,6 +247,13 @@ object Api {
         }
     }
 
+    /** 重复 bug 的候选缺陷：默认本用例历史 + 同模块近期，q 非空时全项目搜索。 */
+    fun duplicateBugs(ctx: Context, runId: String, q: String): JSONObject {
+        val params = LinkedHashMap<String, String>()
+        if (q.isNotBlank()) params["q"] = q
+        return getJson(ctx, "/api/test/runs/$runId/duplicate-bugs", params, retries = 0)
+    }
+
     /** 视频地址：历史行里给的是 /api/test/video/<file> 相对路径。 */
     fun videoUrl(ctx: Context, path: String): String =
         if (path.startsWith("http")) path

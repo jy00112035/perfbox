@@ -70,6 +70,7 @@
   .status-tag.fail { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
   .status-tag.running { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
   .status-tag.skip, .status-tag.blocked { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+  .status-tag.duplicate { background: #f5f3ff; color: #6d28d9; border-color: #ddd6fe; }
   .status-tag.error { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
   .status-tag.expired { background: #f8fafc; color: #94a3b8; border-color: #e2e8f0; }
   .perf-cell { font-size: 11px; color: #475569; line-height: 1.5; font-variant-numeric: tabular-nums; }
@@ -634,6 +635,7 @@
           <option value="fail">失败</option>
           <option value="skip">跳过</option>
           <option value="blocked">阻塞</option>
+          <option value="duplicate">重复</option>
           <option value="running">执行中</option>
           <option value="error">异常</option>
         </select>
@@ -650,6 +652,7 @@
       </label>
       <button class="btn" id="result-search">查询</button>
       <button class="btn" id="result-today">今天</button>
+      <button class="btn" id="result-export" title="按当前筛选导出全部执行结果（不受分页限制）">导出 Excel</button>
       <span class="hint" id="result-scope">范围：—</span>
       <span class="err-meta" id="result-meta">—</span>
     </div>
@@ -666,6 +669,7 @@
             <th>工位<button class="th-filter" data-col="station" title="按工位筛选">▾</button></th>
             <th>结果 / 备注<button class="th-filter" data-col="status" title="按结果筛选">▾</button></th>
             <th>缺陷</th>
+            <th>关联缺陷编号</th>
             <th>耗时</th><th>执行次数</th><th>性能摘要</th>
             <th>视频<button class="th-filter" data-col="video" title="按视频状态筛选">▾</button></th>
             <th>日志<button class="th-filter" data-col="log" title="按日志状态筛选">▾</button></th>
