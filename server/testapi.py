@@ -52,6 +52,15 @@ LOG_DIR = Path(os.environ.get("PERFBOX_LOGS") or (ROOT / "logs"))
 EXPORTS = Path(os.environ.get("PERFBOX_EXPORTS") or (ROOT / "exports"))
 # 同一时间只让一个线程写 zip：大录像复制耗时，两个请求共用 .part 会互相踩。
 _PACKAGE_LOCK = threading.Lock()
+# 客户 bug 系统单附件 150MB：按 140MB 控，留 10MB 余量。
+BUG_PACKAGE_LIMIT = 140 * 1000 * 1000
+# 每个分包的目标大小；小于上限，给 ZIP 头、README 和关键帧对齐留余量。
+BUG_PACKAGE_TARGET = 125 * 1000 * 1000
+# 总包低于这个值仍走原来的单包下载。
+BUG_PACKAGE_SINGLE_MAX = 130 * 1000 * 1000
+# 单个视频文件超过这个值才用 ffmpeg 切；否则原样放进分包。
+VIDEO_SPLIT_THRESHOLD = 130 * 1000 * 1000
+FFMPEG_TIMEOUT = 900
 LOG_MAX_UPLOAD = 50 * 1024 * 1024   # --log-max-mb
 LOG_SEGMENT_SECONDS = 900           # 15-minute slices, agent-timed from log_start
 LOG_PART_TTL = 24 * 3600            # leftover *.part is a failed upload
@@ -3784,6 +3793,136 @@ def _package_file(run_id):
     return max(hits, key=lambda p: p.stat().st_mtime) if hits else None
 
 
+def _ffmpeg_path():
+    """Find the bundled static ffmpeg without touching the result-page path."""
+    candidates = (
+        os.environ.get("PERFBOX_FFMPEG"),
+        "/data/tools/ffmpeg",
+        str(ROOT.parent.parent / "data" / "tools" / "ffmpeg"),
+        shutil.which("ffmpeg") or "",
+    )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            path = Path(candidate)
+            if path.is_file() and os.access(str(path), os.X_OK):
+                return str(path)
+        except OSError:
+            pass
+    return ""
+
+
+def _media_duration(path, ffmpeg):
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ApiError(500, "ffmpeg_failed", "无法读取视频：%s" % exc)
+    text = (proc.stderr or b"").decode("utf-8", "replace")
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    if not match:
+        raise ApiError(500, "ffmpeg_probe_failed",
+                       "无法读取视频时长：%s" % path.name)
+    return (int(match.group(1)) * 3600 + int(match.group(2)) * 60
+            + float(match.group(3)))
+
+
+def _split_video_for_package(path, out_dir, target=BUG_PACKAGE_TARGET):
+    """Split one mp4 into playable, keyframe-aligned parts under target bytes."""
+    size = path.stat().st_size
+    if size <= target:
+        return [path]
+    ffmpeg = _ffmpeg_path()
+    if not ffmpeg:
+        raise ApiError(500, "ffmpeg_missing",
+                       "服务器缺少 ffmpeg，无法拆分超大视频")
+    duration = _media_duration(path, ffmpeg)
+    if duration <= 0:
+        raise ApiError(500, "ffmpeg_probe_failed",
+                       "视频时长无效：%s" % path.name)
+    seconds = max(5, int(duration * target / size * 0.92))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for _attempt in range(3):
+        for old in out_dir.glob("part*.mp4"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        cmd = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(path), "-c", "copy", "-map", "0",
+            "-f", "segment", "-segment_time", str(seconds),
+            "-reset_timestamps", "1", "-movflags", "+faststart",
+            str(out_dir / "part%03d.mp4"),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=FFMPEG_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ApiError(500, "ffmpeg_split_failed",
+                           "视频切分失败：%s" % exc)
+        if proc.returncode != 0:
+            tail = (proc.stderr or b"").decode("utf-8", "replace")[-500:]
+            raise ApiError(500, "ffmpeg_split_failed",
+                           "视频切分失败：%s" % tail.strip())
+        parts = sorted(out_dir.glob("part*.mp4"))
+        if not parts:
+            raise ApiError(500, "ffmpeg_split_failed",
+                           "视频切分后没有生成文件：%s" % path.name)
+        if max(p.stat().st_size for p in parts) <= target:
+            return parts
+        seconds = max(5, int(seconds * 0.8))
+    raise ApiError(500, "ffmpeg_split_failed",
+                   "视频切分后仍超过 %d MB：%s"
+                   % (target // 1000000, path.name))
+
+
+def _write_merged_log(log_files, dst):
+    """Write decompressed segments into an open binary stream."""
+    for _seg, path, _st in log_files:
+        dst.write(("\n===== %s =====\n" % path.name).encode("utf-8"))
+        try:
+            with gzip.open(path, "rb") as src:
+                shutil.copyfileobj(src, dst)
+        except OSError as exc:
+            dst.write(("[PerfBox] 无法解压该日志段：%s\n" % exc).encode("utf-8"))
+
+
+def _send_zip_attachment(handler, path, name):
+    """Stream a zip with an RFC 5987 Content-Disposition filename."""
+    try:
+        if EXPORTS.resolve() not in path.resolve().parents:
+            raise ApiError(404, "not_packaged", "压缩包不存在，请重新打包")
+        size = path.stat().st_size
+    except OSError:
+        raise ApiError(404, "not_packaged", "压缩包不存在，请重新打包")
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") \
+        or "perfbox-package.zip"
+    disposition = ('attachment; filename="%s"; filename*=UTF-8\'\'%s'
+                   % (ascii_name, quote(name, safe="")))
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/zip")
+    handler.send_header("Content-Length", str(size))
+    handler.send_header("Content-Disposition", disposition)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    if handler.command == "HEAD":
+        return
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+    except OSError:
+        handler.close_connection = True
+
+
 def _build_run_package(hub, run_id, shot=""):
     """Build one zip for a run and return (path, name, contents).
 
@@ -3822,15 +3961,7 @@ def _build_run_package(hub, run_id, shot=""):
                 if log_files:
                     merged = "logs/run.log"
                     with zf.open(merged, "w") as dst:
-                        for _seg, path, _st in log_files:
-                            dst.write(("\n===== %s =====\n" % path.name)
-                                      .encode("utf-8"))
-                            try:
-                                with gzip.open(path, "rb") as src:
-                                    shutil.copyfileobj(src, dst)
-                            except OSError as exc:
-                                dst.write(("[PerfBox] 无法解压该日志段：%s\n" % exc)
-                                          .encode("utf-8"))
+                        _write_merged_log(log_files, dst)
                     added["merged_log"] = merged
                 for _seg, path, _st in _run_group_files(run_id):
                     zf.write(path, "video/" + path.name,
@@ -3897,6 +4028,177 @@ def _package_run(handler, hub, run_id):
                    "bytes": final.stat().st_size, "contents": added})
 
 
+def _bug_prefix(bug):
+    raw = str(bug.get("bug_no") or ("bug%d" % int(bug["id"])))
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-") or ("bug%d" % int(bug["id"]))
+
+
+def _bug_part_dir(run_id):
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", str(run_id))[:100] or "run"
+    return EXPORTS / ("bugpkg-" + safe)
+
+
+def _build_bug_parts(hub, bug, run_id):
+    """Build <=140MB independent zips for one defect's linked run."""
+    run = hub.store.get_run(run_id)
+    if not run:
+        raise ApiError(404, "run_not_found", "该执行记录不存在")
+    case = hub.store.get_case(run["case_id"]) or {}
+    person = hub.store.get_person(run["person_id"]) or {}
+    station = hub.store.get_station(run["station_id"]) or {}
+    bug_id = int(bug["id"])
+    prefix = _bug_prefix(bug)
+    pkg_dir = _bug_part_dir(run_id)
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    for old in list(pkg_dir.glob("part*.zip")) + list(pkg_dir.glob("part*.zip.part")):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    try:
+        (pkg_dir / "manifest.json").unlink()
+    except OSError:
+        pass
+    tmp_root = pkg_dir / ".tmp"
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    try:
+        log_files = _log_files(run_id)
+        merged = None
+        if log_files:
+            merged = tmp_root / "run.log"
+            with merged.open("wb") as dst:
+                _write_merged_log(log_files, dst)
+        video_assets = []
+        for index, (_seg, path, _st) in enumerate(_run_group_files(run_id)):
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size > VIDEO_SPLIT_THRESHOLD:
+                split_dir = tmp_root / ("split-%02d" % index)
+                for part_index, part in enumerate(
+                        _split_video_for_package(path, split_dir), 1):
+                    video_assets.append(
+                        ("%s-part%02d.mp4" % (path.stem, part_index), part))
+            else:
+                video_assets.append((path.name, path))
+        groups = []
+        current = []
+        current_bytes = 0
+        for name, path in video_assets:
+            size = path.stat().st_size
+            if size > BUG_PACKAGE_LIMIT:
+                raise ApiError(500, "part_too_large",
+                               "视频分段仍超过 %d MB：%s"
+                               % (BUG_PACKAGE_LIMIT // 1000000, name))
+            if current and current_bytes + size + 2_000_000 > BUG_PACKAGE_TARGET:
+                groups.append(current)
+                current = []
+                current_bytes = 0
+            current.append((name, path))
+            current_bytes += size
+        if current:
+            groups.append(current)
+
+        part_kinds = ([("logs", None)] if log_files else []) + \
+            [("video", group) for group in groups]
+        if not part_kinds:
+            raise ApiError(400, "nothing_to_package",
+                           "该执行没有日志或视频可打包")
+        total_parts = len(part_kinds)
+        all_names = ["%s_part%02d.zip" % (prefix, i)
+                     for i in range(1, total_parts + 1)]
+        parts = []
+        for index, (kind, group) in enumerate(part_kinds, 1):
+            stored = "part%02d.zip" % index
+            final = pkg_dir / stored
+            part = pkg_dir / (stored + ".part")
+            display = all_names[index - 1]
+            contents = []
+            lines = [
+                "PerfBox 缺陷日志/录像分包",
+                "缺陷：%s %s" % (bug.get("bug_no") or "",
+                                str(bug.get("title") or "")[:200]),
+                "run：%s" % run_id,
+                "用例：%s %s" % (case.get("case_no") or "",
+                                case.get("title") or ""),
+                "执行人：%s  工位：%s" % (person.get("name") or "",
+                                        station.get("name") or ""),
+                "设备：%s" % (run.get("device") or ""),
+                "这是第 %d / %d 个压缩包。" % (index, total_parts),
+                "视频按关键帧无损切分，每段可直接播放；"
+                "请把全部 %d 个包上传到 bug 单。" % total_parts,
+                "分包清单：",
+            ]
+            lines.extend("  %d. %s%s" % (i, name,
+                                         "（本包）" if i == index else "")
+                         for i, name in enumerate(all_names, 1))
+            lines.append("本包内容：")
+            if kind == "logs":
+                lines.extend("  - logs/" + path.name
+                             for _seg, path, _st in log_files)
+                if merged is not None:
+                    lines.append("  - logs/run.log")
+            else:
+                lines.extend("  - video/" + name for name, _path in group)
+            try:
+                if kind == "logs":
+                    with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for _seg, path, _st in log_files:
+                            arc = "logs/" + path.name
+                            zf.write(path, arc, compress_type=zipfile.ZIP_DEFLATED)
+                            contents.append(arc)
+                        if merged is not None:
+                            zf.write(merged, "logs/run.log",
+                                     compress_type=zipfile.ZIP_DEFLATED)
+                            contents.append("logs/run.log")
+                        zf.writestr("README.txt", "\n".join(lines) + "\n")
+                else:
+                    with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED) as zf:
+                        for name, path in group:
+                            arc = "video/" + name
+                            zf.write(path, arc, compress_type=zipfile.ZIP_STORED)
+                            contents.append(arc)
+                        zf.writestr("README.txt", "\n".join(lines) + "\n")
+                os.replace(str(part), str(final))
+            except Exception:
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+                raise
+            size = final.stat().st_size
+            if size > BUG_PACKAGE_LIMIT:
+                raise ApiError(500, "part_too_large",
+                               "%s 打包后 %.1f MB，超过 %d MB"
+                               % (display, size / 1000000.0,
+                                  BUG_PACKAGE_LIMIT // 1000000))
+            parts.append({
+                "index": index,
+                "name": display,
+                "stored": stored,
+                "bytes": size,
+                "contents": contents,
+                "download_url": "/api/test/bugs/%d/package/parts/%d/download"
+                                % (bug_id, index),
+            })
+        total_bytes = sum(item["bytes"] for item in parts)
+        manifest = {
+            "bug_id": bug_id,
+            "bug_no": bug.get("bug_no") or "",
+            "run_id": run_id,
+            "total_parts": total_parts,
+            "total_bytes": total_bytes,
+            "parts": parts,
+        }
+        (pkg_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return parts, total_bytes
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 def _package_bug(handler, hub, bug_id):
     """Package the run linked to one defect, for the defect-detail download."""
     bug = hub.store.get_bug(bug_id)
@@ -3906,18 +4208,40 @@ def _package_bug(handler, hub, bug_id):
     run_id = str(bug.get("run_id") or "").strip()
     if not run_id:
         raise ApiError(400, "no_run", "该缺陷没有关联执行记录，无法打包日志和录像")
-    final, name, added = _build_run_package(hub, run_id)
+    source_bytes = 0
+    for _seg, path, _st in _log_files(run_id):
+        try:
+            source_bytes += path.stat().st_size
+        except OSError:
+            pass
+    for _seg, path, _st in _run_group_files(run_id):
+        try:
+            source_bytes += path.stat().st_size
+        except OSError:
+            pass
+    if source_bytes <= BUG_PACKAGE_SINGLE_MAX:
+        final, name, added = _build_run_package(hub, run_id)
+        handler._json({
+            "ok": True,
+            "split": False,
+            "name": name,
+            "bytes": final.stat().st_size,
+            "contents": added,
+            "download_url": "/api/test/bugs/%d/package/download" % bug_id,
+        })
+        return
+    parts, total_bytes = _build_bug_parts(hub, bug, run_id)
     handler._json({
         "ok": True,
-        "name": name,
-        "bytes": final.stat().st_size,
-        "contents": added,
-        "download_url": "/api/test/bugs/%d/package/download" % bug_id,
+        "split": True,
+        "parts": parts,
+        "package_count": len(parts),
+        "total_bytes": total_bytes,
     })
 
 
 def _download_bug_package(handler, hub, bug_id):
-    """Stream the latest package for the defect's run as a zip attachment."""
+    """Stream the latest single package for the defect's run as a zip."""
     bug = hub.store.get_bug(bug_id)
     if not bug:
         raise ApiError(404, "bug_not_found", "该缺陷不存在")
@@ -3927,36 +4251,27 @@ def _download_bug_package(handler, hub, bug_id):
         raise ApiError(400, "no_run", "该缺陷没有关联执行记录，无法打包日志和录像")
     path = _package_file(run_id)
     if not path:
-        raise ApiError(404, "not_packaged", "还没有打包，请先点「打包下载」")
-    try:
-        if path.resolve().parent != EXPORTS.resolve():
-            raise ApiError(404, "not_packaged", "压缩包不存在，请重新打包")
-        size = path.stat().st_size
-    except OSError:
-        raise ApiError(404, "not_packaged", "压缩包不存在，请重新打包")
-    name = path.name
-    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") \
-        or "perfbox-package.zip"
-    disposition = ('attachment; filename="%s"; filename*=UTF-8\'\'%s'
-                   % (ascii_name, quote(name, safe="")))
-    handler.send_response(200)
-    handler.send_header("Content-Type", "application/zip")
-    handler.send_header("Content-Length", str(size))
-    handler.send_header("Content-Disposition", disposition)
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.end_headers()
-    if handler.command == "HEAD":
-        return
-    try:
-        with path.open("rb") as fh:
-            while True:
-                chunk = fh.read(1024 * 1024)
-                if not chunk:
-                    break
-                handler.wfile.write(chunk)
-    except OSError:
-        handler.close_connection = True
+        raise ApiError(404, "not_packaged",
+                       "该缺陷已拆成多个分包，请使用分包下载")
+    _send_zip_attachment(handler, path, path.name)
+
+
+def _download_bug_part(handler, hub, bug_id, part_no):
+    """Stream one <=140MB part for a split defect package."""
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found", "该缺陷不存在")
+    _bug_visible(handler, hub, bug)
+    run_id = str(bug.get("run_id") or "").strip()
+    if not run_id:
+        raise ApiError(400, "no_run", "该缺陷没有关联执行记录，无法打包日志和录像")
+    if part_no < 1 or part_no > 999:
+        raise ApiError(404, "part_not_found", "分包不存在")
+    path = _bug_part_dir(run_id) / ("part%02d.zip" % part_no)
+    if not path.is_file():
+        raise ApiError(404, "part_not_found", "分包不存在，请重新打包")
+    _send_zip_attachment(handler, path,
+                         "%s_part%02d.zip" % (_bug_prefix(bug), part_no))
 
 
 def _reveal_package(handler, hub, run_id):
@@ -4429,6 +4744,7 @@ _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
                   r"history/[0-9A-Za-z._-]+", r"app/download/.+",
                   r"video/.+", r"log/.+", r"bugs(/\d+)?",
                   r"bugs/\d+/package/download",
+                  r"bugs/\d+/package/parts/\d+/download",
                   r"bugs/\d+/regression", r"recorders")
 _TESTER_POST_RE = (r"runs/[^/]+/(result|cancel|rec)",
                    r"bugs/\d+/package",
@@ -4588,6 +4904,10 @@ def handle(handler, method, path, query):
                 return _bugs_mine(handler, hub, query)
             if route == "regressions":
                 return _list_regressions(handler, hub, query)
+            m = re.fullmatch(r"bugs/(\d+)/package/parts/(\d+)/download", route)
+            if m:
+                return _download_bug_part(handler, hub, int(m.group(1)),
+                                          int(m.group(2)))
             m = re.fullmatch(r"bugs/(\d+)/package/download", route)
             if m:
                 return _download_bug_package(handler, hub, int(m.group(1)))

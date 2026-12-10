@@ -2026,6 +2026,31 @@
     }
   }
 
+  function triggerPackageDownload(url, name) {
+    if (!url) return;
+    const a = document.createElement('a');
+    a.href = url;
+    if (name) a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function renderBugPackageParts(parts) {
+    const box = $('bm-package-parts');
+    if (!box) return;
+    box.hidden = false;
+    box.innerHTML = '<div class="hint">共 ' + parts.length +
+      ' 个分包，每个不超过 140MB；正在自动下载。浏览器若提示“允许下载多个文件”请点允许；若被拦截，请点下面的“下载”逐个保存。</div>' +
+      parts.map((part) =>
+        '<div style="display:flex;gap:10px;align-items:center;margin:5px 0">' +
+        '<span class="mono">' + esc(part.name) + '</span>' +
+        '<span class="dim">' + fmtSize(part.bytes) + '</span>' +
+        '<a class="op-link" href="' + esc(part.download_url) +
+        '" download="' + esc(part.name) + '">下载</a></div>'
+      ).join('');
+  }
+
   async function packageBug(bugId, btn) {
     if (state.bugPackaging.has(bugId)) return;
     state.bugPackaging.add(bugId);
@@ -2034,18 +2059,28 @@
       btn.disabled = true;
       btn.textContent = '打包中…';
     }
+    const partsBox = $('bm-package-parts');
+    if (partsBox) {
+      partsBox.hidden = true;
+      partsBox.innerHTML = '';
+    }
     try {
       const res = await api('/api/test/bugs/' + encodeURIComponent(bugId) + '/package', {
         method: 'POST',
       });
+      if (res.split) {
+        renderBugPackageParts(res.parts || []);
+        toast('已拆成 ' + res.package_count + ' 个包，开始自动下载…');
+        (res.parts || []).forEach((part, index) => {
+          setTimeout(() => triggerPackageDownload(part.download_url, part.name),
+            600 + index * 1500);
+        });
+        return;
+      }
       toast('已打包 ' + res.name + '（' + fmtSize(res.bytes) + '），开始下载…');
-      const a = document.createElement('a');
-      a.href = res.download_url ||
-        ('/api/test/bugs/' + encodeURIComponent(bugId) + '/package/download');
-      a.download = res.name || '';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      triggerPackageDownload(res.download_url ||
+        ('/api/test/bugs/' + encodeURIComponent(bugId) + '/package/download'),
+        res.name || '');
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -3661,6 +3696,11 @@
     ].join(' · ');
     const box = $('bm-run-box');
     box.hidden = !run;
+    const partsBox = $('bm-package-parts');
+    if (partsBox) {
+      partsBox.hidden = true;
+      partsBox.innerHTML = '';
+    }
     if (run) {
       $('bm-run-meta').textContent = [
         '执行人 ' + (run.person_name || ('#' + (run.person_id || '—'))),
