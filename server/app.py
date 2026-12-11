@@ -160,6 +160,8 @@ class Hub:
         self.conn_device = {}      # agent conn -> device key
         self.conn_agent_id = {}    # agent conn -> the agent_id that conn reported
         self.agent_peer = {}       # agent conn -> peer IP the server accepted
+        self.conn_paired = {}      # conn -> paired device id (revocable identity)
+        self.device_seen = {}      # paired device id -> last persisted last_seen
         self.viewer_focus = {}     # viewer conn -> device key
         self.app_seen = {}         # station id -> last executor-app HTTP request
         self.app_person = {}       # station id -> person id the app last reported
@@ -450,12 +452,38 @@ class Hub:
             self.agents.discard(conn)
             self.agent_peer.pop(conn, None)
             self.conn_agent_id.pop(conn, None)
+            self.conn_paired.pop(conn, None)
             key = self.conn_device.pop(conn, None)
             st = self.devices.get(key) if key else None
             if st and st.conn is conn:
                 st.conn = None
                 st.online = False
         self.push_status()
+
+    def bind_paired(self, conn, device, remote=""):
+        """Remember which revocable device identity owns this WS connection."""
+        did = int((device or {}).get("id") or 0)
+        if did <= 0:
+            return
+        with self.lock:
+            self.conn_paired[conn] = did
+        testapi.note_device_seen(self, device, remote or "")
+
+    def close_paired_device(self, device_id):
+        """Drop every live WS connection belonging to a revoked device now."""
+        did = int(device_id or 0)
+        victims = []
+        with self.lock:
+            for conn, owner in list(self.conn_paired.items()):
+                if owner == did:
+                    victims.append(conn)
+                    self.conn_paired.pop(conn, None)
+        for conn in victims:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        return len(victims)
 
     def agent_links(self, device):
         """Every agent connection attached to `device` right now.
@@ -522,6 +550,7 @@ class Hub:
             uid = self.recorder_uid.pop(conn, "")
             if uid and self.rec_uid_conn.get(uid) is conn:
                 self.rec_uid_conn.pop(uid, None)
+            self.conn_paired.pop(conn, None)
             self.recorders.discard(conn)
             self.recorder_station.pop(conn, None)
             self.recorder_device.pop(conn, None)
@@ -1129,9 +1158,13 @@ class Handler(BaseHTTPRequestHandler):
         return self.hub.session_for_device(device) or self.hub.session_id
 
     def _maybe_test(self, method, path, query):
-        """All /api/test/*, /api/auth/* and the management pages live in testapi.py."""
+        """All /api/test/*, /api/auth/*, /api/pair/*, /api/public/* and the
+        management / public pages live in testapi.py."""
         if path.startswith("/api/test/") or path.startswith("/api/auth/") \
-                or path in ("/test.html", "/test.js", "/login.html", "/login.js"):
+                or path.startswith("/api/pair/") or path.startswith("/api/public/") \
+                or path in ("/test.html", "/test.js", "/login.html", "/login.js",
+                            "/download", "/download.html", "/download.js",
+                            "/pair.html", "/pair.js"):
             testapi.handle(self, method, path, query)
             return True
         return False
@@ -1249,7 +1282,10 @@ class Handler(BaseHTTPRequestHandler):
     def _upgrade(self, q):
         role = q.get("role", ["viewer"])[0]
         token = q.get("token", [""])[0]
-        authorized = token == self.hub.token
+        # A paired device holds its own long-lived token; revoking it drops the
+        # identity wherever it is used, without rotating the shared token.
+        paired = testapi.device_from_token(self.hub, token) if role != "viewer" else {}
+        authorized = token == self.hub.token or bool(paired)
         # Browsers cannot set headers on the WS handshake but do send cookies.
         # Only viewers may use a session cookie: agents/recorders are services
         # and must present the shared token.
@@ -1274,10 +1310,14 @@ class Handler(BaseHTTPRequestHandler):
         remote = str(self.client_address[0]) if self.client_address else ""
         if role == "agent":
             self.hub.add_agent(conn, remote=remote)
+            if paired:
+                self.hub.bind_paired(conn, paired, remote)
             _pump(conn, lambda msg: self.hub.on_agent_message(conn, msg),
                   lambda: self.hub.remove_agent(conn))
         elif role == "recorder":
             self.hub.add_recorder(conn)
+            if paired:
+                self.hub.bind_paired(conn, paired, remote)
             _pump(conn, lambda msg: self.hub.on_recorder_message(conn, msg),
                   lambda: self.hub.remove_recorder(conn))
         else:

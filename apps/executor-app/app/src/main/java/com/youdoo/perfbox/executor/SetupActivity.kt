@@ -3,7 +3,9 @@ package com.youdoo.perfbox.executor
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -17,6 +19,9 @@ class SetupActivity : Activity() {
     private lateinit var tokenInput: EditText
     private lateinit var status: TextView
     private lateinit var connectButton: Button
+    private lateinit var pairInput: EditText
+    private lateinit var pairStatus: TextView
+    private lateinit var pairButton: Button
 
     /** 三项之一没配齐就算首次：只有首次才展示分步引导，配过的进来是「设置」。 */
     private val guided: Boolean
@@ -36,10 +41,19 @@ class SetupActivity : Activity() {
         val body = Ui.body(this)
         if (guided) {
             body.addView(
-                Ui.stepBanner(this, 1, 3, "填服务器地址和口令，下一步用账号登录；之后长期保持登录。")
+                Ui.stepBanner(
+                    this, 1, 3,
+                    if (Config.hasDefaultServer())
+                        "服务器地址已预置：输入配对码即可；也可以手工填地址和口令。"
+                    else
+                        "输入管理员给的配对码，或手填服务器地址和口令；之后用账号登录。"
+                )
             )
             body.addView(Ui.spacer(this, 12))
         }
+
+        body.addView(pairCard())
+        body.addView(Ui.spacer(this, 12))
 
         val card = Ui.card(this)
         card.addView(Ui.text(this, "服务端地址", 13f, Ui.MUTED))
@@ -90,6 +104,92 @@ class SetupActivity : Activity() {
             )
         )
         setContentView(root)
+    }
+
+    private fun pairCard(): LinearLayout {
+        val card = Ui.card(this)
+        card.addView(Ui.text(this, "配对码（免填 IP / 口令）", 13f, Ui.MUTED))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        pairInput = Ui.editText(this, "管理员生成的 8 位配对码", "")
+        row.addView(pairInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pairButton = Ui.button(this, "配对")
+        row.addView(pairButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = Ui.dp(this@SetupActivity, 8) })
+        card.addView(row)
+        pairStatus = Ui.text(
+            this,
+            if (Config.hasDefaultServer())
+                "服务器地址已预置，配一次即可长期使用；配对成功后去登录。"
+            else
+                "先在下面填服务端地址，再输入配对码；配对成功后去登录。",
+            11f, Ui.MUTED
+        )
+        pairStatus.setPadding(0, Ui.dp(this, 6), 0, 0)
+        card.addView(pairStatus)
+        pairButton.setOnClickListener { pair() }
+        return card
+    }
+
+    private fun deviceKey(): String {
+        val androidId = try {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+        } catch (e: Exception) {
+            ""
+        }
+        return if (androidId.isNotEmpty()) androidId else "${Build.MODEL}-android"
+    }
+
+    private fun pair() {
+        val code = pairInput.text.toString().trim()
+        if (code.isEmpty()) {
+            pairStatus.setTextColor(Ui.FAIL)
+            pairStatus.text = "请输入配对码"
+            return
+        }
+        val typed = Config.normaliseBase(serverInput.text.toString())
+        val base = typed ?: Config.baseUrl(this)
+        if (base.isEmpty()) {
+            pairStatus.setTextColor(Ui.FAIL)
+            pairStatus.text = "还没有服务器地址：先在下面填写，或让管理员提供预置安装包"
+            return
+        }
+        pairButton.isEnabled = false
+        pairStatus.setTextColor(Ui.MUTED)
+        pairStatus.text = "配对中…"
+        Thread {
+            try {
+                val json = Api.pair(base, code, Config.username(this).ifEmpty { deviceKey() },
+                    deviceKey())
+                val token = json.optString("token")
+                if (token.isEmpty()) throw IllegalStateException("服务端没有返回 token")
+                if (base != Config.baseUrl(this) || token != Config.token(this)) {
+                    Config.setServer(this, base, token)
+                }
+                val stationId = json.optInt("station_id", 0)
+                if (stationId > 0) {
+                    Config.setStation(this, stationId, json.optString("station_name"))
+                }
+                runOnUiThread {
+                    pairButton.isEnabled = true
+                    pairInput.setText("")
+                    pairStatus.setTextColor(Ui.OK)
+                    val station = json.optString("station_name")
+                    pairStatus.text = "配对成功" + (if (station.isNotEmpty()) "：$station" else "") +
+                        "，接下来用账号登录。"
+                    route()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    pairButton.isEnabled = true
+                    pairStatus.setTextColor(Ui.FAIL)
+                    pairStatus.text = Api.pairMessage(e)
+                }
+            }
+        }.start()
     }
 
     private fun selectionCard(): LinearLayout {

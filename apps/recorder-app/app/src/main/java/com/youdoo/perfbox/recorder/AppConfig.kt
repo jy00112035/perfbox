@@ -57,12 +57,21 @@ class AppConfig(context: Context) {
 
     /** 形如 http://192.168.20.192:8765，末尾不留斜杠；缺 scheme 时补 http://。 */
     var serverBase: String
-        get() = prefs.getString(KEY_SERVER, "").orEmpty()
+        get() {
+            val saved = prefs.getString(KEY_SERVER, "").orEmpty()
+            if (saved.isNotEmpty()) return saved
+            // 构建期注入的默认地址：安装后不用再填 IP；留空则仍回落到手填。
+            var base = BuildConfig.DEFAULT_SERVER_BASE.trim().trimEnd('/')
+            if (base.isNotEmpty() && !base.contains("://")) base = "http://$base"
+            return base
+        }
         set(value) {
             var base = value.trim().trimEnd('/')
             if (base.isNotEmpty() && !base.contains("://")) base = "http://$base"
             prefs.edit().putString(KEY_SERVER, base).apply()
         }
+
+    fun hasDefaultServer(): Boolean = BuildConfig.DEFAULT_SERVER_BASE.trim().isNotEmpty()
 
     var token: String
         get() = prefs.getString(KEY_TOKEN, "").orEmpty()

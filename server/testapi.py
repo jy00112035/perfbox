@@ -73,6 +73,19 @@ APP_NAMES = ("executor", "recorder")
 APK_FILE_RE = re.compile(r"^[a-z]+-\d+-\d+\.\d+\.\d+\.apk$")
 APK_TYPE = "application/vnd.android.package-archive"
 
+# ---- self-service pairing ---------------------------------------------------
+# 管理员生成一次性配对码（绑定工位 + 用途），设备首次启动兑换长期 token。
+# 码只存规范化明文（管理员要能回看），token 只存 SHA-256；吊销后立即失效。
+PAIR_PURPOSES = ("collector", "executor", "recorder")
+PAIR_PURPOSE_LABELS = {"collector": "采集端", "executor": "执行端",
+                       "recorder": "录制端"}
+PAIR_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+PAIR_CODE_LENGTH = 8
+PAIR_CODE_TTL_SECONDS = 365 * 86400
+PAIR_DEVICE_SEEN_SECONDS = 30
+_BUNDLE_CACHE = {}
+_BUNDLE_LOCK = threading.Lock()
+
 MAX_UPLOAD = 500 * 1024 * 1024      # single-file cap, --artifact-max-mb
 PART_TTL = 24 * 3600                # leftover *.part is a failed upload
 VIDEO_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}(?:-[0-9]{2})?\.mp4$")
@@ -123,7 +136,9 @@ PBKDF2_ITERATIONS = 240000
 # Routes reachable while the account still has to change its first password.
 MUST_CHANGE_ALLOWED = ("auth/me", "auth/password", "auth/logout")
 # New-domain routes the legacy shared token may never touch (design §4.5).
-LEGACY_DENY_PREFIXES = ("bugs", "stats", "regressions", "auth/")
+# Pairing/revocation is explicitly here: a paired device token resolves as a
+# legacy principal too, and must never be able to mint codes or revoke peers.
+LEGACY_DENY_PREFIXES = ("bugs", "stats", "regressions", "auth/", "pair")
 
 
 def hash_password(password):
@@ -242,6 +257,427 @@ def _client_ip(handler):
     return str(handler.client_address[0] if handler.client_address else "")[:64]
 
 
+# ---- self-service pairing helpers -----------------------------------------
+def pair_code_normalise(text):
+    """Uppercase, drop separators, and keep only unambiguous characters."""
+    raw = re.sub(r"[^0-9A-Za-z]", "", str(text or "")).upper()
+    return "".join(ch for ch in raw if ch in PAIR_CODE_ALPHABET)
+
+
+def pair_code_display(code):
+    code = str(code or "")
+    return code[:4] + "-" + code[4:] if len(code) == PAIR_CODE_LENGTH else code
+
+
+def pair_code_status(row, now=None):
+    now = time.time() if now is None else float(now)
+    if float(row.get("revoked_at") or 0) > 0:
+        return "revoked"
+    if float(row.get("used_at") or 0) > 0:
+        return "used"
+    if float(row.get("expires_at") or 0) <= now:
+        return "expired"
+    return "unused"
+
+
+def pair_code_out(row, now=None):
+    now = time.time() if now is None else float(now)
+    status = pair_code_status(row, now)
+    expires = float(row.get("expires_at") or 0)
+    return {
+        "id": int(row.get("id") or 0),
+        "code": pair_code_display(row.get("code")),
+        "station_id": int(row.get("station_id") or 0),
+        "station_name": row.get("station_name") or "",
+        "purpose": row.get("purpose") or "",
+        "purpose_label": PAIR_PURPOSE_LABELS.get(row.get("purpose") or "", ""),
+        "note": row.get("note") or "",
+        "status": status,
+        "created_at": float(row.get("created_at") or 0),
+        "expires_at": expires,
+        "used_at": float(row.get("used_at") or 0),
+        "revoked_at": float(row.get("revoked_at") or 0),
+        "remaining_seconds": max(0, int(expires - now)) if status == "unused" else 0,
+    }
+
+
+def paired_device_out(row):
+    return {
+        "id": int(row.get("id") or 0),
+        "purpose": row.get("purpose") or "",
+        "purpose_label": PAIR_PURPOSE_LABELS.get(row.get("purpose") or "", ""),
+        "station_id": int(row.get("station_id") or 0),
+        "station_name": row.get("station_name") or "",
+        "station_device": row.get("station_device") or "",
+        "name": row.get("name") or "",
+        "device_key": row.get("device_key") or "",
+        "version": row.get("version") or "",
+        "pair_code": pair_code_display(row.get("pair_code") or ""),
+        "created_at": float(row.get("created_at") or 0),
+        "last_seen_at": float(row.get("last_seen_at") or 0),
+        "last_ip": row.get("last_ip") or "",
+        "revoked_at": float(row.get("revoked_at") or 0),
+        "online": False,
+    }
+
+
+def _token_hash(token):
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+def device_from_token(hub, token):
+    """A live paired-device row for `token`, or {} (unknown/revoked)."""
+    token = str(token or "").strip()
+    if not token:
+        return {}
+    try:
+        row = hub.store.paired_device_by_token(_token_hash(token))
+    except Exception:  # noqa: BLE001 - auth must never 500
+        return {}
+    if not row or float(row.get("revoked_at") or 0) > 0:
+        return {}
+    return row
+
+
+def note_device_seen(hub, device, ip="", now=None):
+    """Persist "last connected" at most once per PAIR_DEVICE_SEEN_SECONDS."""
+    if not device:
+        return
+    now = time.time() if now is None else float(now)
+    did = int(device.get("id") or 0)
+    if did <= 0:
+        return
+    seen = getattr(hub, "device_seen", None)
+    if seen is None:
+        seen = hub.device_seen = {}
+    if now - float(seen.get(did) or 0) < PAIR_DEVICE_SEEN_SECONDS:
+        return
+    seen[did] = now
+    try:
+        hub.store.touch_paired_device(did, ip, now)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _request_origin(handler):
+    """(http origin, ws origin) for the domain the browser/device used.
+
+    Behind a TLS reverse proxy X-Forwarded-Proto is https, so the injected
+    collector bundle points at wss:// and never at the plain ws:// port.
+    """
+    host = str(handler.headers.get("Host") or "").strip()
+    if not host:
+        host = "127.0.0.1"
+    proto = str(handler.headers.get("X-Forwarded-Proto") or "").split(",")[0]
+    secure = proto.strip().lower() in ("https", "wss")
+    ws_host = host
+    default = "443" if secure else "80"
+    if ws_host.endswith(":" + default):
+        ws_host = ws_host[: -len(default) - 1]
+    return ("%s://%s" % ("https" if secure else "http", host),
+            "%s://%s" % ("wss" if secure else "ws", ws_host))
+
+
+def _collector_meta():
+    """Version (agent code hash) and mtime of the Windows collector bundle."""
+    try:
+        from common.version import code_hash
+        version = code_hash(ROOT.parent / "agent", ROOT.parent / "common")
+    except Exception:  # noqa: BLE001
+        version = ""
+    newest = 0.0
+    for folder in ("agent", "common"):
+        for path in (ROOT.parent / folder).glob("*.py"):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                continue
+    return version, newest
+
+
+def _collector_bundle(http_origin, ws_origin):
+    """Build (or reuse) the collector zip with this domain injected, no token."""
+    server_url = ws_origin + "/ws?role=agent&token="
+    key = (server_url, _collector_meta()[0])
+    with _BUNDLE_LOCK:
+        hit = _BUNDLE_CACHE.get(key)
+        if hit is not None:
+            return hit
+    tools = str(ROOT.parent / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import make_bundle  # noqa: E402 - stdlib-only build helper in tools/
+    blob = make_bundle.build_bundle_bytes(server_url)
+    with _BUNDLE_LOCK:
+        if len(_BUNDLE_CACHE) > 8:
+            _BUNDLE_CACHE.clear()
+        _BUNDLE_CACHE[key] = blob
+    return blob
+
+
+def _public_packages(handler):
+    """Public catalogue: executor APK, recorder APK, collector Windows bundle.
+
+    No token, no credentials: the page only ever exposes install packages.
+    """
+    http_origin, ws_origin = _request_origin(handler)
+    out = []
+    for app, label in (("executor", "执行端 APK"), ("recorder", "录制端 APK")):
+        data, policy = _read_manifest(app)
+        item = {"kind": app, "label": label, "available": False,
+                "version": "", "version_code": 0, "size": 0, "updated_at": 0,
+                "url": "/api/public/download/%s" % app, "notes": "",
+                "sha256": "", "policy": policy}
+        if data:
+            latest = data["latest"]
+            try:
+                mtime = (APK_DIR / app / str(latest["file"])).stat().st_mtime
+            except OSError:
+                mtime = 0
+            item.update({
+                "available": True, "version": str(latest["name"]),
+                "version_code": int(latest["code"]), "size": int(latest["size"]),
+                "updated_at": max(float(latest.get("published_at") or 0), mtime),
+                "notes": latest.get("notes") or "",
+                "sha256": str(latest["sha256"]).lower(),
+            })
+        out.append(item)
+    version, mtime = _collector_meta()
+    size = 0
+    try:
+        size = len(_collector_bundle(http_origin, ws_origin))
+    except Exception:  # noqa: BLE001 - catalogue must stay readable
+        size = 0
+    out.append({
+        "kind": "collector", "label": "采集端 Windows 部署包",
+        "available": bool(version), "version": version,
+        "version_code": 0, "size": size, "updated_at": mtime,
+        "url": "/api/public/download/collector", "notes": "",
+        "sha256": "", "policy": "ok",
+    })
+    handler._json({"packages": out, "server": http_origin,
+                   "generated_at": time.time()})
+
+
+def _public_download(handler, kind):
+    """Serve a published APK, or the dynamically built collector bundle."""
+    kind = (kind or "").strip().lower()
+    if kind in APP_NAMES:
+        data, _policy = _read_manifest(kind)
+        if not data:
+            return _error(handler, 404, "package_not_available")
+        return _serve_apk_file(handler, kind, str(data["latest"]["file"]))
+    if kind == "collector":
+        http_origin, ws_origin = _request_origin(handler)
+        blob = _collector_bundle(http_origin, ws_origin)
+        handler._send(blob, "application/zip", 200, {
+            "Content-Disposition": 'attachment; filename="perfbox-executor.zip"'})
+        return
+    return _error(handler, 404, "package_not_available")
+
+
+def _serve_apk_file(handler, app, name):
+    """Same Range-aware serving as the authenticated update channel."""
+    if not APK_FILE_RE.match(name) or not name.startswith(app + "-"):
+        return _error(handler, 404, "download_not_found")
+    base = APK_DIR / app
+    path = base / name
+    try:
+        if path.resolve().parent != base.resolve():
+            return _error(handler, 404, "download_not_found")
+        size = path.stat().st_size
+    except OSError:
+        return _error(handler, 404, "download_not_found")
+    rng = _parse_range(handler.headers.get("Range"), size)
+    if rng == "invalid":
+        handler.send_response(416)
+        handler.send_header("Content-Range", "bytes */%d" % size)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return
+    start, end = rng if rng else (0, size - 1)
+    length = max(0, end - start + 1)
+    handler.send_response(206 if rng else 200)
+    handler.send_header("Content-Type", APK_TYPE)
+    handler.send_header("Content-Length", str(length))
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+    handler.send_header("Cache-Control", "no-store")
+    if rng:
+        handler.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+    handler.end_headers()
+    if handler.command == "HEAD":
+        return
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            left = length
+            while left > 0:
+                chunk = fh.read(min(262144, left))
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                left -= len(chunk)
+    except OSError:
+        handler.close_connection = True
+
+
+def _pair_redeem(handler, hub):
+    """Device-side exchange: one-time code -> long-lived token (no login)."""
+    body = _json_body(handler)
+    code = pair_code_normalise(body.get("code"))
+    if not code:
+        raise ApiError(400, "code_required", "请输入配对码")
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose and purpose not in PAIR_PURPOSES:
+        raise ApiError(400, "purpose_invalid", "用途不合法")
+    now = time.time()
+    row = hub.store.pair_code(code)
+    if not row:
+        raise ApiError(404, "code_invalid", "配对码不存在，请核对后重试")
+    status = pair_code_status(row, now)
+    if status == "revoked":
+        raise ApiError(403, "code_revoked", "配对码已被吊销，请联系管理员重新生成")
+    if status == "used":
+        raise ApiError(409, "code_used", "配对码已使用，如需重新配对请找管理员生成新码")
+    if status == "expired":
+        raise ApiError(410, "code_expired", "配对码已过期，请联系管理员重新生成")
+    if purpose and purpose != (row.get("purpose") or ""):
+        raise ApiError(400, "purpose_mismatch",
+                       "配对码用途是「%s」，与本设备不符"
+                       % PAIR_PURPOSE_LABELS.get(row.get("purpose") or "", ""))
+    token = "pb_" + secrets.token_urlsafe(30)
+    device_id = hub.store.create_paired_device(
+        _token_hash(token), row.get("purpose") or purpose or "executor",
+        int(row.get("station_id") or 0), row.get("station_name") or "",
+        "", str(body.get("name") or "").strip()[:80],
+        str(body.get("device_key") or "").strip()[:120], code,
+        str(body.get("version") or "").strip()[:32], now)
+    if not hub.store.use_pair_code(int(row["id"]), device_id, now):
+        hub.store.revoke_paired_device(device_id, now)
+        raise ApiError(409, "code_used", "配对码刚刚被使用，请重新获取")
+    note_device_seen(hub, {"id": device_id}, _client_ip(handler), now)
+    station = {}
+    try:
+        station = hub.store.get_station(int(row.get("station_id") or 0)) or {}
+    except Exception:  # noqa: BLE001
+        station = {}
+    http_origin, ws_origin = _request_origin(handler)
+    handler._json({
+        "ok": True,
+        "token": token,
+        "device_id": device_id,
+        "purpose": row.get("purpose") or "",
+        "purpose_label": PAIR_PURPOSE_LABELS.get(row.get("purpose") or "", ""),
+        "station_id": int(row.get("station_id") or 0),
+        "station_name": row.get("station_name") or "",
+        "station_device": (station or {}).get("device") or "",
+        "expires_at": 0,
+        "server_base": http_origin,
+        "ws_url": ws_origin + "/ws?role=agent&token=" + token,
+    })
+
+
+def _admin_pair_codes(handler, hub, query):
+    rows = hub.store.list_pair_codes()
+    station = int(_q(query, "station_id", "0") or 0)
+    if station:
+        rows = [r for r in rows if int(r.get("station_id") or 0) == station]
+    now = time.time()
+    handler._json({"codes": [pair_code_out(r, now) for r in rows],
+                   "purposes": [{"value": k, "label": v}
+                                for k, v in PAIR_PURPOSE_LABELS.items()]})
+
+
+def _pair_purpose(value):
+    purpose = str(value or "").strip().lower()
+    if purpose not in PAIR_PURPOSES:
+        raise ApiError(400, "purpose_invalid", "用途必须是采集端 / 执行端 / 录制端")
+    return purpose
+
+
+def _new_pair_code(hub, station_id, purpose, note="", created_by=0):
+    station = hub.store.get_station(int(station_id)) or {}
+    if not station:
+        raise ApiError(404, "station_not_found", "工位不存在")
+    now = time.time()
+    for _ in range(8):
+        code = "".join(secrets.choice(PAIR_CODE_ALPHABET)
+                       for _ in range(PAIR_CODE_LENGTH))
+        if not hub.store.pair_code(code):
+            cid = hub.store.create_pair_code(
+                code, int(station_id), station.get("name") or "", purpose,
+                now + PAIR_CODE_TTL_SECONDS, note, created_by, now)
+            return hub.store.pair_code_by_id(cid)
+    raise ApiError(500, "code_generate_failed", "配对码生成失败，请重试")
+
+
+def _create_pair_code(handler, hub, principal):
+    body = _json_body(handler)
+    station_id = _int_field(body.get("station_id"), "station_id", 1)
+    purpose = _pair_purpose(body.get("purpose"))
+    note = _text(body.get("note"), 200)
+    row = _new_pair_code(hub, station_id, purpose, note,
+                         int(principal.get("person_id") or 0))
+    handler._json({"code": pair_code_out(row), "ok": True}, 201)
+
+
+def _regenerate_pair_code(handler, hub, code_id, principal):
+    row = hub.store.pair_code_by_id(code_id)
+    if not row:
+        raise ApiError(404, "code_not_found", "配对码不存在")
+    if pair_code_status(row) != "used":
+        hub.store.revoke_pair_code(code_id)
+    fresh = _new_pair_code(hub, int(row.get("station_id") or 0),
+                           row.get("purpose") or "executor",
+                           row.get("note") or "",
+                           int(principal.get("person_id") or 0))
+    handler._json({"ok": True, "code": pair_code_out(fresh),
+                   "replaced": pair_code_out(hub.store.pair_code_by_id(code_id))})
+
+
+def _revoke_pair_code(handler, hub, code_id):
+    row = hub.store.pair_code_by_id(code_id)
+    if not row:
+        raise ApiError(404, "code_not_found", "配对码不存在")
+    if pair_code_status(row) == "used":
+        raise ApiError(409, "code_used", "配对码已使用，请改为吊销对应设备")
+    if not hub.store.revoke_pair_code(code_id):
+        raise ApiError(409, "code_not_active", "配对码已吊销或已过期")
+    handler._json({"ok": True, "code": pair_code_out(hub.store.pair_code_by_id(code_id))})
+
+
+def _list_paired_devices(handler, hub, query):
+    rows = hub.store.list_paired_devices(
+        int(_q(query, "station_id", "0") or 0) or None)
+    live = set()
+    for did in getattr(hub, "conn_paired", {}).values():
+        live.add(int(did))
+    out = []
+    now = time.time()
+    for row in rows:
+        item = paired_device_out(row)
+        recent = now - float(row.get("last_seen_at") or 0) <= 120
+        item["online"] = (float(row.get("revoked_at") or 0) <= 0
+                          and (int(row.get("id") or 0) in live or recent))
+        out.append(item)
+    handler._json({"devices": out})
+
+
+def _revoke_paired_device(handler, hub, device_id):
+    row = hub.store.paired_device(device_id)
+    if not row:
+        raise ApiError(404, "device_not_found", "设备不存在")
+    if not hub.store.revoke_paired_device(device_id):
+        raise ApiError(409, "device_revoked", "设备已经吊销")
+    closer = getattr(hub, "close_paired_device", None)
+    if closer:
+        closer(device_id)
+    item = paired_device_out(hub.store.paired_device(device_id))
+    item["online"] = False
+    handler._json({"ok": True, "device": item})
+
+
 def _session_principal(handler, hub, token, via):
     """Validate one session token and build the principal, or return None."""
     token_hash = session_token_hash(token)
@@ -297,6 +733,18 @@ def _authenticate(handler, hub, query, allow_legacy=True):
             "name": "", "username": "", "role": "tester",
             "must_change": False, "session_hash": "", "expires_at": 0,
         }
+    if allow_legacy:
+        # 配对下发的一次性长期 token：与共享 token 同级，但可单独吊销。
+        device = device_from_token(hub, _q(query, "token"))
+        if device:
+            note_device_seen(hub, device, _client_ip(handler))
+            return {
+                "kind": "device", "legacy": True, "via": "device", "person_id": 0,
+                "name": device.get("name") or "", "username": "", "role": "tester",
+                "must_change": False, "session_hash": "", "expires_at": 0,
+                "device_id": int(device.get("id") or 0),
+                "purpose": device.get("purpose") or "",
+            }
     return None
 
 
@@ -1177,7 +1625,10 @@ def _stats_summary(handler, hub, query):
 
 def _serve_static(handler, path):
     name = path.lstrip("/")
-    if name not in ("test.html", "test.js", "login.html", "login.js"):
+    if name in ("", "download"):
+        name = "download.html"
+    if name not in ("test.html", "test.js", "login.html", "login.js",
+                    "download.html", "download.js", "pair.html", "pair.js"):
         return _error(handler, 404, "not_found")
     ctype = ("text/html; charset=utf-8" if name.endswith(".html")
              else "application/javascript; charset=utf-8")
@@ -4951,7 +5402,8 @@ def _permission_problem(principal, method, route):
     if role == "admin":
         return ""
     if role == "lead":
-        managed = ("persons", "stations", "projects", "versions")
+        # 配对码与设备吊销只允许管理员；负责人可以查看列表（GET 放行）。
+        managed = ("persons", "stations", "projects", "versions", "pair")
         if method in ("PUT", "DELETE", "POST") and \
                 route.split("/")[0] in managed:
             return "forbidden"
@@ -5006,8 +5458,19 @@ def handle(handler, method, path, query):
     handler._testapi_body_read = False
     handler._perfbox_principal = None
     try:
-        if path in ("/test.html", "/test.js", "/login.html", "/login.js"):
+        if path in ("/test.html", "/test.js", "/login.html", "/login.js",
+                    "/download", "/download.html", "/download.js",
+                    "/pair.html", "/pair.js"):
             return _serve_static(handler, path)
+        # Public (no login, no token): download catalogue + install packages.
+        if method in ("GET", "HEAD") and path == "/api/public/packages":
+            return _public_packages(handler)
+        m = re.fullmatch(r"/api/public/download/([a-z]+)", path)
+        if m and method in ("GET", "HEAD"):
+            return _public_download(handler, m.group(1))
+        # Device-side pairing exchange; the code itself is the credential.
+        if method == "POST" and path == "/api/pair/redeem":
+            return _pair_redeem(handler, hub)
         if path.startswith("/api/auth/"):
             route = path[len("/api/auth/"):].strip("/")
             return _auth_handle(handler, hub, method, route, query)
@@ -5128,6 +5591,10 @@ def handle(handler, method, path, query):
                 return _connections(handler, hub)
             if route == "recorders":
                 return _list_recorders(handler, hub, query)
+            if route == "pair/codes":
+                return _admin_pair_codes(handler, hub, query)
+            if route == "pair/devices":
+                return _list_paired_devices(handler, hub, query)
             if route == "home":
                 return _home(handler, hub)
             if route == "storage":
@@ -5148,6 +5615,17 @@ def handle(handler, method, path, query):
         if method == "POST":
             if route == "app/report":
                 return _app_report(handler, hub)
+            if route == "pair/codes":
+                return _create_pair_code(handler, hub, principal)
+            m = re.fullmatch(r"pair/codes/(\d+)/(regenerate|revoke)", route)
+            if m:
+                if m.group(2) == "regenerate":
+                    return _regenerate_pair_code(handler, hub, int(m.group(1)),
+                                                 principal)
+                return _revoke_pair_code(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"pair/devices/(\d+)/revoke", route)
+            if m:
+                return _revoke_paired_device(handler, hub, int(m.group(1)))
             if route == "cases":
                 return _create_case(handler, hub)
             if route == "cases/import":

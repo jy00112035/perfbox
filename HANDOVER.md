@@ -55,7 +55,7 @@
 | `agent/adb_shell.py` | — | 长连交互式 `adb shell`（省掉每次起进程的开销） | adb 交互性能 |
 | `agent/spool.py` | — | JSONL spool 读写、原子重写、seq 持久化 | 断线补传 |
 | `tools/make_bundle.py` | 479 | 生成 `dist/perfbox-executor.zip`：注入 LAN IP、打进 `bin/adb.exe`、写 `AGENT_PROMPT.md` | 改部署包内容 |
-| `tools/selftest.py` | 2530 | **162 项**端到端自测（起真 server + mock agent + viewer + recorder；测试平台用独立临库与临时 artifacts/apks/exports/logs 目录；stdout 分线程抽干，防 PIPE 满导致假挂死） | 加断言。改完功能必须补一条 |
+| `tools/selftest.py` | 3200 | **230 项**端到端自测（起真 server + mock agent + viewer + recorder；测试平台用独立临库与临时 artifacts/apks/exports/logs 目录；stdout 分线程抽干，防 PIPE 满导致假挂死） | 加断言。改完功能必须补一条 |
 | `tools/publish_apk.py` | 132 | 发布执行端/录制端 APK：校验 `x.y.z` 只增、算 SHA-256、原子写 `index.json`、留 5 版并删旧包 | 发布入口；不要手工改 index.json |
 | `tools/reset_cases.py` | 97 | 一次性清库：备份后只删 cases/assignments/runs，保留性能会话与采样；默认 dry run | 清测试数据、不要扩表范围 |
 | `tools/viewer_check.py` | 108 | 看板链路校验 10 项（快照/设备条/select 切换/回放） | 改前端后跑一遍 |
@@ -102,15 +102,18 @@
 # 工作目录
 cd C:/Users/Admin/WorkBuddy/2026-11-10-13-46-16/perfbox
 
-# 自测（约 60 秒，144 项，改完必跑）
+# 自测（约 60 秒，230 项，改完必跑）
 python tools/selftest.py
 
 # 启动 Server（重启前先查端口占用，确认后再停现有进程）
 python server/app.py --port 8765 --token perfbox      # 默认不自动删任何数据
+#   公网自助接入：GET /download 公开下载页；/pair.html 管理员配对页
 
 # 生成执行机部署包（自动注入本机 LAN IP + 打包 adb.exe）
 python tools/make_bundle.py            # → dist/perfbox-executor.zip (~4 MB)
 
+# 构建 App 时预置服务器地址（域名定了再填；不设置则保持原来的手填流程）
+#   PowerShell: $env:PERFBOX_SERVER_BASE="https://perfbox.example.com"
 # 发布 App 安装包（版本码只增不减；写 server/apks/<app>/index.json）
 python tools/publish_apk.py --app executor --file path/to/app-release.apk --version 1.2.0 --notes "..." [--mandatory] [--min-supported 1.1.0]
 python tools/publish_apk.py --app recorder --file path/to/recorder.apk --version 1.0.1
@@ -163,7 +166,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 6. 验证清单（改完照打勾）
 
-- [ ] `python tools/selftest.py` → `162/162 checks passed`
+- [ ] `python tools/selftest.py` → `230/230 checks passed`
 - [ ] `python tools/viewer_check.py` → 10/10 PASS
 - [ ] 无头截图看板：7 个 KPI、6 组曲线、错误面板、设备卡无 `N/A` 异常
 - [ ] 无头截图测试管理页：用例 / 分配 / 结果 / 工位人员四个 Tab 都能渲染（结果页有视频时点开可播）
@@ -224,7 +227,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 9. 协作约定
 
-- 改完功能**先跑 selftest**，加功能就加断言（162 项是当前基线，只增不减）。
+- 改完功能**先跑 selftest**，加功能就加断言（230 项是当前基线，只增不减）。
 - 前端**不引 CDN / 外部字体 / 图标库**，内网可能无外网。
 - 提交信息用中文、写清「改了什么 + 为什么」，一次提交一件事。
 - 用户偏好：**先分析再动手**，改动前说清楚影响范围；涉及多台真机的操作要说明需要他手动做什么。

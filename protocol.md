@@ -278,6 +278,21 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 - **校验**：服务端不解析 APK 证书，只保证字节一致（`size` + `sha256`）；App 下载后必须本地重算，并用 PackageManager 校验签名与自身一致，任一不符即丢弃。校验/安装失败可 `POST /app/report` 留痕（202，永不阻断）。
 - **发布入口**：`python tools/publish_apk.py --app executor --file <apk> --version 1.2.0 [--notes ...] [--mandatory] [--min-supported x.y.z]`；脚本算 SHA-256、搬包、原子写 `index.json`，只保留最近 5 个历史版本文件。
 
+### 公网自助接入：下载页、预置地址、配对换 token（v0.6）
+
+- **公开下载页**：`GET /download`（`download.html` + `download.js`）无需登录，页面本身不带 token；数据来自 `GET /api/public/packages`，返回执行端 APK / 录制端 APK / 采集端 Windows 包三类，各含 `version / size / updated_at / url / available`。
+- **公开下载**：`GET/HEAD /api/public/download/<executor|recorder>` 直接下发 `server/apks/<app>/index.json` 里的 latest（支持 Range）；`GET /api/public/download/collector` 现场生成采集端 zip。公开接口只暴露安装包，任何凭据都不会出现在响应里。
+- **采集端包按域名注入**：生成 zip 时用请求的 `Host` + `X-Forwarded-Proto` 写入 `agent/config.json` 的 `server`（https 反代即 `wss://`），token 为空并带 `needs_pair:true`；包内**不含**服务端 token，首次启动必须在 GUI 输入配对码。
+- **配对码**（管理员网页 `/pair.html`，接口需登录且仅 `admin` 可写）：
+  - `POST /api/test/pair/codes` `{station_id, purpose, note}` → 201 `{code:{code,status,expires_at,remaining_seconds,...}}`；`purpose` ∈ `collector|executor|recorder`，有效期固定 365 天。
+  - `GET /api/test/pair/codes` 列表，状态 `unused|used|expired|revoked`，`remaining_seconds` 仅未使用时大于 0。
+  - `POST /api/test/pair/codes/<id>/regenerate` 生成同工位同用途的新码并吊销旧码（已使用的旧码保留记录）；`POST /api/test/pair/codes/<id>/revoke` 吊销未使用码，已使用返回 409 `code_used`。
+  - 共享 token（legacy）与设备 token 都不能管理配对码（403）。
+- **设备兑换**：`POST /api/pair/redeem`（无需登录）`{code, purpose, name, device_key, version}` → `{token, station_id, station_name, station_device, server_base, ws_url}`。码一次性：重复兑换 409 `code_used`，不存在 404 `code_invalid`，过期 410 `code_expired`，吊销 403 `code_revoked`，用途不符 400 `purpose_mismatch`。服务端只存 token 的 SHA-256。
+- **设备 token**：与共享 token 同级用于 `/api/test/*` 的 `?token=` 和 `/ws?role=agent|recorder`，但不能访问配对管理。`GET /api/test/pair/devices` 返回工位、用途、`last_seen_at`、`online`；`POST /api/test/pair/devices/<id>/revoke` 吊销后 HTTP 立即 401，已建立的 WS 也会被服务端主动断开。
+- **App 预置地址**：构建时 `PERFBOX_SERVER_BASE=https://<域名>`（或 `-Pperfbox.serverBase=`）写入 `BuildConfig.DEFAULT_SERVER_BASE`；本地没保存地址时回落到它，留空则完全保持原来的手填流程。域名未定时只配占位值，不写死在代码里。
+- **三端配对入口**：采集端 GUI「配对码」、执行端 `SetupActivity`「配对码」、录制端 `MainActivity`「用配对码配对」；成功后本地保存服务器地址、长期 token 和配对绑定的工位，之后自动连接。
+
 ### 工位与 run 生命周期
 
 - 每个工位**同时只允许 1 条 run**：`runs.station_id` + `status='running'` 查重，占用中 409 `station_busy`。

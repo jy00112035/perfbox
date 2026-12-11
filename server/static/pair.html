@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PerfBox · 设备配对</title>
+<style>
+  :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --brand:#2563eb;
+    --ok:#15803d; --warn:#b45309; --bad:#b91c1c; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; color:var(--ink); background:#f1f5f9;
+    font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  header { background:#fff; border-bottom:1px solid var(--line); }
+  .bar { max-width:1160px; margin:0 auto; padding:18px 24px; display:flex;
+    align-items:center; gap:14px; }
+  .bar .mark { width:36px; height:36px; border-radius:11px;
+    background:linear-gradient(135deg,#2563eb,#0d9488); }
+  .bar h1 { margin:0; font-size:18px; }
+  .bar p { margin:3px 0 0; font-size:12px; color:var(--muted); }
+  .bar .spacer { flex:1; }
+  .bar a { color:var(--brand); font-size:13px; text-decoration:none; }
+  main { max-width:1160px; margin:0 auto; padding:22px 24px 60px; }
+  .panel { background:#fff; border:1px solid var(--line); border-radius:14px;
+    padding:20px; margin-bottom:20px; }
+  .panel h2 { margin:0 0 4px; font-size:16px; }
+  .panel .hint { margin:0 0 16px; font-size:12.5px; color:var(--muted); line-height:1.7; }
+  .row { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; }
+  .field { display:flex; flex-direction:column; gap:6px; font-size:12.5px; color:#475569; }
+  .field select, .field input { height:38px; min-width:190px; padding:0 10px;
+    border:1px solid #d8e0ea; border-radius:9px; background:#fff; font-size:13.5px; }
+  .btn { height:38px; padding:0 16px; border-radius:9px; border:1px solid #d8e0ea;
+    background:#fff; color:#1e293b; font-size:13.5px; cursor:pointer; }
+  .btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; font-weight:600; }
+  .btn.small { height:30px; padding:0 11px; font-size:12.5px; }
+  .btn:disabled { opacity:.5; cursor:default; }
+  .msg { margin:12px 0 0; font-size:12.5px; min-height:18px; color:var(--muted); }
+  .msg.ok { color:var(--ok); } .msg.bad { color:var(--bad); }
+  .code-big { font-family:ui-monospace, Consolas, monospace; font-size:20px;
+    letter-spacing:.14em; color:#0f172a; background:#f8fafc; border:1px dashed #cbd5e1;
+    border-radius:9px; padding:9px 14px; display:inline-block; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:9px 10px; border-bottom:1px solid #eef2f7; vertical-align:middle; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  tr:last-child td { border-bottom:none; }
+  .tag { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11.5px; }
+  .tag.unused { background:#ecfdf5; color:var(--ok); }
+  .tag.used { background:#eff6ff; color:var(--brand); }
+  .tag.expired { background:#fff7ed; color:var(--warn); }
+  .tag.revoked { background:#fef2f2; color:var(--bad); }
+  .tag.online { background:#ecfdf5; color:var(--ok); }
+  .tag.offline { background:#f1f5f9; color:var(--muted); }
+  .mono { font-family:ui-monospace, Consolas, monospace; }
+  .empty { color:#94a3b8; font-size:13px; padding:14px 0; }
+  .ops { display:flex; gap:8px; flex-wrap:wrap; }
+  .tabs { display:flex; gap:8px; margin-bottom:14px; }
+  .tab { border:1px solid var(--line); background:#fff; border-radius:9px;
+    padding:7px 14px; font-size:13px; cursor:pointer; }
+  .tab.active { background:var(--brand); border-color:var(--brand); color:#fff; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <span class="mark"></span>
+    <div>
+      <h1>设备配对</h1>
+      <p>一次配对码绑定工位与用途 · 一次性使用 · 生成后一年内有效</p>
+    </div>
+    <span class="spacer"></span>
+    <a href="/test.html">返回测试平台</a>
+  </div>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>生成配对码</h2>
+    <p class="hint">
+      管理员生成后把配对码发给设备操作人。设备端首次启动输入配对码，服务端校验后下发长期 token，
+      设备本地保存并自动连接；网页上可随时吊销。
+    </p>
+    <div class="row">
+      <label class="field"><span>工位</span>
+        <select id="station"></select>
+      </label>
+      <label class="field"><span>用途</span>
+        <select id="purpose">
+          <option value="collector">采集端（Windows 执行机）</option>
+          <option value="executor">执行端 App</option>
+          <option value="recorder">录制端 App</option>
+        </select>
+      </label>
+      <label class="field"><span>备注（可选）</span>
+        <input id="note" maxlength="60" placeholder="例如：给 3 号位新手机">
+      </label>
+      <button class="btn primary" id="generate">生成配对码</button>
+    </div>
+    <p class="msg" id="generate-msg"></p>
+    <div id="fresh" hidden>
+      <p class="hint" style="margin:14px 0 8px">新配对码（只显示在这里，请发给操作人）：</p>
+      <span class="code-big" id="fresh-code">----</span>
+      <span class="hint" id="fresh-expire" style="margin-left:12px"></span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="tabs">
+      <button class="tab active" id="tab-codes">配对码</button>
+      <button class="tab" id="tab-devices">已配对设备</button>
+    </div>
+    <div id="codes-view">
+      <table>
+        <thead><tr><th>配对码</th><th>工位</th><th>用途</th><th>状态</th>
+          <th>剩余有效期</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="codes-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div id="devices-view" hidden>
+      <table>
+        <thead><tr><th>设备</th><th>工位</th><th>用途</th><th>状态</th>
+          <th>最近连接</th><th>配对码</th><th>操作</th></tr></thead>
+        <tbody id="devices-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <p class="msg" id="list-msg"></p>
+  </section>
+</main>
+
+<script src="/pair.js"></script>
+</body>
+</html>

@@ -152,6 +152,42 @@ CREATE TABLE IF NOT EXISTS recorders (
     updated_at REAL
 );
 
+-- 设备自助配对：管理员生成一次性配对码，设备端兑换长期 token。
+-- 配对码只存规范化后的明文（管理员要能再看一眼），设备 token 只存 SHA-256。
+CREATE TABLE IF NOT EXISTS pair_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    station_id INTEGER NOT NULL DEFAULT 0,
+    station_name TEXT DEFAULT '',
+    purpose TEXT NOT NULL DEFAULT 'executor',
+    note TEXT DEFAULT '',
+    created_by INTEGER DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    used_at REAL DEFAULT 0,
+    used_device_id INTEGER DEFAULT 0,
+    revoked_at REAL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pair_codes_station ON pair_codes(station_id, purpose);
+
+CREATE TABLE IF NOT EXISTS paired_devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash TEXT NOT NULL UNIQUE,
+    purpose TEXT NOT NULL DEFAULT 'executor',
+    station_id INTEGER NOT NULL DEFAULT 0,
+    station_name TEXT DEFAULT '',
+    station_device TEXT DEFAULT '',
+    name TEXT DEFAULT '',
+    device_key TEXT DEFAULT '',
+    pair_code TEXT DEFAULT '',
+    created_at REAL DEFAULT 0,
+    last_seen_at REAL DEFAULT 0,
+    last_ip TEXT DEFAULT '',
+    version TEXT DEFAULT '',
+    revoked_at REAL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_paired_station ON paired_devices(station_id, purpose);
+
 CREATE TABLE IF NOT EXISTS cases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     suite TEXT DEFAULT '',
@@ -2145,6 +2181,117 @@ class Store:
                 "ORDER BY started_at DESC, created_at DESC LIMIT 1",
                 (int(person_id), int(station_id))).fetchone()
         return (dict(row) if row else {})
+
+    # ---- self-service pairing (pair code -> long-lived device token) -------
+    def create_pair_code(self, code, station_id, station_name, purpose,
+                         expires_at, note="", created_by=0, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO pair_codes(code,station_id,station_name,purpose,note,"
+                "created_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+                (str(code), int(station_id), str(station_name or "")[:80],
+                 str(purpose), str(note or "")[:200], int(created_by or 0),
+                 now, float(expires_at)))
+            self.db.commit()
+            return int(cur.lastrowid)
+
+    def pair_code(self, code):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM pair_codes WHERE code=?",
+                                  (str(code or ""),)).fetchone()
+        return dict(row) if row else {}
+
+    def pair_code_by_id(self, code_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM pair_codes WHERE id=?",
+                                  (int(code_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def list_pair_codes(self, limit=200):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM pair_codes ORDER BY created_at DESC, id DESC "
+                "LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def use_pair_code(self, code_id, device_id, now=None):
+        """Consume a code atomically; False when used/revoked/expired."""
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE pair_codes SET used_at=?, used_device_id=? "
+                "WHERE id=? AND used_at=0 AND revoked_at=0 AND expires_at>?",
+                (now, int(device_id or 0), int(code_id), now))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def revoke_pair_code(self, code_id, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE pair_codes SET revoked_at=? "
+                "WHERE id=? AND used_at=0 AND revoked_at=0",
+                (now, int(code_id)))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def create_paired_device(self, token_hash, purpose, station_id,
+                             station_name, station_device, name, device_key,
+                             pair_code, version="", now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO paired_devices(token_hash,purpose,station_id,"
+                "station_name,station_device,name,device_key,pair_code,"
+                "created_at,last_seen_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (str(token_hash), str(purpose), int(station_id),
+                 str(station_name or "")[:80], str(station_device or "")[:120],
+                 str(name or "")[:80], str(device_key or "")[:120],
+                 str(pair_code or "")[:32], now, now, str(version or "")[:32]))
+            self.db.commit()
+            return int(cur.lastrowid)
+
+    def paired_device_by_token(self, token_hash):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM paired_devices WHERE token_hash=?",
+                                  (str(token_hash or ""),)).fetchone()
+        return dict(row) if row else {}
+
+    def paired_device(self, device_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM paired_devices WHERE id=?",
+                                  (int(device_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def list_paired_devices(self, station_id=None):
+        sql = "SELECT * FROM paired_devices"
+        args = []
+        if station_id:
+            sql += " WHERE station_id=?"
+            args.append(int(station_id))
+        sql += " ORDER BY created_at DESC, id DESC"
+        with self.lock:
+            rows = self.db.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def touch_paired_device(self, device_id, ip="", seen_at=None):
+        seen_at = time.time() if seen_at is None else float(seen_at)
+        with self.lock:
+            self.db.execute(
+                "UPDATE paired_devices SET last_seen_at=MAX(last_seen_at,?), "
+                "last_ip=COALESCE(NULLIF(?,''),last_ip) WHERE id=?",
+                (seen_at, str(ip or "")[:64], int(device_id)))
+            self.db.commit()
+
+    def revoke_paired_device(self, device_id, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE paired_devices SET revoked_at=? "
+                "WHERE id=? AND revoked_at=0", (now, int(device_id)))
+            self.db.commit()
+            return cur.rowcount > 0
 
     def delete_station(self, sid):
         """Physical delete only while no run references the station."""

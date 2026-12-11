@@ -36,6 +36,7 @@ class MainActivity : Activity() {
 
     private lateinit var serverEdit: EditText
     private lateinit var tokenEdit: EditText
+    private lateinit var pairEdit: EditText
     private lateinit var bannerText: TextView
     private lateinit var stationText: TextView
     private lateinit var statusText: TextView
@@ -155,6 +156,14 @@ class MainActivity : Activity() {
             setTextColor(Color.BLACK)
         }
         root.addView(tokenEdit, matchWidth())
+
+        pairEdit = EditText(this).apply {
+            hint = "配对码（管理员生成，免填 IP / 口令）"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setTextColor(Color.BLACK)
+        }
+        root.addView(pairEdit, matchWidth())
+        root.addView(primaryButton("用配对码配对") { pairDevice() })
 
         root.addView(primaryButton("保存并重连") {
             saveConfig()
@@ -396,6 +405,48 @@ class MainActivity : Activity() {
         serverEdit.setText(config.serverBase)
         tokenEdit.setText(config.token)
         refresh()
+    }
+
+    /** 一次性配对码 -> 长期 token + 绑定工位（首次使用，不用手填 IP / 口令）。 */
+    private fun pairDevice() {
+        val code = pairEdit.text.toString().trim()
+        if (code.isEmpty()) {
+            toast("请输入管理员生成的配对码")
+            return
+        }
+        val base = config.serverBase.ifEmpty { serverEdit.text.toString().trim() }
+        if (base.isEmpty()) {
+            toast("还没有服务器地址：请用预置安装包，或先在上面填写地址")
+            return
+        }
+        toast("配对中…")
+        Thread {
+            try {
+                val json = ServerApi.pair(base, code, config.displayName(),
+                    config.deviceKey, Update.currentName())
+                val token = json.optString("token")
+                if (token.isEmpty()) throw IllegalStateException("服务端没有返回 token")
+                config.serverBase = base
+                config.token = token
+                val sid = json.optInt("station_id", 0)
+                if (sid > 0) {
+                    config.stationId = sid
+                    config.stationName = json.optString("station_name")
+                    config.stationDevice = json.optString("station_device")
+                }
+                runOnUiThread {
+                    serverEdit.setText(config.serverBase)
+                    tokenEdit.setText(config.token)
+                    pairEdit.setText("")
+                    refresh()
+                    startRecorder(RecorderService.ACTION_RELOAD)
+                    toast("配对成功" + if (config.stationReady())
+                        "：" + config.stationName else "，请在下方读取工位列表")
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("配对失败：" + (e.message ?: "网络不可用")) }
+            }
+        }.start()
     }
 
     private fun fetchStations() {

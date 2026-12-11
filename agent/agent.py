@@ -547,6 +547,11 @@ def main():
         cfg["auto_package"] = False
     if args.hz:
         cfg["hz"] = args.hz
+    # 下载页生成的部署包不含凭据：必须先在图形界面里用配对码换 token。
+    if str(cfg.get("server") or "").rstrip().endswith("token="):
+        print("[pair] 这台机器还没有配对：请双击 start.bat，在「配对码」里输入管理员"
+              "生成的码后再启动采集。")
+        raise SystemExit(3)
     # Self-update once at startup: compare local code hash with the server's
     # and adopt the newer files before any capture work begins. Mock runs and
     # --no-update stay hermetic (the selftest server is a scratch instance).

@@ -30,7 +30,14 @@ object Config {
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    fun baseUrl(ctx: Context): String = prefs(ctx).getString(KEY_BASE, "") ?: ""
+    fun baseUrl(ctx: Context): String {
+        val saved = prefs(ctx).getString(KEY_BASE, "") ?: ""
+        if (saved.isNotEmpty()) return saved
+        // 构建期注入的默认地址：安装后不用再填 IP；没注入就仍走手填流程。
+        return BuildConfig.DEFAULT_SERVER_BASE.trim().trimEnd('/')
+    }
+
+    fun hasDefaultServer(): Boolean = BuildConfig.DEFAULT_SERVER_BASE.trim().isNotEmpty()
     fun token(ctx: Context): String = prefs(ctx).getString(KEY_TOKEN, DEFAULT_TOKEN) ?: DEFAULT_TOKEN
     fun stationId(ctx: Context): Int = prefs(ctx).getInt(KEY_STATION_ID, 0)
     fun stationName(ctx: Context): String = prefs(ctx).getString(KEY_STATION_NAME, "") ?: ""

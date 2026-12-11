@@ -13,7 +13,8 @@
       const u = new URL(raw, location.origin);
       if (u.origin !== location.origin) return "/test.html";
       const okPage = u.pathname === "/" || u.pathname === "/index.html"
-        || u.pathname.indexOf("/test.html") === 0;
+        || u.pathname.indexOf("/test.html") === 0
+        || u.pathname.indexOf("/pair.html") === 0;
       if (!okPage) return "/test.html";
       return u.pathname + u.search + u.hash;
     } catch (e) {

@@ -3,6 +3,13 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// 服务器地址在构建期注入：环境变量 PERFBOX_SERVER_BASE 或 -Pperfbox.serverBase=…
+// 留空时安装后仍按原来的方式手填（本机开发不受影响）。
+val defaultServerBase: String =
+    (System.getenv("PERFBOX_SERVER_BASE")
+        ?: providers.gradleProperty("perfbox.serverBase").orNull
+        ?: "").trim()
+
 android {
     namespace = "com.youdoo.perfbox.recorder"
     compileSdk = 34
@@ -11,8 +18,9 @@ android {
         applicationId = "com.youdoo.perfbox.recorder"
         minSdk = 26
         targetSdk = 34
-        versionCode = 318
-        versionName = "0.3.18"
+        versionCode = 319
+        versionName = "0.3.19"
+        buildConfigField("String", "DEFAULT_SERVER_BASE", "\"$defaultServerBase\"")
     }
 
     buildFeatures {

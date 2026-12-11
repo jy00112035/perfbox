@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
@@ -291,8 +292,13 @@ class ExecutorApp:
         root.geometry("%dx%d+%d+%d" % (
             width, height, max(0, (sw - width) // 2), max(0, (sh - height) // 4)))
         root.minsize(width, min(height, 680))
-        self._set_state("stopped", "未启动",
-                        "填好服务端地址后点「启动采集」；本机 IP %s" % lan_ip())
+        if self.cfg.get("needs_pair"):
+            self._set_state("stopped", "等待配对",
+                            "把管理员生成的配对码填到「配对码」再点配对；本机 IP %s" % lan_ip())
+            self._set_flash("首次使用：先配对，不用填 IP 和口令", ok=False)
+        else:
+            self._set_state("stopped", "未启动",
+                            "填好服务端地址后点「启动采集」；本机 IP %s" % lan_ip())
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(120, self._pump)
         root.after(300, self._refresh_version)
@@ -366,20 +372,31 @@ class ExecutorApp:
         self.ent_host.bind("<Return>", self._parse_pasted)
         self.ent_host.bind("<FocusOut>", self._parse_pasted)
 
-        ttk.Label(conf, text="被测设备").grid(row=2, column=0, sticky="w")
+        ttk.Label(conf, text="被测设备").grid(row=3, column=0, sticky="w")
         self.var_device = tk.StringVar()
         ttk.Entry(conf, textvariable=self.var_device).grid(
-            row=2, column=1, sticky="ew", padx=(8, 12))
+            row=3, column=1, sticky="ew", padx=(8, 12))
         ttk.Label(conf, text="留空 = 自动选 adb 第一台；WiFi 盒子填 192.168.20.91:5555",
-                  style="Hint.TLabel").grid(row=2, column=2, columnspan=4, sticky="w")
+                  style="Hint.TLabel").grid(row=3, column=2, columnspan=4, sticky="w")
+
+        # 首次配对：下载页生成的包里没有 token，用一次性配对码换长期 token。
+        ttk.Label(conf, text="配对码").grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.var_pair = tk.StringVar()
+        ttk.Entry(conf, textvariable=self.var_pair).grid(
+            row=2, column=1, sticky="ew", padx=(8, 12), pady=(10, 0))
+        self.btn_pair = ttk.Button(conf, text="配对", width=8, command=self.pair_device)
+        self.btn_pair.grid(row=2, column=2, sticky="w", pady=(10, 0))
+        ttk.Label(conf, text="填管理员在网页「设备配对」生成的码，自动换 token，不用再手填",
+                  style="Hint.TLabel").grid(row=2, column=3, columnspan=3,
+                                            sticky="w", pady=(10, 0))
 
         self.var_mock = tk.BooleanVar(value=False)
         ttk.Checkbutton(conf, text="模拟设备（无真机也能验证链路）",
                         variable=self.var_mock).grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         actions = ttk.Frame(conf)
-        actions.grid(row=3, column=2, columnspan=4, sticky="e", pady=(10, 0))
+        actions.grid(row=4, column=2, columnspan=4, sticky="e", pady=(10, 0))
         ttk.Button(actions, text="测试连接", width=10,
                    command=self.test_connection).pack(side="left", padx=(0, 6))
         ttk.Button(actions, text="保存配置", width=10,
@@ -388,7 +405,7 @@ class ExecutorApp:
                    command=self.open_dashboard).pack(side="left")
 
         self.lbl_test = ttk.Label(conf, text="", style="Hint.TLabel")
-        self.lbl_test.grid(row=4, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        self.lbl_test.grid(row=5, column=0, columnspan=6, sticky="w", pady=(8, 0))
 
         info = ttk.LabelFrame(root, text="实时信息", style="Card.TLabelframe")
         info.grid(row=3, column=0, sticky="nsew", padx=14, pady=6)
@@ -459,7 +476,8 @@ class ExecutorApp:
         self.secure = secure
         self.var_host.set(host)
         self.var_port.set(str(port))
-        self.var_token.set(token)
+        # 下载页生成的包带 needs_pair=true：token 留空，等配对码换回来。
+        self.var_token.set("" if self.cfg.get("needs_pair") else token)
         # 只回填「被测设备」本身；不再拿 adb_connect 假装用户填过，
         # 否则一台早就离网的 Wi-Fi 盒子会一直顶在输入框里。
         self.var_device.set(self.cfg.get("device", ""))
@@ -488,12 +506,15 @@ class ExecutorApp:
         return host, port, token, secure
 
     def save_config(self, silent=False):
-        host, port, token, secure = self.current_url()
+        host, port, _token, secure = self.current_url()
         if not host:
             self._set_flash("请先填写服务端 IP", ok=False)
             return None
+        token = self.var_token.get().strip()
         cfg = dict(self.cfg)
         cfg["server"] = build_url(host, port, token, secure)
+        # token 为空 = 还没配对；不要把手填的默认口令写回去。
+        cfg["needs_pair"] = not token
         device = self.var_device.get().strip()
         cfg["device"] = device
         # 留空 = 自动选 adb 第一台。旧的 WiFi 地址必须一起清掉，否则界面上
@@ -515,6 +536,66 @@ class ExecutorApp:
         return cfg
 
     # ---- actions ---------------------------------------------------------
+    def pair_device(self):
+        """一次性配对码 -> 服务端下发长期 token（首次使用，无需手填口令）。"""
+        code = self.var_pair.get().strip()
+        if not code:
+            self._set_flash("请填写管理员生成的配对码", ok=False)
+            return
+        host, port, _token, secure = self.current_url()
+        if not host:
+            self._set_flash("请先填写服务端地址", ok=False)
+            return
+        origin = http_origin(host, port, secure)
+        self.btn_pair.configure(state="disabled")
+        self._set_flash("配对中…")
+
+        def work():
+            try:
+                payload = json.dumps({
+                    "code": code,
+                    "purpose": "collector",
+                    "name": os.environ.get("PERFBOX_AGENT_ID")
+                            or os.environ.get("COMPUTERNAME", ""),
+                    "device_key": socket.gethostname(),
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    origin + "/api/pair/redeem", data=payload, method="POST",
+                    headers={"Content-Type": "application/json; charset=utf-8"})
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=8) as resp:
+                    data = json.load(resp)
+                token = str(data.get("token") or "")
+                if not token:
+                    raise RuntimeError("服务端没有返回 token")
+                self.root.after(0, lambda: self._paired(token, data))
+            except urllib.error.HTTPError as exc:
+                try:
+                    body = json.loads(exc.read().decode("utf-8") or "{}")
+                    message = body.get("message") or body.get("error") or ""
+                except Exception:  # noqa: BLE001
+                    message = "HTTP %d" % exc.code
+                self.root.after(0, lambda: self._pair_failed(message))
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda: self._pair_failed(str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _paired(self, token, data):
+        self.btn_pair.configure(state="normal")
+        self.var_token.set(token)
+        self.var_pair.set("")
+        self.cfg["needs_pair"] = False
+        self.save_config(silent=True)
+        station = str(data.get("station_name") or "")
+        self._set_flash("配对成功%s；可以直接「启动采集」"
+                        % ("，工位 " + station if station else ""), ok=True)
+        self._log("[pair] 配对成功，token 已保存（工位 %s）" % (station or "-"))
+
+    def _pair_failed(self, message):
+        self.btn_pair.configure(state="normal")
+        self._set_flash("配对失败：%s" % message, ok=False)
+
     def test_connection(self):
         host, port, token, secure = self.current_url()
         if not host:
@@ -548,6 +629,9 @@ class ExecutorApp:
             return
         cfg = self.save_config(silent=True)
         if not cfg:
+            return
+        if cfg.get("needs_pair"):
+            self._set_flash("还没有配对：先填配对码点「配对」，再启动采集", ok=False)
             return
         cmd = [python_exe(), "-u", str(HERE / "agent.py"),
                "--config", str(CONFIG_PATH), "--server", cfg["server"]]

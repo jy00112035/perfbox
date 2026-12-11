@@ -10,10 +10,12 @@ machine's LAN IP by accident; only a first build (no old bundle) guesses it.
 Override with PERFBOX_SERVER on the executor PC if it changes.
 """
 
+import io
 import json
 import shutil
 import socket
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -186,21 +188,26 @@ def main():
               "%s; check server is running and Windows Firewall allows inbound TCP %d"
               % (exc, PORT))
 
-    try:
-        # Bypass the system proxy: a local Clash-style proxy answers LAN IPs
-        # with 403/407, which would look like a broken server.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open("http://%s:%d/api/health?token=%s" % (HOST, PORT, TOKEN),
-                         timeout=3) as resp:
-            health = json.load(resp)
-        check("server HTTP health", health.get("ok") is True, str(health))
-        print("         devices on server: %s" %
-              (", ".join(d["device"] for d in health.get("devices", [])) or "none"))
-    except Exception as exc:
-        check("server HTTP health", False, str(exc))
+    if not TOKEN:
+        # 下载页注入的包里没有 token（凭据不进包），首次必须先配对。
+        print("[SKIP] 尚未配对：双击 start.bat，在「配对码」里输入管理员生成的码；")
+        print("       配对成功后再运行 check.bat 做完整自检。")
+    else:
+        try:
+            # Bypass the system proxy: a local Clash-style proxy answers LAN IPs
+            # with 403/407, which would look like a broken server.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open("http://%s:%d/api/health?token=%s" % (HOST, PORT, TOKEN),
+                             timeout=3) as resp:
+                health = json.load(resp)
+            check("server HTTP health", health.get("ok") is True, str(health))
+            print("         devices on server: %s" %
+                  (", ".join(d["device"] for d in health.get("devices", [])) or "none"))
+        except Exception as exc:
+            check("server HTTP health", False, str(exc))
 
-    check("websocket upgrade with token", ws_upgrade(),
-          "token mismatch or non-LAN address; copy the exact agent url from server console")
+        check("websocket upgrade with token", ws_upgrade(),
+              "token mismatch or non-LAN address; copy the exact agent url from server console")
 
     adb = CFG.get("adb_path", "adb")
     if not os.path.isabs(adb) and os.sep not in adb:
@@ -276,13 +283,13 @@ README = r"""PerfBox 执行机部署包
 
 把这个 executor 文件夹整个拷贝到执行机（Windows PC），与本机 Server 保持同一局域网。
 
-本包默认服务器地址（2026-11-24 打包时的服务端局域网 IP）
+本包默认服务器地址（下载时按当前域名自动注入，不含任何凭据）
 --------------------------------------------------------
-ws://10.218.196.226:8765/ws?role=agent&token=perfbox
+__SERVER_URL__
 
-服务端换机或 DHCP 换了 IP 后，双击 start.bat 在「服务端配置」里改 IP/端口/token，
-点「测试连接」全绿再启动；不开界面也可改 agent\config.json 的 server，或启动前设
-环境变量 PERFBOX_SERVER。这里只影响执行端连哪台服务端，不会改动服务端任何配置。
+首次启动双击 start.bat：包内没有凭据时，在「配对码」输入框填管理员在网页上
+生成的配对码，点「配对」即可拿到本机长期 token 并自动连上；包内已带 token
+的部署包则直接点「启动采集」。之后都不需要再填 IP 或口令。
 
 前置条件
 --------
@@ -296,14 +303,16 @@ ws://10.218.196.226:8765/ws?role=agent&token=perfbox
 
 步骤
 ----
-1. 双击 check.bat 做连通性自检。全 PASS 再继续。
+1. 双击 start.bat，出现「PerfBox 执行端」窗口。
+   首次使用：如果窗口里「token」为空，在「配对码」里输入管理员在网页「设备配对」
+   页生成的码并点「配对」，本机自动拿到长期 token 并连上服务端；已带 token 的
+   部署包直接点「启动采集」即可，不需要再填 IP 或口令。
    - 若「TCP 不通」：在本机 Server 上以管理员身份执行一次
        netsh advfirewall firewall add rule name="PerfBox 8765" dir=in action=allow protocol=TCP localport=8765
-   - 若「token 校验失败」：双击 start.bat 在界面里重新填地址和 token。
-2. 双击 start.bat，出现「PerfBox 执行端」窗口：
+2. 窗口里还能看到这些配置：
    - 顶部大圆点是状态：灰=未启动，绿=已连接正在采集，红=断开重连中。
-   - 在「服务端配置」里填服务端 IP、端口、token 三项（也可以整段粘贴
-     ws://10.218.196.226:8765/ws?role=agent&token=perfbox 后按回车自动拆分）。
+   - 已配对后再换地址：在「服务端配置」里填 IP、端口、token 三项（也可以整段粘贴
+     __SERVER_URL__ 后按回车自动拆分）。
    - 「被测设备」USB 直连就留空（自动选 adb 第一台，也就是列表里 state=device 的那台）；
      盒子走 WiFi 才填 192.168.20.91:5555。留空会把残留的旧盒子地址一并清掉。
    - 先点「测试连接」，三项全绿再点「启动采集」。配置会自动存进 agent/config.json。
@@ -316,7 +325,7 @@ ws://10.218.196.226:8765/ws?role=agent&token=perfbox
 
 配置文件（一般用界面就行，不必手改）
 ------------------------------------
-   server        ws://<服务端IP>:8765/ws?role=agent&token=perfbox
+   server        __SERVER_URL__（配对成功后 token 由服务端下发）
    device        被测设备：USB 直连留空（自动选第一台），或填 <盒子IP>:5555
    adb_connect   界面会跟着 device 自动同步，不用手填；WiFi 地址连不上只会降级
                  去用 USB 设备，不会让采集直接退出
@@ -474,6 +483,74 @@ def missing_py():
     return sorted(on_disk - listed)
 
 
+def populate(out_dir, server_url, include_adb=True):
+    """Write one ready-to-use executor folder into `out_dir`."""
+    out_dir = Path(out_dir)
+    (out_dir / "agent").mkdir(parents=True, exist_ok=True)
+    (out_dir / "common").mkdir(parents=True, exist_ok=True)
+    for rel in FILES:
+        shutil.copy2(ROOT / rel, out_dir / rel)
+    cfg = dict(CONFIG)
+    cfg["server"] = server_url
+    # 下载页生成的包没有凭据：首次必须在 GUI 里配对换 token。
+    cfg["needs_pair"] = server_url.rstrip().endswith("token=")
+    (out_dir / "agent" / "config.json").write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # cmd.exe is happiest with CRLF .bat files; LF-only sometimes breaks
+    # multi-line if blocks.
+    for name, text in (("start.bat", START_BAT),
+                       ("start_console.bat", CONSOLE_BAT),
+                       ("check.bat", CHECK_BAT)):
+        (out_dir / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
+    (out_dir / "check_connectivity.py").write_text(CHECK_PY, encoding="utf-8")
+    (out_dir / "README.txt").write_text(
+        README.replace("__SERVER_URL__", server_url), encoding="utf-8")
+    (out_dir / "AGENT_PROMPT.md").write_text(
+        DEPLOY_PROMPT.replace("__SERVER_URL__", server_url), encoding="utf-8")
+
+    # Ship adb so an executor PC needs no platform-tools install at all.
+    if include_adb:
+        adb_dir = OUT / "bin"
+        if not (adb_dir / "adb.exe").exists():
+            adb_dir = find_adb()
+        if adb_dir:
+            (out_dir / "bin").mkdir(exist_ok=True)
+            for name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
+                src = Path(adb_dir) / name
+                if src.exists():
+                    shutil.copy2(src, out_dir / "bin" / name)
+            print("bundled adb from %s" % adb_dir)
+        else:
+            print("WARN adb.exe not found on this PC - executors must install "
+                  "Android platform-tools")
+    return out_dir
+
+
+def zip_dir(src, dest):
+    """Zip with forward slashes and no wrapper folder (start.bat at root)."""
+    src = Path(src)
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(src.rglob("*")):
+            if p.is_file():
+                zf.write(p, p.relative_to(src).as_posix())
+    return Path(dest)
+
+
+def build_bundle_bytes(server_url, include_adb=True):
+    """In-memory bundle for the public download page (domain injected, no token)."""
+    work = Path(tempfile.mkdtemp(prefix="perfbox-bundle-"))
+    try:
+        populate(work, server_url, include_adb=include_adb)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for p in sorted(work.rglob("*")):
+                if p.is_file():
+                    zf.write(p, p.relative_to(work).as_posix())
+        return buf.getvalue()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main():
     missing = missing_py()
     if missing:
@@ -483,53 +560,15 @@ def main():
     server = keep_server()
     if OUT.exists():
         shutil.rmtree(OUT)
-    (OUT / "agent").mkdir(parents=True, exist_ok=True)
-    (OUT / "common").mkdir(parents=True, exist_ok=True)
-    for rel in FILES:
-        shutil.copy2(ROOT / rel, OUT / rel)
-    cfg = dict(CONFIG)
-    cfg["server"] = server
-    (OUT / "agent" / "config.json").write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    # cmd.exe is happiest with CRLF .bat files; LF-only sometimes breaks
-    # multi-line if blocks.
-    for name, text in (("start.bat", START_BAT),
-                       ("start_console.bat", CONSOLE_BAT),
-                       ("check.bat", CHECK_BAT)):
-        (OUT / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
-    (OUT / "check_connectivity.py").write_text(CHECK_PY, encoding="utf-8")
-    (OUT / "README.txt").write_text(README, encoding="utf-8")
-    (OUT / "AGENT_PROMPT.md").write_text(
-        DEPLOY_PROMPT.replace("__SERVER_URL__", cfg["server"]), encoding="utf-8")
-
-    # Ship adb so an executor PC needs no platform-tools install at all.
-    adb_dir = find_adb()
-    if adb_dir:
-        (OUT / "bin").mkdir(exist_ok=True)
-        copied = []
-        for name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
-            src = adb_dir / name
-            if src.exists():
-                shutil.copy2(src, OUT / "bin" / name)
-                copied.append(name)
-        print("bundled adb from %s (%s)" % (adb_dir, ", ".join(copied)))
-    else:
-        print("WARN adb.exe not found on this PC - executors must install "
-              "Android platform-tools")
+    populate(OUT, server)
     print("bundle ready: %s" % OUT)
     for p in sorted(OUT.rglob("*")):
         if p.is_file():
             print("  %s" % p.relative_to(OUT))
-    print("\nserver url in bundle: %s" % cfg["server"])
+    print("\nserver url in bundle: %s" % server)
 
-    # Zip it up so an executor PC only has to copy one file. Use forward
-    # slashes inside the archive (unzip on any platform then yields the same
-    # tree) and keep no extra top folder, so extracting lands start.bat at root.
     zpath = ROOT / "dist" / "perfbox-executor.zip"
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(OUT.rglob("*")):
-            if p.is_file():
-                zf.write(p, p.relative_to(OUT).as_posix())
+    zip_dir(OUT, zpath)
     print("zip ready: %s (%.2f MB)" % (zpath, zpath.stat().st_size / 1048576.0))
     return 0
 

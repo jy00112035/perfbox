@@ -1,19 +1,28 @@
 {
   "app": "executor",
   "latest": {
-    "code": 323,
-    "name": "0.3.23",
-    "file": "executor-323-0.3.23.apk",
-    "size": 767553,
-    "sha256": "a62e43f9114d49cf2eff10e8fcde907a19a6376087f2dcf810a999aa6209b1ce",
-    "notes": "公网 HTTPS 最小可上线：执行端只填域名时默认走 https（内网 IP 仍补 http）；此前版本已支持服务端 wss/https 与 Secure cookie。需配合本次服务端改动。",
+    "code": 324,
+    "name": "0.3.24",
+    "file": "executor-324-0.3.24.apk",
+    "size": 769077,
+    "sha256": "4de6cffc913583f77b61ba97e3f9c3fd1488cf154c6d3c18fc361084cbe27788",
+    "notes": "支持预置服务器地址与配对码接入",
     "mandatory": false,
-    "published_at": 1796960751
+    "published_at": 1797002088
   },
   "min_supported": {
     "code": 315
   },
   "history": [
+    {
+      "code": 323,
+      "name": "0.3.23",
+      "file": "executor-323-0.3.23.apk",
+      "size": 767553,
+      "sha256": "a62e43f9114d49cf2eff10e8fcde907a19a6376087f2dcf810a999aa6209b1ce",
+      "published_at": 1796960751,
+      "notes": "公网 HTTPS 最小可上线：执行端只填域名时默认走 https（内网 IP 仍补 http）；此前版本已支持服务端 wss/https 与 Secure cookie。需配合本次服务端改动。"
+    },
     {
       "code": 322,
       "name": "0.3.22",
@@ -49,15 +58,6 @@
       "sha256": "88fa06bd406576a4e672f716e10eacf4d48b5e4d2c5b23f7139a18ccce483b12",
       "published_at": 1796000365,
       "notes": "修复 bug 详情页「回归」区块显示：回归状态按 0/1 映射为待回归/回归中；回归历史按 to_state（closed=通过、fixing=不通过）显示结论；「去回归」按钮改为按 person_id 判断是否本人。需配合已上线的服务端回归接口。"
-    },
-    {
-      "code": 318,
-      "name": "0.3.18",
-      "file": "executor-318-0.3.18.apk",
-      "size": 754101,
-      "sha256": "d82dfdff6f0606a6d301541b4695a085bc7c04b1c77c7d95a9bd99feebb73a17",
-      "published_at": 1795770530,
-      "notes": "信息架构调整：底部改为「首页/任务/记录/我的」；首页只看待执行用例数、待回归 bug 数（按工位当前版本），点数字直达对应标签；任务页拆「用例任务/回归任务」两个标签（括号显示数量）；记录页拆「执行记录/我提的 bug」。仅界面调整，不依赖新接口。"
     }
   ]
 }

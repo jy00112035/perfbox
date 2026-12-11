@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PerfBox · 下载中心</title>
+<style>
+  :root {
+    --ink: #0f172a; --muted: #64748b; --line: #e2e8f0; --card: #ffffff;
+    --brand: #2563eb; --brand-dark: #1d4ed8; --ok: #15803d; --warn: #b45309;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; color: var(--ink);
+    background: linear-gradient(150deg, #eef4ff 0%, #f8fafc 45%, #ecfdf5 100%);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header { max-width: 1080px; margin: 0 auto; padding: 46px 22px 8px; }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .brand .mark {
+    width: 46px; height: 46px; border-radius: 14px;
+    background: linear-gradient(135deg, #2563eb, #0d9488);
+    box-shadow: 0 10px 24px rgba(37,99,235,.28);
+  }
+  .brand h1 { margin: 0; font-size: 22px; letter-spacing: .2px; }
+  .brand p { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+  .server {
+    margin: 22px auto 0; max-width: 1080px; padding: 0 22px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  .server code {
+    background: #fff; border: 1px solid var(--line); border-radius: 7px;
+    padding: 2px 7px; color: #334155;
+  }
+  main { max-width: 1080px; margin: 0 auto; padding: 22px; display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 22px 22px 20px; box-shadow: 0 16px 40px rgba(15,23,42,.06);
+    display: flex; flex-direction: column; min-height: 228px;
+  }
+  .kind { font-size: 12px; letter-spacing: .12em; color: var(--muted);
+    text-transform: uppercase; }
+  .card h2 { margin: 8px 0 18px; font-size: 20px; }
+  .meta { display: grid; grid-template-columns: 1fr; gap: 9px; margin-bottom: 20px; }
+  .meta div { display: flex; justify-content: space-between; gap: 14px;
+    font-size: 13px; border-bottom: 1px dashed #eef2f7; padding-bottom: 7px; }
+  .meta span:first-child { color: var(--muted); }
+  .meta span:last-child { font-variant-numeric: tabular-nums; color: #1e293b; }
+  .btn {
+    margin-top: auto; display: inline-flex; align-items: center;
+    justify-content: center; gap: 8px; height: 44px; border-radius: 11px;
+    border: 1px solid var(--brand); background: var(--brand); color: #fff;
+    font-size: 14.5px; font-weight: 600; text-decoration: none; cursor: pointer;
+  }
+  .btn:hover { background: var(--brand-dark); border-color: var(--brand-dark); }
+  .btn.disabled { background: #e2e8f0; border-color: #e2e8f0; color: #94a3b8;
+    cursor: not-allowed; pointer-events: none; }
+  .state { margin-top: 10px; font-size: 12px; color: var(--muted); min-height: 16px; }
+  .state.ok { color: var(--ok); }
+  .state.warn { color: var(--warn); }
+  .notes { margin: 0 0 14px; font-size: 12.5px; line-height: 1.6; color: #475569; }
+  footer { max-width: 1080px; margin: 8px auto 46px; padding: 0 22px;
+    font-size: 12px; color: #94a3b8; line-height: 1.8; }
+  .skeleton { color: #94a3b8; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="mark"></span>
+    <div>
+      <h1>PerfBox · 下载中心</h1>
+      <p>执行端 / 录制端 / 采集端安装包 · 无需登录</p>
+    </div>
+  </div>
+</header>
+<div class="server" id="server-line">
+  服务端：<code id="server-origin">加载中…</code>
+  　采集端部署包会按当前域名自动写入服务端地址，包内不含任何凭据。
+</div>
+
+<main id="cards">
+  <article class="card"><span class="kind">加载中</span><h2>正在读取安装包…</h2>
+    <div class="skeleton">请稍候</div></article>
+</main>
+
+<footer>
+  采集端首次启动需要输入管理员生成的配对码；执行端 / 录制端安装后也只需登录或配对，
+  不需要再填写服务器 IP。配对码在管理页「设备配对」中生成，一次性使用，一年内有效。
+</footer>
+
+<script src="/download.js"></script>
+</body>
+</html>
