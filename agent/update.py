@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 from common.version import code_hash
+from common.ws import http_base
 
 HERE = Path(__file__).resolve().parent          # .../agent
 ROOT = HERE.parent                               # executor root (or source root)
@@ -35,11 +36,8 @@ def local_code_hash():
 
 
 def server_http_base(server_url):
-    """ws://host:port/ws?... -> http://host:port"""
-    u = urlparse(server_url)
-    if not u.hostname:
-        return ""
-    return "http://%s:%d" % (u.hostname, u.port or 8765)
+    """ws://host:8765/ws?... -> http://host:8765 (wss:// -> https://)."""
+    return http_base(server_url)
 
 
 def _token_query(server_url):

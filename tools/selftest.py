@@ -18,6 +18,7 @@ import json
 import os
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -33,10 +34,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "server"))
 sys.path.insert(0, str(ROOT / "agent"))
-from common.ws import WSClient  # noqa: E402
+from common.ws import WSClient, _tls_context, client_target, http_base  # noqa: E402
 from storage import Store  # noqa: E402
 from logprobe import normalize  # noqa: E402
-from logrun import build_multipart, parse_line, RunLogCapture  # noqa: E402
+from logrun import RunLogCapture, RunLogManager, build_multipart, parse_line  # noqa: E402
+from update import server_http_base  # noqa: E402
+import gui  # noqa: E402
 import testapi  # noqa: E402
 import caseimport  # noqa: E402
 
@@ -150,6 +153,55 @@ def _log_multipart(run_id, seg, pkg, blob, boundary="----perfboxselftest"):
     return b"".join(chunks), "multipart/form-data; boundary=" + boundary
 
 
+def first_client_bytes(url, timeout=3.0):
+    """What a WSClient sends to a dumb listener: proves which protocol it picks.
+
+    ws://  -> the HTTP upgrade line; wss:// -> a TLS ClientHello (0x16 0x03).
+    """
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    seen = {}
+    ready = threading.Event()
+
+    def serve():
+        try:
+            conn, _ = listener.accept()
+            conn.settimeout(timeout)
+            seen["data"] = conn.recv(64)
+            conn.close()
+        except OSError:
+            pass
+        finally:
+            ready.set()
+
+    threading.Thread(target=serve, daemon=True).start()
+    client = WSClient(url % port, timeout=2)
+    threading.Thread(target=client.run, daemon=True).start()
+    try:
+        ready.wait(timeout)
+        return seen.get("data") or b""
+    finally:
+        client.stop()
+        client._stop.set()
+        listener.close()
+
+
+AUTH_LOGIN = {}
+
+
+def login_cookie_headers(extra_headers=None):
+    """Set-Cookie values of one /api/auth/login call (both cookies, in order)."""
+    body = json.dumps(AUTH_LOGIN).encode("utf-8")
+    req = urllib.request.Request(
+        BASE + "/api/auth/login?token=" + TOKEN, data=body, method="POST",
+        headers={"Content-Type": "application/json", **(extra_headers or {})})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.headers.get_all("Set-Cookie") or []
+
+
 def main():
     global PORT, TOKEN, BASE
     PORT = pick_port()
@@ -233,6 +285,83 @@ def main():
         check("fingerprint keeps obfuscated class names",
               frame != normalize("at f456.a(Unknown Source:42)") and ":<n>" in frame,
               frame)
+
+        # --- 公网 HTTPS 最小集：wss/TLS、反代 cookie、日志脱敏 -----------------
+        ws_host, ws_port, ws_path, ws_secure = client_target(
+            "wss://perfbox.example.com/ws?role=agent&token=t")
+        check("wss:// defaults to the TLS port",
+              (ws_host, ws_port, ws_path, ws_secure)
+              == ("perfbox.example.com", 443, "/ws?role=agent&token=t", True),
+              "%s %s %s %s" % (ws_host, ws_port, ws_path, ws_secure))
+        check("explicit port wins over the scheme default",
+              client_target("wss://perfbox.example.com:8443/ws")[1] == 8443
+              and client_target("ws://perfbox.example.com:8765/ws")[1] == 8765
+              and client_target("ws://perfbox.example.com/ws")[1] == 80,
+              "%s / %s / %s" % (client_target("wss://h:8443/ws")[1],
+                                client_target("ws://h:8765/ws")[1],
+                                client_target("ws://h/ws")[1]))
+        tls_ctx = _tls_context()
+        check("wss:// verifies certificates against the system CA",
+              tls_ctx.verify_mode == ssl.CERT_REQUIRED and tls_ctx.check_hostname)
+        plain_bytes = first_client_bytes("ws://127.0.0.1:%d/ws?role=viewer")
+        tls_bytes = first_client_bytes("wss://127.0.0.1:%d/ws?role=viewer")
+        check("ws:// still upgrades in plaintext, wss:// starts TLS",
+              plain_bytes.startswith(b"GET /ws") and tls_bytes[:2] == b"\x16\x03",
+              "plain=%r tls=%r" % (plain_bytes[:12], tls_bytes[:6]))
+        check("http endpoints follow the ws scheme",
+              http_base("ws://192.168.1.20:8765/ws?token=x")
+              == "http://192.168.1.20:8765"
+              and http_base("wss://perfbox.example.com/ws?token=x")
+              == "https://perfbox.example.com"
+              and http_base("wss://perfbox.example.com:8443/ws")
+              == "https://perfbox.example.com:8443",
+              http_base("wss://perfbox.example.com/ws?token=x"))
+        check("agent update + GUI probes follow the ws scheme",
+              server_http_base("wss://perfbox.example.com/ws?role=agent&token=t")
+              == "https://perfbox.example.com"
+              and gui.http_origin("perfbox.example.com", 443, True)
+              == "https://perfbox.example.com:443"
+              and gui.ws_url("perfbox.example.com", 443, "t", "viewer", True)
+              == "wss://perfbox.example.com:443/ws?role=viewer&token=t"
+              and gui.build_url("192.168.1.20", 8765, "perfbox")
+              == "ws://192.168.1.20:8765/ws?role=agent&token=perfbox",
+              gui.build_url("perfbox.example.com", 443, "t", True))
+        gui_host, gui_port, _, gui_secure = gui.split_server(
+            "wss://perfbox.example.com/ws?role=agent&token=t", 8765, "perfbox")
+        _, _, _, gui_kept = gui.split_server("192.168.20.192:8765", 8765,
+                                             "perfbox", True)
+        check("GUI keeps a pasted wss scheme and its implicit port",
+              (gui_host, gui_port, gui_secure) == ("perfbox.example.com", 443, True)
+              and gui_kept,
+              "%s:%s secure=%s kept=%s" % (gui_host, gui_port, gui_secure, gui_kept))
+        log_cfg = {"server": "wss://perfbox.example.com/ws?role=agent&token=t"}
+        log_mgr = RunLogManager(log_cfg, "adb", "DEV", tmp / "logspool", None)
+        upload_base = log_mgr.upload_base
+        log_mgr.shutdown()
+        check("run-log segment uploads use https when the server is wss",
+              upload_base == "https://perfbox.example.com", upload_base)
+        # 内网 http 直连必须照旧能登录（cookie 不带 Secure），反代 https 才带。
+        AUTH_LOGIN.update({"username": admin_user, "password": admin_pass})
+        plain_cookies = login_cookie_headers()
+        proxy_cookies = login_cookie_headers({"X-Forwarded-Proto": "https"})
+        check("session + csrf cookies are Secure only over https",
+              len(plain_cookies) == 2
+              and not any("Secure" in c for c in plain_cookies)
+              and all("Secure" in c for c in proxy_cookies)
+              and any(c.startswith(testapi.SESSION_COOKIE + "=") for c in proxy_cookies)
+              and any(c.startswith(testapi.CSRF_COOKIE + "=") for c in proxy_cookies),
+              "plain=%s proxied=%s" % (plain_cookies, proxy_cookies))
+        api("GET", "/api/health")
+        time.sleep(0.3)
+        leaked = [line for line in server_log if TOKEN in line]
+        check("access log and startup banner never print the token",
+              not leaked, "leaked=%s" % (leaked[:2],))
+        config_kt = (ROOT / "apps" / "executor-app" / "app" / "src" / "main" / "java"
+                     / "com" / "youdoo" / "perfbox" / "executor" / "Config.kt")
+        kt = config_kt.read_text("utf-8")
+        check("executor app fills https for a bare domain, http for a LAN IP",
+              '"http://" else "https://"' in kt and "isLanHost" in kt,
+              "Config.kt normaliseBase")
 
         # --- retention: old time-series rows go, session metadata stays ---
         ret = Store(str(tmp / "retention.db"))

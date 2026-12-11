@@ -39,6 +39,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
+from common.ws import http_base
+
 LEVEL_RANK = {"V": 0, "D": 1, "I": 2, "W": 3, "E": 4, "F": 5, "A": 6}
 # 系统侧 tag 放宽到 I（信息级）：卡顿/ANR/输入/合成链路的上下文多在 I；
 # 目标进程仍是全级别，其他无关进程照旧丢掉。
@@ -859,10 +861,10 @@ class RunLogManager:
         self.captures = {}
         self.lock = threading.Lock()
         server = str(cfg.get("server", "") or "")
-        u = urlparse(server)
-        self.upload_base = ("http://%s:%d" % (u.hostname, u.port or 8765)
-                            if u.hostname else "")
-        self.token = parse_qs(u.query).get("token", [""])[0]
+        # wss:// -> https://, ws:// -> http:// (retries and the spool replay
+        # both go through this base).
+        self.upload_base = http_base(server)
+        self.token = parse_qs(urlparse(server).query).get("token", [""])[0]
         # 常驻上传队列：失败一直重试；agent 重启后先扫 spool 补传。
         self.upload_q = queue.Queue()
         self.upload_stop = threading.Event()

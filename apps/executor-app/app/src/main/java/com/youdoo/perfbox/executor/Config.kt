@@ -128,12 +128,26 @@ object Config {
 
     fun hasServer(ctx: Context): Boolean = baseUrl(ctx).isNotEmpty()
 
-    /** "192.168.1.2:8765" -> "http://192.168.1.2:8765"; null when empty. */
+    /**
+     * "example.com" -> "https://example.com"; "192.168.20.192:8765" stays plain
+     * http, and an explicit scheme is always kept as typed.
+     */
     fun normaliseBase(raw: String): String? {
         var base = raw.trim()
         if (base.isEmpty()) return null
-        if (!base.startsWith("http://") && !base.startsWith("https://")) base = "http://$base"
+        if (!base.startsWith("http://") && !base.startsWith("https://")) {
+            base = (if (isLanHost(base)) "http://" else "https://") + base
+        }
         return base.trimEnd('/')
+    }
+
+    /** Boxes on the factory LAN (bare IP / localhost) cannot speak TLS. */
+    private fun isLanHost(raw: String): Boolean {
+        val host = raw.substringBefore('/').substringBefore(':')
+        if (host.isEmpty()) return false
+        if (host == "localhost") return true
+        val parts = host.split('.')
+        return parts.size == 4 && parts.all { it.isNotEmpty() && it.all(Char::isDigit) }
     }
 
     /** Changing the server invalidates the station/person picked on the old one. */

@@ -104,8 +104,12 @@ def load_config():
     return cfg
 
 
-def split_server(raw, fallback_port, fallback_token):
-    """Accept '192.168.1.20' or a full ws:// url. Returns (host, port, token)."""
+def split_server(raw, fallback_port, fallback_token, fallback_secure=False):
+    """Accept '192.168.1.20' or a full ws:// / wss:// url.
+
+    Returns (host, port, token, secure). A bare host keeps fallback_secure, so
+    editing the address of a wss:// server never downgrades it to ws://.
+    """
     raw = (raw or "").strip()
     if "://" not in raw:
         host = raw.split("/")[0].split(":")[0] if raw else ""
@@ -114,19 +118,33 @@ def split_server(raw, fallback_port, fallback_token):
             tail = raw.split("/")[0].split(":", 1)[1]
             if tail.isdigit():
                 port = int(tail)
-        return host, port, fallback_token
+        return host, port, fallback_token, fallback_secure
     u = urlparse(raw)
-    port = u.port or fallback_port
+    secure = (u.scheme or "").lower() in ("wss", "https")
+    # A pasted url without a port lands on the scheme's port, exactly like the
+    # agent's own WSClient resolves it (wss://host -> 443).
+    port = u.port or (443 if secure else 80)
     token = fallback_token
     qs = parse_qs(u.query or "")
     if qs.get("token"):
         token = qs["token"][0]
-    return (u.hostname or ""), port, token
+    return (u.hostname or ""), port, token, secure
 
 
-def build_url(host, port, token):
-    return "ws://%s:%d/ws?role=agent&token=%s" % (
-        host.strip(), int(port or DEFAULT_PORT), (token or "").strip())
+def http_origin(host, port, secure=False):
+    """Where /api/* and the dashboard live for this server."""
+    return "%s://%s:%d" % ("https" if secure else "http", host,
+                           int(port or DEFAULT_PORT))
+
+
+def ws_url(host, port, token, role="agent", secure=False):
+    return "%s://%s:%d/ws?role=%s&token=%s" % (
+        "wss" if secure else "ws", host.strip(), int(port or DEFAULT_PORT),
+        role, (token or "").strip())
+
+
+def build_url(host, port, token, secure=False):
+    return ws_url(host, port, token, "agent", secure)
 
 
 def lan_ip():
@@ -157,19 +175,20 @@ def python_exe():
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def server_version(host, port, token="", timeout=3):
+def server_version(host, port, token="", secure=False, timeout=3):
     """The server computes /api/version per request from its own agent code,
     so this reflects the code the executor *should* be running."""
     suffix = ("?token=" + quote(token)) if token else ""
     try:
-        with _NO_PROXY.open("http://%s:%s/api/version%s" % (host, port, suffix),
+        with _NO_PROXY.open("%s/api/version%s" % (
+                http_origin(host, port, secure), suffix),
                             timeout=timeout) as resp:
             return str((json.load(resp) or {}).get("hash") or "")
     except Exception:
         return ""
 
 
-def probe_server(host, port, token):
+def probe_server(host, port, token, secure=False):
     """Same three checks as check_connectivity.py, for the GUI button."""
     results = []
     if not host:
@@ -183,7 +202,8 @@ def probe_server(host, port, token):
 
     try:
         suffix = ("?token=" + quote(token)) if token else ""
-        with _NO_PROXY.open("http://%s:%d/api/health%s" % (host, port, suffix),
+        with _NO_PROXY.open("%s/api/health%s" % (
+                http_origin(host, port, secure), suffix),
                             timeout=4) as resp:
             health = json.load(resp)
         devices = health.get("devices") or []
@@ -193,12 +213,12 @@ def probe_server(host, port, token):
     except Exception as exc:  # noqa: BLE001 - surfaced to the operator
         results.append(("HTTP 健康检查", False, str(exc)))
 
-    ok, detail = ws_check(host, port, token)
+    ok, detail = ws_check(host, port, token, secure)
     results.append(("WebSocket 与 token 校验", ok, detail))
     return results
 
 
-def ws_check(host, port, token, wait=3.5):
+def ws_check(host, port, token, secure=False, wait=3.5):
     from common.ws import WSClient
 
     state = {"snapshot": False}
@@ -207,7 +227,7 @@ def ws_check(host, port, token, wait=3.5):
         if isinstance(msg, dict) and msg.get("type") == "snapshot":
             state["snapshot"] = True
 
-    client = WSClient("ws://%s:%d/ws?role=viewer&token=%s" % (host, port, token),
+    client = WSClient(ws_url(host, port, token, "viewer", secure),
                       on_message=on_msg)
     threading.Thread(target=client.run, kwargs={"retry": 0.5},
                      daemon=True).start()
@@ -237,6 +257,7 @@ class ExecutorApp:
         self.pkg = ""
         self.app_name = ""
         self.labels = {}
+        self.secure = False       # wss:// + https:// when the operator pasted one
         self._closing = False
 
         root.title("PerfBox 执行端 · Android 性能采集")
@@ -339,7 +360,7 @@ class ExecutorApp:
         ttk.Entry(conf, textvariable=self.var_token, width=12).grid(
             row=0, column=5, sticky="w", padx=(8, 0))
 
-        ttk.Label(conf, text="可整段粘贴 ws://192.168.1.20:8765/ws?role=agent&token=perfbox，回车自动拆成上面三项",
+        ttk.Label(conf, text="可整段粘贴 ws://192.168.1.20:8765/ws?role=agent&token=perfbox 或 wss://域名/ws?role=agent&token=…，回车自动拆成上面三项",
                   style="Hint.TLabel").grid(row=1, column=0, columnspan=6,
                                             sticky="w", pady=(4, 10))
         self.ent_host.bind("<Return>", self._parse_pasted)
@@ -433,8 +454,9 @@ class ExecutorApp:
 
     # ---- form <-> config -------------------------------------------------
     def _load_into_form(self):
-        host, port, token = split_server(
+        host, port, token, secure = split_server(
             self.cfg.get("server", ""), DEFAULT_PORT, DEFAULT_TOKEN)
+        self.secure = secure
         self.var_host.set(host)
         self.var_port.set(str(port))
         self.var_token.set(token)
@@ -447,27 +469,31 @@ class ExecutorApp:
         raw = self.var_host.get().strip()
         if "://" not in raw:
             return
-        host, port, token = split_server(raw, DEFAULT_PORT, DEFAULT_TOKEN)
+        host, port, token, secure = split_server(
+            raw, DEFAULT_PORT, DEFAULT_TOKEN)
         if host:
+            self.secure = secure
             self.var_host.set(host)
             self.var_port.set(str(port))
             self.var_token.set(token)
-            self._log("[sys] 已从完整 URL 解析：%s 端口 %s token %s"
-                      % (host, port, token))
+            self._log("[sys] 已从完整 URL 解析：%s 端口 %s token %s（%s）"
+                      % (host, port, token,
+                         "wss/https" if secure else "ws/http"))
 
     def current_url(self):
-        host, port, token = split_server(
+        host, port, token, secure = split_server(
             self.var_host.get(), int(self.var_port.get() or DEFAULT_PORT),
-            self.var_token.get().strip() or DEFAULT_TOKEN)
-        return host, port, token
+            self.var_token.get().strip() or DEFAULT_TOKEN, self.secure)
+        self.secure = secure
+        return host, port, token, secure
 
     def save_config(self, silent=False):
-        host, port, token = self.current_url()
+        host, port, token, secure = self.current_url()
         if not host:
             self._set_flash("请先填写服务端 IP", ok=False)
             return None
         cfg = dict(self.cfg)
-        cfg["server"] = build_url(host, port, token)
+        cfg["server"] = build_url(host, port, token, secure)
         device = self.var_device.get().strip()
         cfg["device"] = device
         # 留空 = 自动选 adb 第一台。旧的 WiFi 地址必须一起清掉，否则界面上
@@ -490,24 +516,24 @@ class ExecutorApp:
 
     # ---- actions ---------------------------------------------------------
     def test_connection(self):
-        host, port, token = self.current_url()
+        host, port, token, secure = self.current_url()
         if not host:
             self._set_flash("请先填写服务端 IP", ok=False)
             return
         self._set_flash("正在测试 %s:%d …" % (host, port), ok=None)
 
         def work():
-            results = probe_server(host, port, token)
+            results = probe_server(host, port, token, secure)
             self.queue.put(("__test__", results))
 
         threading.Thread(target=work, daemon=True).start()
 
     def open_dashboard(self):
-        host, port, token = self.current_url()
+        host, port, token, secure = self.current_url()
         if not host:
             self._set_flash("请先填写服务端 IP", ok=False)
             return
-        url = "http://%s:%d/?token=%s" % (host, port, token)
+        url = "%s/?token=%s" % (http_origin(host, port, secure), token)
         self._log("[sys] 打开看板 %s" % url)
         try:
             os.startfile(url)  # noqa: S606 - Windows default browser
@@ -610,7 +636,7 @@ class ExecutorApp:
             lbl.configure(text=str(val) if val not in ("", None) else "-")
         if self.state != "connected":
             return
-        host, port, _ = self.current_url()
+        host, port, _token, _secure = self.current_url()
         self.lbl_detail.configure(
             text="%s:%d · %s · %s · 已确认 %d 条" % (
                 host, port, self.info["device"], self.info["app"],
@@ -698,7 +724,7 @@ class ExecutorApp:
         operator whether the next 启动采集 will upgrade (hash mismatch) or
         already runs the latest code."""
         try:
-            host, port, token = self.current_url()
+            host, port, token, secure = self.current_url()
         except (TypeError, ValueError):
             return
 
@@ -707,7 +733,7 @@ class ExecutorApp:
                 local = local_code_hash()
             except Exception:
                 local = ""
-            srv = server_version(host, port, token) if host else ""
+            srv = server_version(host, port, token, secure) if host else ""
             if not local:
                 text = "版本未知"
             elif srv and srv != local:
@@ -815,10 +841,12 @@ class ExecutorApp:
 def headless_check():
     """Import-time + config sanity without opening a window (CI / dev)."""
     cfg = load_config()
-    host, port, token = split_server(cfg["server"], DEFAULT_PORT, DEFAULT_TOKEN)
-    print("config ok: server=%s:%s token=%s device=%s"
-          % (host, port, token, cfg.get("device") or "(auto)"))
-    print("url rebuilt: %s" % build_url(host, port, token))
+    host, port, token, secure = split_server(
+        cfg["server"], DEFAULT_PORT, DEFAULT_TOKEN)
+    print("config ok: server=%s:%s token=%s device=%s scheme=%s"
+          % (host, port, token, cfg.get("device") or "(auto)",
+             "wss" if secure else "ws"))
+    print("url rebuilt: %s" % build_url(host, port, token, secure))
     print("lan ip: %s" % lan_ip())
     return 0
 

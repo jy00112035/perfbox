@@ -11,8 +11,8 @@ android {
         applicationId = "com.youdoo.perfbox.executor"
         minSdk = 26
         targetSdk = 34
-        versionCode = 322
-        versionName = "0.3.22"
+        versionCode = 323
+        versionName = "0.3.23"
     }
 
     buildFeatures {

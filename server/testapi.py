@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import ssl
 import subprocess
 import sys
 import threading
@@ -107,8 +108,9 @@ ROLE_LABELS = {"admin": "管理员", "lead": "测试负责人", "tester": "测�
 SESSION_IDLE_SECONDS = 12 * 3600        # sliding idle timeout
 SESSION_ABSOLUTE_SECONDS = 30 * 86400   # hard cap regardless of activity
 # Browsers keep the session in an HttpOnly cookie; the CSRF cookie is readable
-# so the page can echo it back in a header (double-submit). LAN deployment is
-# plain HTTP, so no Secure flag (adding one would silently drop the cookie).
+# so the page can echo it back in a header (double-submit). Both get the Secure
+# flag only when the request really arrived over TLS, so a plain-HTTP LAN
+# install keeps working while the public HTTPS deployment does not leak them.
 SESSION_COOKIE = "perfbox_session"
 CSRF_COOKIE = "perfbox_csrf"
 CSRF_HEADER = "X-CSRF-Token"
@@ -178,21 +180,37 @@ def _cookie_value(handler, name):
     return ""
 
 
-def _set_cookie_headers(token, csrf, max_age=None):
+def request_is_https(handler):
+    """True when the browser reached us over TLS, directly or through the proxy.
+
+    A reverse proxy terminates TLS and forwards plain HTTP, so the socket alone
+    is not enough: X-Forwarded-Proto is the signal nginx sets. Without either
+    (a direct LAN http install) the cookies must stay usable, so no Secure.
+    """
+    if isinstance(getattr(handler, "connection", None), ssl.SSLSocket):
+        return True
+    proto = str(handler.headers.get("X-Forwarded-Proto") or "")
+    return proto.split(",")[0].strip().lower() == "https"
+
+
+def _set_cookie_headers(handler, token, csrf, max_age=None):
     """HttpOnly session cookie + readable double-submit CSRF cookie."""
     age = int(max_age if max_age is not None else SESSION_ABSOLUTE_SECONDS)
+    secure = "; Secure" if request_is_https(handler) else ""
     return [
-        "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
-        % (SESSION_COOKIE, token, age),
-        "%s=%s; Path=/; SameSite=Strict; Max-Age=%d"
-        % (CSRF_COOKIE, csrf, age),
+        "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s"
+        % (SESSION_COOKIE, token, age, secure),
+        "%s=%s; Path=/; SameSite=Strict; Max-Age=%d%s"
+        % (CSRF_COOKIE, csrf, age, secure),
     ]
 
 
-def _clear_cookie_headers():
+def _clear_cookie_headers(handler):
+    secure = "; Secure" if request_is_https(handler) else ""
     return [
-        "%s=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" % SESSION_COOKIE,
-        "%s=; Path=/; SameSite=Strict; Max-Age=0" % CSRF_COOKIE,
+        "%s=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0%s"
+        % (SESSION_COOKIE, secure),
+        "%s=; Path=/; SameSite=Strict; Max-Age=0%s" % (CSRF_COOKIE, secure),
     ]
 
 
@@ -4612,13 +4630,14 @@ def _login(handler, hub, query):
         "password_policy": {"min_length": PASSWORD_MIN_LENGTH,
                             "max_length": PASSWORD_MAX_LENGTH},
         "server_time": now,
-    }, extra={"Set-Cookie": _set_cookie_headers(token, csrf)})
+    }, extra={"Set-Cookie": _set_cookie_headers(handler, token, csrf)})
 
 
 def _logout(handler, hub, principal):
     if principal.get("session_hash"):
         hub.store.revoke_auth_session(principal["session_hash"])
-    handler._json({"ok": True}, extra={"Set-Cookie": _clear_cookie_headers()})
+    handler._json({"ok": True},
+                  extra={"Set-Cookie": _clear_cookie_headers(handler)})
 
 
 def _me(handler, hub, principal):
@@ -4683,7 +4702,7 @@ def _change_password(handler, hub, principal):
                    "expires_at": expires, "person": _person_public(fresh),
                    "must_change_password": False,
                    "permissions": _role_permissions(fresh.get("role"))},
-                  extra={"Set-Cookie": _set_cookie_headers(token, csrf)})
+                  extra={"Set-Cookie": _set_cookie_headers(handler, token, csrf)})
 
 
 def _accounts(handler, hub, method, route, query):

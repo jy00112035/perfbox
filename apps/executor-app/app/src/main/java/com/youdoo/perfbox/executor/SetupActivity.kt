@@ -51,7 +51,7 @@ class SetupActivity : Activity() {
         card.addView(tokenInput)
         card.addView(Ui.spacer(this, 6))
         card.addView(
-            Ui.text(this, "地址形如 192.168.20.192:8765（不写 http:// 也会自动补）；口令找测试负责人要。", 11f, Ui.MUTED)
+            Ui.text(this, "地址形如 192.168.20.192:8765（内网 IP 自动补 http，域名自动补 https）；口令找测试负责人要。", 11f, Ui.MUTED)
         )
         card.addView(Ui.spacer(this, 14))
         connectButton = Ui.button(this, if (guided) "连接并继续" else "重新连接")

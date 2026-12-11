@@ -34,6 +34,10 @@ import testapi  # noqa: E402  (test-platform domain; app.py only dispatches)
 
 STATIC = ROOT / "static"
 
+# Access logs keep the path but never the shared token that travels in the
+# query string (legacy agent/App channel) -- those lines end up in files.
+_REDACT_TOKEN = re.compile(r"(?i)(token=)[^&\s\"']*")
+
 # The server is the source of truth for agent code: executors hash-compare
 # against this and pull /api/update. Content hash, no version numbers.
 CODE_ROOT = ROOT.parent
@@ -1090,7 +1094,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if self.path.startswith("/ws"):
             return
-        sys.stderr.write("[http] %s\n" % (fmt % args))
+        # Request lines carry ?token=... for the legacy agent/App channel; the
+        # console log is kept on disk and shipped around, so never write it.
+        sys.stderr.write("[http] %s\n"
+                         % _REDACT_TOKEN.sub(r"\1***", fmt % args))
 
     # ---- plain HTTP ---------------------------------------------------------
     def _send(self, data, ctype, status=200, extra=None):
@@ -1454,10 +1461,14 @@ def main():
     srv.hub.warn_free_bytes = max(0.0, args.warn_disk_free_gb) * 1024 ** 3
     ip = lan_ip()
     print("PerfBox server listening on %s:%d" % (args.host, args.port))
-    print("  dashboard : http://127.0.0.1:%d/?token=%s" % (args.port, args.token))
+    # The banner is pasted into chats and tickets, so it shows <token> as a
+    # placeholder instead of the real secret.
+    print("  dashboard : http://127.0.0.1:%d/?token=<token>" % args.port)
     print("  test page : http://127.0.0.1:%d/login.html" % args.port)
-    print("  agent url : ws://%s:%d/ws?role=agent&token=%s" % (ip, args.port, args.token))
-    print("             (put this exact url in config.json on EVERY executor PC)")
+    print("  agent url : ws://%s:%d/ws?role=agent&token=<token>" % (ip, args.port))
+    print("             (put this exact url in config.json on EVERY executor PC;"
+          " behind TLS use wss:// and no port)")
+    print("  token     : the --token value (or the one in agent/config.json)")
     print("  agent code: %s (executors auto-update against this hash)" % agent_hash())
     print("  database  : %s" % args.db)
     print("  retention : %s" % (

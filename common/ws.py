@@ -9,12 +9,17 @@ import hashlib
 import json
 import os
 import socket
+import ssl
 import struct
 import threading
 import time
 from urllib.parse import urlparse
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+# Default ports follow the scheme like a browser does: wss:// lands on 443 and
+# ws:// on 80 unless the URL names a port explicitly.
+DEFAULT_PORTS = {"ws": 80, "wss": 443}
 
 OP_TEXT = 0x1
 OP_CLOSE = 0x8
@@ -29,6 +34,38 @@ class WSError(Exception):
 def accept_key(key):
     raw = (key + GUID).encode("ascii")
     return base64.b64encode(hashlib.sha1(raw).digest()).decode("ascii")
+
+
+def client_target(url):
+    """ws:// or wss:// url -> (host, port, path, secure).
+
+    An explicit port always wins, so ws://host:8765 keeps its old meaning.
+    """
+    u = urlparse(url)
+    secure = (u.scheme or "").lower() in ("wss", "https")
+    return (u.hostname or "",
+            u.port or DEFAULT_PORTS["wss" if secure else "ws"],
+            (u.path or "/") + (("?" + u.query) if u.query else ""),
+            secure)
+
+
+def http_base(url):
+    """The plain-HTTP sibling of a websocket server url.
+
+    ws://host:8765/ws?... -> http://host:8765, wss://host/ws?... -> https://host
+    (the scheme's default port is left out, exactly as the agent would type it).
+    """
+    host, port, _path, secure = client_target(url)
+    if not host:
+        return ""
+    default = DEFAULT_PORTS["wss" if secure else "ws"]
+    return "%s://%s%s" % ("https" if secure else "http", host,
+                          "" if port == default else ":%d" % port)
+
+
+def _tls_context():
+    """System CA store with hostname checking: verification is never disabled."""
+    return ssl.create_default_context()
 
 
 def read_exact(reader, n):
@@ -170,21 +207,26 @@ class WSClient:
         self._hb_stop = None
 
     def _connect(self):
-        u = urlparse(self.url)
-        host = u.hostname
-        port = u.port or 80
-        path = (u.path or "/") + (("?" + u.query) if u.query else "")
+        host, port, path, secure = client_target(self.url)
+        if not host:
+            raise WSError("no host in %s" % self.url)
+        # The handshake below must not hang: keep the connect timeout until the
+        # TLS handshake (when any) is done, then block on recv like before.
         self.sock = socket.create_connection((host, port), timeout=self.timeout)
+        if secure:
+            self.sock = _tls_context().wrap_socket(self.sock, server_hostname=host)
         self.sock.settimeout(None)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_header = host if port == DEFAULT_PORTS["wss" if secure else "ws"] \
+            else "%s:%d" % (host, port)
         request = (
             "GET %s HTTP/1.1\r\n"
-            "Host: %s:%d\r\n"
+            "Host: %s\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             "Sec-WebSocket-Key: %s\r\n"
             "Sec-WebSocket-Version: 13\r\n\r\n"
-        ) % (path, host, port, key)
+        ) % (path, host_header, key)
         self.sock.sendall(request.encode("ascii"))
         self.reader = self.sock.makefile("rb")
         status = self.reader.readline().decode("latin1").strip()
