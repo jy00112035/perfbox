@@ -22,6 +22,10 @@ class SetupActivity : Activity() {
     private lateinit var pairInput: EditText
     private lateinit var pairStatus: TextView
     private lateinit var pairButton: Button
+    private lateinit var acctUser: EditText
+    private lateinit var acctPass: EditText
+    private lateinit var acctStatus: TextView
+    private lateinit var acctButton: Button
 
     /** 三项之一没配齐就算首次：只有首次才展示分步引导，配过的进来是「设置」。 */
     private val guided: Boolean
@@ -53,6 +57,8 @@ class SetupActivity : Activity() {
         }
 
         body.addView(pairCard())
+        body.addView(Ui.spacer(this, 12))
+        body.addView(accountCard())
         body.addView(Ui.spacer(this, 12))
 
         val card = Ui.card(this)
@@ -132,6 +138,81 @@ class SetupActivity : Activity() {
         card.addView(pairStatus)
         pairButton.setOnClickListener { pair() }
         return card
+    }
+
+    /** 设备账号登录：每工位一个、三端共用；不用配对码，同用途新登录踢旧设备。 */
+    private fun accountCard(): LinearLayout {
+        val card = Ui.card(this)
+        card.addView(Ui.text(this, "设备账号登录（免配对码）", 13f, Ui.MUTED))
+        acctUser = Ui.editText(this, "管理员建的设备账号", "")
+        card.addView(acctUser)
+        card.addView(Ui.spacer(this, 8))
+        acctPass = Ui.editText(this, "账号密码（至少 8 位）", "")
+        acctPass.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        card.addView(acctPass)
+        card.addView(Ui.spacer(this, 10))
+        acctButton = Ui.button(this, "账号登录")
+        card.addView(acctButton)
+        acctStatus = Ui.text(
+            this,
+            "每工位一个账号，采集端 / 执行端 / 录制端共用；登录后自动绑定该账号的工位。",
+            11f, Ui.MUTED
+        )
+        acctStatus.setPadding(0, Ui.dp(this, 6), 0, 0)
+        card.addView(acctStatus)
+        acctButton.setOnClickListener { accountLogin() }
+        return card
+    }
+
+    private fun accountLogin() {
+        val username = acctUser.text.toString().trim()
+        val password = acctPass.text.toString()
+        if (username.isEmpty() || password.isEmpty()) {
+            acctStatus.setTextColor(Ui.FAIL)
+            acctStatus.text = "请填写设备账号和密码"
+            return
+        }
+        val base = Config.normaliseBase(serverInput.text.toString()) ?: Config.baseUrl(this)
+        if (base.isEmpty()) {
+            acctStatus.setTextColor(Ui.FAIL)
+            acctStatus.text = "还没有服务器地址：先在下面填写，或让管理员提供预置安装包"
+            return
+        }
+        acctButton.isEnabled = false
+        acctStatus.setTextColor(Ui.MUTED)
+        acctStatus.text = "登录中…"
+        Thread {
+            try {
+                val json = Api.deviceLogin(base, username, password,
+                    Config.username(this).ifEmpty { deviceKey() }, deviceKey())
+                val token = json.optString("token")
+                if (token.isEmpty()) throw IllegalStateException("服务端没有返回 token")
+                if (base != Config.baseUrl(this) || token != Config.token(this)) {
+                    Config.setServer(this, base, token)
+                }
+                val stationId = json.optInt("station_id", 0)
+                if (stationId > 0) {
+                    Config.setStation(this, stationId, json.optString("station_name"))
+                }
+                runOnUiThread {
+                    acctButton.isEnabled = true
+                    acctPass.text.clear()
+                    acctStatus.setTextColor(Ui.OK)
+                    val station = json.optString("station_name")
+                    acctStatus.text = "账号登录成功" +
+                        (if (station.isNotEmpty()) "，已绑定 $station" else "") +
+                        "，接下来用账号登录。"
+                    route()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    acctButton.isEnabled = true
+                    acctStatus.setTextColor(Ui.FAIL)
+                    acctStatus.text = Api.deviceLoginMessage(e)
+                }
+            }
+        }.start()
     }
 
     private fun deviceKey(): String {

@@ -55,7 +55,7 @@
 | `agent/adb_shell.py` | — | 长连交互式 `adb shell`（省掉每次起进程的开销） | adb 交互性能 |
 | `agent/spool.py` | — | JSONL spool 读写、原子重写、seq 持久化 | 断线补传 |
 | `tools/make_bundle.py` | 479 | 生成 `dist/perfbox-executor.zip`：注入 LAN IP、打进 `bin/adb.exe`、写 `AGENT_PROMPT.md` | 改部署包内容 |
-| `tools/selftest.py` | 3200 | **230 项**端到端自测（起真 server + mock agent + viewer + recorder；测试平台用独立临库与临时 artifacts/apks/exports/logs 目录；stdout 分线程抽干，防 PIPE 满导致假挂死） | 加断言。改完功能必须补一条 |
+| `tools/selftest.py` | 3300 | **242 项**端到端自测（起真 server + mock agent + viewer + recorder；测试平台用独立临库与临时 artifacts/apks/exports/logs 目录；stdout 分线程抽干，防 PIPE 满导致假挂死） | 加断言。改完功能必须补一条 |
 | `tools/publish_apk.py` | 132 | 发布执行端/录制端 APK：校验 `x.y.z` 只增、算 SHA-256、原子写 `index.json`、留 5 版并删旧包 | 发布入口；不要手工改 index.json |
 | `tools/reset_cases.py` | 97 | 一次性清库：备份后只删 cases/assignments/runs，保留性能会话与采样；默认 dry run | 清测试数据、不要扩表范围 |
 | `tools/viewer_check.py` | 108 | 看板链路校验 10 项（快照/设备条/select 切换/回放） | 改前端后跑一遍 |
@@ -102,12 +102,12 @@
 # 工作目录
 cd C:/Users/Admin/WorkBuddy/2026-11-10-13-46-16/perfbox
 
-# 自测（约 60 秒，230 项，改完必跑）
+# 自测（约 75 秒，242 项，改完必跑）
 python tools/selftest.py
 
 # 启动 Server（重启前先查端口占用，确认后再停现有进程）
 python server/app.py --port 8765 --token perfbox      # 默认不自动删任何数据
-#   公网自助接入：GET /download 公开下载页；/pair.html 管理员配对页
+#   公网自助接入：GET /download 公开下载页；/pair.html 管理员配对页（配对码 + 设备账号）
 
 # 生成执行机部署包（自动注入本机 LAN IP + 打包 adb.exe）
 python tools/make_bundle.py            # → dist/perfbox-executor.zip (~4 MB)
@@ -150,10 +150,12 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 - 测试平台五张表（阶段 1）：`persons` / `stations` / `cases` / `assignments` / `runs`，字段见 `protocol.md` v1.0；`runs` 含 `assignment_id, station_id, session_id, pkg, video, video_state, uploaded_bytes, executor_version, executor_code, recorder_version, recorder_code, recorder_uid, recorder_name, rerun_of`（`recorder_uid/recorder_name/rerun_of` 迁移时自动补列，旧行空串），`sessions` 新增 `case_run_id`（阶段 3 接线用）；`stations` 增 `app_seen`（执行 App 最后一次带工位身份的请求时间，旧数据兼容用）；工位在线另有独立表 `station_heartbeats(station_id PK, last_beat, first_beat, beat_count, source, device, person_id, updated_at)`，在线判定只看它的 `last_beat`；启动时把旧 `stations.app_seen` 回填成 `source=legacy` 的心跳（不覆盖已有行）；`recorders` 台账 `uid PK, name, model, station_id, station_name, device, version, version_code, legacy, renamed, last_seen, created_at, updated_at`（`renamed=1` 后 APK 重连不再覆盖名字）
 - 项目与版本（P1/P2）：`cases` 增 `project_id/version_id/case_no/owner_kind/baseline_case_id/case_type/case_type_raw/module_l1/module_l2/module_l3`；P3 再增 `test_item/design_method/coverage/body_action/test_data/overlap_refs/requirement_ref`（导入 16 列中的文本列，旧行为空串）；`assignments` 增 `version_id/station_id`；另四表 `projects` / `project_versions` / `version_pull_items` / `version_case_changes`（定义见 `protocol.md` v0.9）。启动时把 `module_l1` 为空且 `suite` 非空的存量行回填 `module_l1=suite`
 - App 更新：不建表。`server/apks/<app>/index.json` + 安装包（`--apk-dir`/`PERFBOX_APKS` 可改），App 上报追加到 `server/apks/<app>/report.log`；`runs` 四列只做版本对账
+- 设备自助接入：`pair_codes(id, code, station_id, station_name, purpose, note, created_by, created_at, expires_at, used_at, used_device_id, revoked_at)`；`paired_devices(id, token_hash, purpose, station_id, station_name, station_device, name, device_key, pair_code, account_id, created_at, last_seen_at, last_ip, version, revoked_at)`（`account_id` 迁移时自动补列，旧行为 0）；`device_accounts(id, username UNIQUE, password_hash, station_id, station_name, note, created_by, created_at, last_login_at, revoked_at)`。账号密码只存 PBKDF2 哈希，设备只存 token 的 SHA-256
 
 **默认不自动删除**：`--keep-days` / `--artifact-days` / `--artifact-gb` / `--log-days` / `--log-gb` 默认全为 0，只保留数据；显式开启后才在启动时 purge + `VACUUM`（视频/日志按 run 整组）并每 6 小时再清。预警线 `--warn-video-gb 300` / `--warn-log-gb 30` / `--warn-disk-free-gb 10` 只驱动 `GET /api/test/storage` 与测试页顶部提示，从不删文件。App 安装包在 `--apk-dir`（默认 `server/apks`，或 `PERFBOX_APKS`），**不参与**上述保留策略。
 
 **HTTP**：`/api/health` `/api/devices` `/api/sessions` `/api/labels` `/api/history?session=` `/api/errors?session=` `/api/csv?session=` `/api/version` `/api/update`
+**公网自助接入 HTTP**：`GET /api/public/packages`、`GET/HEAD /api/public/download/<executor|recorder|collector>`、`GET /download`（公开，无 token）；`POST /api/pair/redeem`、`POST /api/device/login`（设备侧，无需登录）；`GET/POST /api/test/device/accounts`、`POST /api/test/device/accounts/<id>/password|revoke`（仅 admin；共享 token 与设备 token 403）
 **测试平台 HTTP**：`/test.html` `/test.js` + `/api/test/{bootstrap,projects,versions,cases,assignments,tasks,results,persons,stations,runs,upload,video,app/version,app/download,app/report}`（P2 新增 `cases/tree|types|ids|<id>/impact|restore`、`versions/<id>/pull|append|unpulled|diff`、`assignments/preview`；P3 新增 `cases/import/template`、`cases/import`（multipart，`dry_run` 预览 + `digest` 提交，只写基线）；P4 新增 `assignments/<id>/rerun`、`results/history`、`runs/completed`，`results` 支持 `latest`；项目/版本管理新增 `POST projects`、`PUT projects/<id>`、`GET projects/<id>/versions`、`PUT versions/<id>`，`GET projects` 带 `case_count/version_count/last_activity`（`all=1` 含停用），`results` 支持 `project_id`；连接总览新增 `GET connections`（三路 `online/last_seen/ago_s/never` + `rules`，执行 App 只看 `station_heartbeats` 心跳，行内附 `beat_source/beat_count`）、`POST stations/heartbeat`（执行 App 每 20 秒上报，`source=app`，body 可空且会被读完丢弃，长连接不残留；旧版任意带 `X-PerfBox-Station` 的请求记 `source=request` 兼容心跳）；车间地图新增 `GET home`（`today` 今日账 + `stations[].state/run/latest/recorder_name/recorder_model/recorder_station_name`，只读不写库）；录制机拆分新增 `GET recorders`（`online=1`/`station_id` 过滤）、`PUT recorders/<uid>`（改名），`runs`/`rerun` 接受 `recorder_id` 并输出 `recorder{name,online}` + `rec_reason`；App 更新三件套见 `protocol.md` v1.0；全部要 `?token=`）
 **WS**：`/ws?role=agent|viewer|recorder&token=`
 **消息类型**：agent→`hello/sample/labels/label/errors/status`；server→agent `session/ack/command`；viewer→`command{select,start,stop,pkg,tag,load}`；server→viewer `snapshot/focus/sample/errors/session/status/labels/label/event/history/command/rec_event`；recorder→`hello/rec_event`；server→recorder `rec_hello_ack/rec_start/rec_stop/rec_cancel`
@@ -166,7 +168,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 6. 验证清单（改完照打勾）
 
-- [ ] `python tools/selftest.py` → `230/230 checks passed`
+- [ ] `python tools/selftest.py` → `242/242 checks passed`
 - [ ] `python tools/viewer_check.py` → 10/10 PASS
 - [ ] 无头截图看板：7 个 KPI、6 组曲线、错误面板、设备卡无 `N/A` 异常
 - [ ] 无头截图测试管理页：用例 / 分配 / 结果 / 工位人员四个 Tab 都能渲染（结果页有视频时点开可播）
@@ -227,7 +229,7 @@ msedge --headless=new --screenshot=tmp/dash.png --window-size=1600,2400 \
 
 ## 9. 协作约定
 
-- 改完功能**先跑 selftest**，加功能就加断言（230 项是当前基线，只增不减）。
+- 改完功能**先跑 selftest**，加功能就加断言（242 项是当前基线，只增不减）。
 - 前端**不引 CDN / 外部字体 / 图标库**，内网可能无外网。
 - 提交信息用中文、写清「改了什么 + 为什么」，一次提交一件事。
 - 用户偏好：**先分析再动手**，改动前说清楚影响范围；涉及多台真机的操作要说明需要他手动做什么。

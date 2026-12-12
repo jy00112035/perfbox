@@ -87,6 +87,53 @@ object ServerApi {
         }
     }
 
+    /**
+     * 设备账号登录（每工位一个、三端共用）：POST /api/device/login，
+     * 与配对码一样换长期 token + 绑定工位，成功后调用方写进本地。
+     */
+    fun deviceLogin(base: String, username: String, password: String,
+                    name: String, deviceKey: String, version: String): JSONObject {
+        val url = URL(base.trimEnd('/') + "/api/device/login")
+        val conn = url.openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = CONNECT_TIMEOUT_MS
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            val body = JSONObject()
+                .put("username", username)
+                .put("password", password)
+                .put("purpose", "recorder")
+                .put("name", name)
+                .put("device_key", deviceKey)
+                .put("version", version)
+                .toString().toByteArray(Charsets.UTF_8)
+            conn.setFixedLengthStreamingMode(body.size)
+            conn.outputStream.use { it.write(body) }
+            val status = conn.responseCode
+            val text = readAll(conn, status)
+            if (status !in 200..299) {
+                val error = try {
+                    JSONObject(text).optString("error")
+                } catch (_: Exception) {
+                    ""
+                }
+                val message = when (error) {
+                    "credentials_required" -> "请输入设备账号和密码"
+                    "invalid_credentials" -> "账号或密码不正确"
+                    "account_revoked" -> "设备账号已被吊销，请联系管理员"
+                    "purpose_invalid" -> "用途不合法"
+                    else -> errorMessage(text).ifEmpty { "HTTP $status" }
+                }
+                throw IOException(message)
+            }
+            return JSONObject(text)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     data class UploadResult(val ok: Boolean, val code: Int, val message: String)
 
     /**

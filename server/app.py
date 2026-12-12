@@ -1158,10 +1158,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.hub.session_for_device(device) or self.hub.session_id
 
     def _maybe_test(self, method, path, query):
-        """All /api/test/*, /api/auth/*, /api/pair/*, /api/public/* and the
-        management / public pages live in testapi.py."""
+        """All /api/test/*, /api/auth/*, /api/pair/*, /api/device/*,
+        /api/public/* and the management / public pages live in testapi.py."""
         if path.startswith("/api/test/") or path.startswith("/api/auth/") \
-                or path.startswith("/api/pair/") or path.startswith("/api/public/") \
+                or path.startswith("/api/pair/") or path.startswith("/api/device/") \
+                or path.startswith("/api/public/") \
                 or path in ("/test.html", "/test.js", "/login.html", "/login.js",
                             "/download", "/download.html", "/download.js",
                             "/pair.html", "/pair.js"):

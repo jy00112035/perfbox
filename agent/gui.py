@@ -390,6 +390,21 @@ class ExecutorApp:
                   style="Hint.TLabel").grid(row=2, column=3, columnspan=3,
                                             sticky="w", pady=(10, 0))
 
+        # 设备账号：每工位一个、三端共用；同用途新登录踢掉旧设备。
+        ttk.Label(conf, text="设备账号").grid(row=5, column=0, sticky="w", pady=(10, 0))
+        self.var_acct_user = tk.StringVar()
+        ttk.Entry(conf, textvariable=self.var_acct_user, width=14).grid(
+            row=5, column=1, sticky="ew", padx=(8, 12), pady=(10, 0))
+        self.var_acct_pass = tk.StringVar()
+        ttk.Entry(conf, textvariable=self.var_acct_pass, width=14, show="*").grid(
+            row=5, column=2, sticky="w", padx=(8, 12), pady=(10, 0))
+        self.btn_acct = ttk.Button(conf, text="账号登录", width=8,
+                                   command=self.device_login)
+        self.btn_acct.grid(row=5, column=3, sticky="w", pady=(10, 0))
+        ttk.Label(conf, text="填管理员建的设备账号（每工位一个，三端共用），自动换 token",
+                  style="Hint.TLabel").grid(row=5, column=4, columnspan=2,
+                                            sticky="w", pady=(10, 0))
+
         self.var_mock = tk.BooleanVar(value=False)
         ttk.Checkbutton(conf, text="模拟设备（无真机也能验证链路）",
                         variable=self.var_mock).grid(
@@ -405,7 +420,7 @@ class ExecutorApp:
                    command=self.open_dashboard).pack(side="left")
 
         self.lbl_test = ttk.Label(conf, text="", style="Hint.TLabel")
-        self.lbl_test.grid(row=5, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        self.lbl_test.grid(row=6, column=0, columnspan=6, sticky="w", pady=(8, 0))
 
         info = ttk.LabelFrame(root, text="实时信息", style="Card.TLabelframe")
         info.grid(row=3, column=0, sticky="nsew", padx=14, pady=6)
@@ -582,19 +597,76 @@ class ExecutorApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _paired(self, token, data):
+        self._token_ready(token, data, "配对")
+
+    def _token_ready(self, token, data, label):
+        """配对码 / 账号登录成功后的公共落点：存 token、关 needs_pair、提示。"""
         self.btn_pair.configure(state="normal")
+        self.btn_acct.configure(state="normal")
         self.var_token.set(token)
         self.var_pair.set("")
+        self.var_acct_pass.set("")
         self.cfg["needs_pair"] = False
         self.save_config(silent=True)
         station = str(data.get("station_name") or "")
-        self._set_flash("配对成功%s；可以直接「启动采集」"
-                        % ("，工位 " + station if station else ""), ok=True)
-        self._log("[pair] 配对成功，token 已保存（工位 %s）" % (station or "-"))
+        self._set_flash("%s成功%s；可以直接「启动采集」"
+                        % (label, "，工位 " + station if station else ""), ok=True)
+        self._log("[pair] %s成功，token 已保存（工位 %s）" % (label, station or "-"))
 
     def _pair_failed(self, message):
         self.btn_pair.configure(state="normal")
         self._set_flash("配对失败：%s" % message, ok=False)
+
+    def device_login(self):
+        """设备账号（每工位一个、三端共用）-> 长期 token；同用途新登录踢旧设备。"""
+        username = self.var_acct_user.get().strip()
+        password = self.var_acct_pass.get()
+        if not username or not password:
+            self._set_flash("请填写设备账号和密码", ok=False)
+            return
+        host, port, _token, secure = self.current_url()
+        if not host:
+            self._set_flash("请先填写服务端地址", ok=False)
+            return
+        origin = http_origin(host, port, secure)
+        self.btn_acct.configure(state="disabled")
+        self._set_flash("登录中…")
+
+        def work():
+            try:
+                payload = json.dumps({
+                    "username": username,
+                    "password": password,
+                    "purpose": "collector",
+                    "name": os.environ.get("PERFBOX_AGENT_ID")
+                            or os.environ.get("COMPUTERNAME", ""),
+                    "device_key": socket.gethostname(),
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    origin + "/api/device/login", data=payload, method="POST",
+                    headers={"Content-Type": "application/json; charset=utf-8"})
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=8) as resp:
+                    data = json.load(resp)
+                token = str(data.get("token") or "")
+                if not token:
+                    raise RuntimeError("服务端没有返回 token")
+                self.root.after(0, lambda: self._token_ready(token, data, "账号登录"))
+            except urllib.error.HTTPError as exc:
+                try:
+                    body = json.loads(exc.read().decode("utf-8") or "{}")
+                    message = body.get("message") or body.get("error") or ""
+                except Exception:  # noqa: BLE001
+                    message = "HTTP %d" % exc.code
+                self.root.after(0, lambda: self._acct_failed(message))
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda: self._acct_failed(str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _acct_failed(self, message):
+        self.btn_acct.configure(state="normal")
+        self._set_flash("账号登录失败：%s" % message, ok=False)
 
     def test_connection(self):
         host, port, token, secure = self.current_url()

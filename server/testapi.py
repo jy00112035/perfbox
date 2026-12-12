@@ -138,7 +138,8 @@ MUST_CHANGE_ALLOWED = ("auth/me", "auth/password", "auth/logout")
 # New-domain routes the legacy shared token may never touch (design §4.5).
 # Pairing/revocation is explicitly here: a paired device token resolves as a
 # legacy principal too, and must never be able to mint codes or revoke peers.
-LEGACY_DENY_PREFIXES = ("bugs", "stats", "regressions", "auth/", "pair")
+LEGACY_DENY_PREFIXES = ("bugs", "stats", "regressions", "auth/", "pair",
+                         "device")
 
 
 def hash_password(password):
@@ -313,6 +314,7 @@ def paired_device_out(row):
         "device_key": row.get("device_key") or "",
         "version": row.get("version") or "",
         "pair_code": pair_code_display(row.get("pair_code") or ""),
+        "account_id": int(row.get("account_id") or 0),
         "created_at": float(row.get("created_at") or 0),
         "last_seen_at": float(row.get("last_seen_at") or 0),
         "last_ip": row.get("last_ip") or "",
@@ -323,6 +325,23 @@ def paired_device_out(row):
 
 def _token_hash(token):
     return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+def device_account_out(row, now=None):
+    now = time.time() if now is None else float(now)
+    return {
+        "id": int(row.get("id") or 0),
+        "username": row.get("username") or "",
+        "station_id": int(row.get("station_id") or 0),
+        "station_name": row.get("station_name") or "",
+        "note": row.get("note") or "",
+        "status": ("revoked" if float(row.get("revoked_at") or 0) > 0
+                   else "active"),
+        "created_at": float(row.get("created_at") or 0),
+        "last_login_at": float(row.get("last_login_at") or 0),
+        "revoked_at": float(row.get("revoked_at") or 0),
+        "devices": [],
+    }
 
 
 def device_from_token(hub, token):
@@ -576,6 +595,173 @@ def _pair_redeem(handler, hub):
         "server_base": http_origin,
         "ws_url": ws_origin + "/ws?role=agent&token=" + token,
     })
+
+
+def _device_login(handler, hub):
+    """Device-side account login: 工位账号 + 密码 -> 长期 token（无需配对码）。
+
+    每工位一个账号、采集端/执行端/录制端共用。同一账号同一用途已有活跃设备时
+    「踢旧」：旧 token 立即失效、旧 WS 立即断开，新的顶上来；不同用途互不干扰，
+    保证三端能同时在线组成工作台。
+    """
+    body = _json_body(handler)
+    username = _text(body.get("username"), 64)
+    password = str(body.get("password") or "")
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if not username or not password:
+        raise ApiError(400, "credentials_required", "请输入设备账号和密码")
+    if purpose not in PAIR_PURPOSES:
+        raise ApiError(400, "purpose_invalid", "用途不合法")
+    account = hub.store.device_account(username)
+    if not account:
+        raise ApiError(401, "invalid_credentials", "账号或密码不正确")
+    if float(account.get("revoked_at") or 0) > 0:
+        raise ApiError(403, "account_revoked", "设备账号已被吊销，请联系管理员")
+    now = time.time()
+    locked_until = float(account.get("locked_until") or 0)
+    if locked_until > now:
+        raise ApiError(423, "account_locked",
+                       "连续输错次数过多，请 %d 秒后再试" % int(locked_until - now))
+    if not verify_password(password, account.get("password_hash")):
+        hub.store.note_device_account_failure(int(account["id"]), now)
+        if int(account.get("failed_logins") or 0) + 1 >= LOGIN_MAX_FAILS:
+            with hub.store.lock:
+                hub.store.db.execute(
+                    "UPDATE device_accounts SET locked_until=? WHERE id=?",
+                    (now + LOGIN_LOCK_SECONDS, int(account["id"])))
+                hub.store.db.commit()
+            raise ApiError(423, "account_locked",
+                           "连续输错次数过多，请 %d 秒后再试" % LOGIN_LOCK_SECONDS)
+        raise ApiError(401, "invalid_credentials", "账号或密码不正确")
+    token = "pb_" + secrets.token_urlsafe(30)
+    station = {}
+    try:
+        station = hub.store.get_station(int(account.get("station_id") or 0)) or {}
+    except Exception:  # noqa: BLE001
+        station = {}
+    device_id = 0
+    old = hub.store.paired_device_by_account(
+        int(account["id"]), purpose)
+    if old:
+        # 踢旧：先断旧连接（吊销立即生效），再原位轮换 token。
+        closer = getattr(hub, "close_paired_device", None)
+        if closer:
+            closer(int(old["id"]))
+        device_id = int(old["id"])
+        hub.store.replace_paired_device_token(
+            device_id, _token_hash(token),
+            str(body.get("name") or "").strip()[:80],
+            str(body.get("device_key") or "").strip()[:120],
+            str(body.get("version") or "").strip()[:32],
+            _client_ip(handler), now)
+    else:
+        device_id = hub.store.create_paired_device(
+            _token_hash(token), purpose, int(account.get("station_id") or 0),
+            account.get("station_name") or "", (station or {}).get("device") or "",
+            str(body.get("name") or "").strip()[:80],
+            str(body.get("device_key") or "").strip()[:120], "",
+            str(body.get("version") or "").strip()[:32], now,
+            account_id=int(account["id"]))
+    hub.store.note_device_account_login(int(account["id"]), now)
+    note_device_seen(hub, {"id": device_id}, _client_ip(handler), now)
+    http_origin, ws_origin = _request_origin(handler)
+    handler._json({
+        "ok": True,
+        "token": token,
+        "device_id": device_id,
+        "purpose": purpose,
+        "purpose_label": PAIR_PURPOSE_LABELS.get(purpose, ""),
+        "station_id": int(account.get("station_id") or 0),
+        "station_name": account.get("station_name") or "",
+        "station_device": (station or {}).get("device") or "",
+        "account": device_account_out(account, now),
+        "expires_at": 0,
+        "server_base": http_origin,
+        "ws_url": ws_origin + "/ws?role=agent&token=" + token,
+    })
+
+
+def _list_device_accounts(handler, hub):
+    """Admin view: every device account with its bound devices."""
+    accounts = []
+    now = time.time()
+    for row in hub.store.list_device_accounts():
+        item = device_account_out(row, now)
+        item["devices"] = [paired_device_out(d) for d in
+                           hub.store.list_paired_devices_by_account(int(row["id"]))]
+        for dev in item["devices"]:
+            live = int(dev.get("id") or 0) in set(
+                getattr(hub, "conn_paired", {}).values())
+            recent = now - float(dev.get("last_seen_at") or 0) <= 120
+            dev["online"] = (dev.get("revoked_at", 0) <= 0 and (live or recent))
+        accounts.append(item)
+    handler._json({
+        "accounts": accounts,
+        "purposes": [{"value": k, "label": v}
+                     for k, v in PAIR_PURPOSE_LABELS.items()],
+        "password_policy": {"min_length": PASSWORD_MIN_LENGTH,
+                            "max_length": PASSWORD_MAX_LENGTH},
+    })
+
+
+def _create_device_account(handler, hub, principal):
+    body = _json_body(handler)
+    username = _text(body.get("username"), 32)
+    problem = _username_problem(username)
+    if problem:
+        raise ApiError(400, problem, "账号需为 3-32 位字母/数字/._-，且以字母或数字开头")
+    if hub.store.device_username_taken(username):
+        raise ApiError(409, "username_taken", "设备账号已被占用")
+    password = str(body.get("password") or "")
+    pproblem = password_problem(password)
+    if pproblem:
+        raise ApiError(400, pproblem, "密码至少 %d 位且不含首尾空格"
+                       % PASSWORD_MIN_LENGTH)
+    station_id = _int_field(body.get("station_id") or 0, "station_id", 1)
+    station = hub.store.get_station(station_id)
+    if not station:
+        raise ApiError(404, "station_not_found", "工位不存在")
+    aid = hub.store.create_device_account(
+        username, hash_password(password), station_id,
+        station.get("name") or "", _text(body.get("note"), 200),
+        int(principal.get("person_id") or 0))
+    handler._json({"ok": True, "account": device_account_out(
+        hub.store.device_account_by_id(aid))}, 201)
+
+
+def _set_device_account_password(handler, hub, account_id):
+    """Admin reset: new password invalidates every issued token immediately;
+    on a revoked account this is also the way back (改密恢复)."""
+    account = hub.store.device_account_by_id(account_id)
+    if not account:
+        raise ApiError(404, "account_not_found", "设备账号不存在")
+    password = str(_json_body(handler).get("password") or "")
+    problem = password_problem(password)
+    if problem:
+        raise ApiError(400, problem, "密码至少 %d 位且不含首尾空格"
+                       % PASSWORD_MIN_LENGTH)
+    hub.store.set_device_account_password(account_id, hash_password(password))
+    for dev in hub.store.list_paired_devices_by_account(account_id):
+        closer = getattr(hub, "close_paired_device", None)
+        if closer:
+            closer(int(dev["id"]))
+    handler._json({"ok": True, "account": device_account_out(
+        hub.store.device_account_by_id(account_id))})
+
+
+def _revoke_device_account(handler, hub, account_id):
+    """Revoke the account: every issued token dies, live sockets drop."""
+    account = hub.store.device_account_by_id(account_id)
+    if not account:
+        raise ApiError(404, "account_not_found", "设备账号不存在")
+    if not hub.store.revoke_device_account(account_id):
+        raise ApiError(409, "account_revoked", "设备账号已经吊销")
+    closer = getattr(hub, "close_paired_device", None)
+    for dev in hub.store.list_paired_devices_by_account(account_id):
+        if closer:
+            closer(int(dev["id"]))
+    handler._json({"ok": True, "account": device_account_out(
+        hub.store.device_account_by_id(account_id))})
 
 
 def _admin_pair_codes(handler, hub, query):
@@ -5402,8 +5588,9 @@ def _permission_problem(principal, method, route):
     if role == "admin":
         return ""
     if role == "lead":
-        # 配对码与设备吊销只允许管理员；负责人可以查看列表（GET 放行）。
-        managed = ("persons", "stations", "projects", "versions", "pair")
+        # 配对码、设备与设备账号只允许管理员；负责人可以查看列表（GET 放行）。
+        managed = ("persons", "stations", "projects", "versions", "pair",
+                   "device")
         if method in ("PUT", "DELETE", "POST") and \
                 route.split("/")[0] in managed:
             return "forbidden"
@@ -5471,6 +5658,9 @@ def handle(handler, method, path, query):
         # Device-side pairing exchange; the code itself is the credential.
         if method == "POST" and path == "/api/pair/redeem":
             return _pair_redeem(handler, hub)
+        # Device-side account login; the account is the credential (no login).
+        if method == "POST" and path == "/api/device/login":
+            return _device_login(handler, hub)
         if path.startswith("/api/auth/"):
             route = path[len("/api/auth/"):].strip("/")
             return _auth_handle(handler, hub, method, route, query)
@@ -5595,6 +5785,8 @@ def handle(handler, method, path, query):
                 return _admin_pair_codes(handler, hub, query)
             if route == "pair/devices":
                 return _list_paired_devices(handler, hub, query)
+            if route == "device/accounts":
+                return _list_device_accounts(handler, hub)
             if route == "home":
                 return _home(handler, hub)
             if route == "storage":
@@ -5626,6 +5818,14 @@ def handle(handler, method, path, query):
             m = re.fullmatch(r"pair/devices/(\d+)/revoke", route)
             if m:
                 return _revoke_paired_device(handler, hub, int(m.group(1)))
+            if route == "device/accounts":
+                return _create_device_account(handler, hub, principal)
+            m = re.fullmatch(r"device/accounts/(\d+)/revoke", route)
+            if m:
+                return _revoke_device_account(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"device/accounts/(\d+)/password", route)
+            if m:
+                return _set_device_account_password(handler, hub, int(m.group(1)))
             if route == "cases":
                 return _create_case(handler, hub)
             if route == "cases/import":

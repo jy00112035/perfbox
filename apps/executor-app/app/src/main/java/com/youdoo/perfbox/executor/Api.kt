@@ -126,6 +126,56 @@ object Api {
         }
     }
 
+    /**
+     * 设备账号登录（每工位一个、三端共用）：POST /api/device/login，
+     * 与配对码一样换长期 token + 绑定工位，成功后写进本地。
+     */
+    fun deviceLogin(base: String, username: String, password: String,
+                    name: String, deviceKey: String): JSONObject {
+        val conn = URL(base.trimEnd('/') + "/api/device/login").openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = TIMEOUT_MS
+            conn.readTimeout = TIMEOUT_MS
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            val body = JSONObject()
+                .put("username", username)
+                .put("password", password)
+                .put("purpose", "executor")
+                .put("name", name)
+                .put("device_key", deviceKey)
+                .put("version", BuildConfig.VERSION_NAME)
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val json = if (text.isBlank()) JSONObject()
+            else runCatching { JSONObject(text) }.getOrElse { JSONObject() }
+            if (status !in 200..299) {
+                throw ApiException(status, json.optString("error", "http_$status"),
+                    json.optString("message", "账号登录失败"))
+            }
+            return json
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 设备账号登录错误码 -> 人话。 */
+    fun deviceLoginMessage(e: Exception): String {
+        if (e !is ApiException) return e.message ?: "账号登录失败"
+        return when (e.code) {
+            "credentials_required" -> "请输入设备账号和密码"
+            "invalid_credentials" -> "账号或密码不正确"
+            "account_revoked" -> "设备账号已被吊销，请联系管理员"
+            "purpose_invalid" -> "用途不合法"
+            "username_taken" -> "设备账号已被占用"
+            else -> if (e.httpStatus == 0)
+                "网络不可用：检查地址、WiFi 和服务器是否在运行" else e.message
+        }
+    }
+
     private fun request(
         ctx: Context,
         method: String,

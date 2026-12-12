@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS paired_devices (
     name TEXT DEFAULT '',
     device_key TEXT DEFAULT '',
     pair_code TEXT DEFAULT '',
+    account_id INTEGER DEFAULT 0,
     created_at REAL DEFAULT 0,
     last_seen_at REAL DEFAULT 0,
     last_ip TEXT DEFAULT '',
@@ -187,6 +188,25 @@ CREATE TABLE IF NOT EXISTS paired_devices (
     revoked_at REAL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_paired_station ON paired_devices(station_id, purpose);
+CREATE INDEX IF NOT EXISTS idx_paired_account ON paired_devices(account_id, purpose);
+
+-- 设备账号：每工位一个，采集端/执行端/录制端共用；登录即下发长期 token。
+-- 账号密码只在服务端存哈希；设备只存 token。吊销账号 = 级联吊销全部设备。
+CREATE TABLE IF NOT EXISTS device_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    station_id INTEGER NOT NULL DEFAULT 0,
+    station_name TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    created_by INTEGER DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    last_login_at REAL DEFAULT 0,
+    failed_logins INTEGER DEFAULT 0,
+    locked_until REAL DEFAULT 0,
+    revoked_at REAL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_device_accounts_station ON device_accounts(station_id);
 
 CREATE TABLE IF NOT EXISTS cases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -584,6 +604,10 @@ class Store:
             self._ensure_column("assignments", "kind", "TEXT NOT NULL DEFAULT 'case'")
             self._ensure_column("assignments", "bug_id", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "kind", "TEXT NOT NULL DEFAULT 'case'")
+            # 设备账号登录（每工位一账号、三端共用）：配对设备记录可追溯来源账号。
+            self._ensure_column("paired_devices", "account_id", "INTEGER DEFAULT 0")
+            self._ensure_column("device_accounts", "failed_logins", "INTEGER DEFAULT 0")
+            self._ensure_column("device_accounts", "locked_until", "REAL DEFAULT 0")
             # 重复 bug：只记录关联的缺陷，不改原缺陷；老库补列后历史行是 0/''。
             self._ensure_column("runs", "dup_bug_id", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "dup_bug_no", "TEXT DEFAULT ''")
@@ -2238,17 +2262,19 @@ class Store:
 
     def create_paired_device(self, token_hash, purpose, station_id,
                              station_name, station_device, name, device_key,
-                             pair_code, version="", now=None):
+                             pair_code, version="", now=None, account_id=0):
         now = time.time() if now is None else float(now)
         with self.lock:
             cur = self.db.execute(
                 "INSERT INTO paired_devices(token_hash,purpose,station_id,"
                 "station_name,station_device,name,device_key,pair_code,"
-                "created_at,last_seen_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "account_id,created_at,last_seen_at,version) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (str(token_hash), str(purpose), int(station_id),
                  str(station_name or "")[:80], str(station_device or "")[:120],
                  str(name or "")[:80], str(device_key or "")[:120],
-                 str(pair_code or "")[:32], now, now, str(version or "")[:32]))
+                 str(pair_code or "")[:32], int(account_id or 0),
+                 now, now, str(version or "")[:32]))
             self.db.commit()
             return int(cur.lastrowid)
 
@@ -2292,6 +2318,127 @@ class Store:
                 "WHERE id=? AND revoked_at=0", (now, int(device_id)))
             self.db.commit()
             return cur.rowcount > 0
+
+    # ---- device accounts (one per station, shared by the three endpoints) ----
+    def create_device_account(self, username, password_hash, station_id,
+                              station_name, note="", created_by=0, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO device_accounts(username,password_hash,station_id,"
+                "station_name,note,created_by,created_at) VALUES(?,?,?,?,?,?,?)",
+                (str(username), str(password_hash), int(station_id),
+                 str(station_name or "")[:80], str(note or "")[:200],
+                 int(created_by or 0), now))
+            self.db.commit()
+            return int(cur.lastrowid)
+
+    def device_account(self, username):
+        name = str(username or "").strip()
+        if not name:
+            return {}
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM device_accounts WHERE username=? COLLATE NOCASE",
+                (name,)).fetchone()
+        return dict(row) if row else {}
+
+    def device_account_by_id(self, account_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM device_accounts WHERE id=?",
+                                  (int(account_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def device_username_taken(self, username, exclude_id=0):
+        row = self.device_account(username)
+        return bool(row) and int(row["id"]) != int(exclude_id or 0)
+
+    def list_device_accounts(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM device_accounts "
+                "ORDER BY revoked_at, station_id, id DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def set_device_account_password(self, account_id, password_hash, now=None):
+        """Admin reset: rotate the password AND un-revoke. A revoked account can
+        only come back through a deliberate reset, never through device login."""
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE device_accounts SET password_hash=?, last_login_at=0, "
+                "failed_logins=0, locked_until=0, revoked_at=0 WHERE id=?",
+                (str(password_hash), int(account_id)))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def note_device_account_login(self, account_id, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "UPDATE device_accounts SET last_login_at=?, failed_logins=0, "
+                "locked_until=0 WHERE id=?",
+                (now, int(account_id)))
+            self.db.commit()
+
+    def note_device_account_failure(self, account_id, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "UPDATE device_accounts SET "
+                "failed_logins=COALESCE(failed_logins,0)+1 WHERE id=?",
+                (int(account_id),))
+            self.db.commit()
+
+    def revoke_device_account(self, account_id, now=None):
+        """Revoke the account and every device it has ever issued."""
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE device_accounts SET revoked_at=? "
+                "WHERE id=? AND revoked_at=0", (now, int(account_id)))
+            if cur.rowcount <= 0:
+                self.db.commit()
+                return False
+            device_ids = [r["id"] for r in self.db.execute(
+                "SELECT id FROM paired_devices WHERE account_id=? AND revoked_at=0",
+                (int(account_id),)).fetchall()]
+            for did in device_ids:
+                self.db.execute(
+                    "UPDATE paired_devices SET revoked_at=? WHERE id=?",
+                    (now, int(did)))
+            self.db.commit()
+            return True
+
+    def paired_device_by_account(self, account_id, purpose):
+        """The current device row for (account, purpose), or {}."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM paired_devices WHERE account_id=? AND purpose=? "
+                "ORDER BY id DESC LIMIT 1",
+                (int(account_id), str(purpose))).fetchone()
+        return dict(row) if row else {}
+
+    def replace_paired_device_token(self, device_id, token_hash, name,
+                                    device_key, version, ip="", now=None):
+        """Re-login under the same (account, purpose): rotate the token in place
+        so the previous token dies instantly and the device row stays one."""
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "UPDATE paired_devices SET token_hash=?, name=?, device_key=?, "
+                "version=?, last_seen_at=?, last_ip=?, revoked_at=0 WHERE id=?",
+                (str(token_hash), str(name or "")[:80],
+                 str(device_key or "")[:120], str(version or "")[:32], now,
+                 str(ip or "")[:64], int(device_id)))
+            self.db.commit()
+
+    def list_paired_devices_by_account(self, account_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM paired_devices WHERE account_id=? "
+                "ORDER BY created_at DESC, id DESC", (int(account_id),)).fetchall()
+        return [dict(r) for r in rows]
 
     def delete_station(self, sid):
         """Physical delete only while no run references the station."""

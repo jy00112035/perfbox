@@ -37,6 +37,8 @@ class MainActivity : Activity() {
     private lateinit var serverEdit: EditText
     private lateinit var tokenEdit: EditText
     private lateinit var pairEdit: EditText
+    private lateinit var acctUserEdit: EditText
+    private lateinit var acctPassEdit: EditText
     private lateinit var bannerText: TextView
     private lateinit var stationText: TextView
     private lateinit var statusText: TextView
@@ -164,6 +166,20 @@ class MainActivity : Activity() {
         }
         root.addView(pairEdit, matchWidth())
         root.addView(primaryButton("用配对码配对") { pairDevice() })
+
+        acctUserEdit = EditText(this).apply {
+            hint = "设备账号（管理员建，每工位一个）"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setTextColor(Color.BLACK)
+        }
+        root.addView(acctUserEdit, matchWidth())
+        acctPassEdit = EditText(this).apply {
+            hint = "设备账号密码（至少 8 位）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(Color.BLACK)
+        }
+        root.addView(acctPassEdit, matchWidth())
+        root.addView(primaryButton("设备账号登录") { deviceAccountLogin() })
 
         root.addView(primaryButton("保存并重连") {
             saveConfig()
@@ -445,6 +461,50 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread { toast("配对失败：" + (e.message ?: "网络不可用")) }
+            }
+        }.start()
+    }
+
+    /** 设备账号（每工位一个、三端共用）-> 长期 token + 绑定工位；同用途新登录踢旧设备。 */
+    private fun deviceAccountLogin() {
+        val username = acctUserEdit.text.toString().trim()
+        val password = acctPassEdit.text.toString()
+        if (username.isEmpty() || password.isEmpty()) {
+            toast("请填写设备账号和密码")
+            return
+        }
+        val base = config.serverBase.ifEmpty { serverEdit.text.toString().trim() }
+        if (base.isEmpty()) {
+            toast("还没有服务器地址：请用预置安装包，或先在上面填写地址")
+            return
+        }
+        toast("登录中…")
+        Thread {
+            try {
+                val json = ServerApi.deviceLogin(base, username, password,
+                    config.displayName(), config.deviceKey, Update.currentName())
+                val token = json.optString("token")
+                if (token.isEmpty()) throw IllegalStateException("服务端没有返回 token")
+                config.serverBase = base
+                config.token = token
+                val sid = json.optInt("station_id", 0)
+                if (sid > 0) {
+                    config.stationId = sid
+                    config.stationName = json.optString("station_name")
+                    config.stationDevice = json.optString("station_device")
+                }
+                runOnUiThread {
+                    serverEdit.setText(config.serverBase)
+                    tokenEdit.setText(config.token)
+                    acctUserEdit.setText("")
+                    acctPassEdit.setText("")
+                    refresh()
+                    startRecorder(RecorderService.ACTION_RELOAD)
+                    toast("账号登录成功" + if (config.stationReady())
+                        "：" + config.stationName else "，请在下方读取工位列表")
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("账号登录失败：" + (e.message ?: "网络不可用")) }
             }
         }.start()
     }

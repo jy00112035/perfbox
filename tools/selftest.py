@@ -431,6 +431,12 @@ def main():
               "gui=%s executor=%s recorder=%s" %
               ("def pair_device" in gui_src, "Api.pair(" in setup_kt,
                "fun pairDevice(" in recorder_main))
+        check("all three endpoints also expose device-account login",
+              "def device_login" in gui_src and "Api.deviceLogin(" in setup_kt
+              and "fun deviceAccountLogin(" in recorder_main,
+              "gui=%s executor=%s recorder=%s" %
+              ("def device_login" in gui_src, "Api.deviceLogin(" in setup_kt,
+               "fun deviceAccountLogin(" in recorder_main))
 
         # --- retention: old time-series rows go, session metadata stays ---
         ret = Store(str(tmp / "retention.db"))
@@ -2986,6 +2992,162 @@ def main():
               st_revoke_code == 200 and st_redeem_revoked == 403
               and json.loads(revoked_body).get("error") == "code_revoked",
               "revoke=%s redeem=%s" % (st_revoke_code, st_redeem_revoked))
+
+        # ---- 公网自助接入：设备账号（每工位一个、三端共用） ------------------
+        # 账号登录与配对码同级：建/列/改密/吊销、踢旧互斥、三端共存、
+        # 共享 token 与设备 token 都不能管理账号。
+        acct_user = "station-" + tag.lower()
+        st_acct, _, acct_body = api_auth("POST", "/api/test/device/accounts", {
+            "username": acct_user, "password": "SelftestPw-1",
+            "station_id": pair_sid, "note": "自测账号"})
+        acct = (json.loads(acct_body) or {}).get("account") or {}
+        check("device account created with station binding",
+              st_acct == 201 and acct.get("username") == acct_user
+              and acct.get("station_id") == pair_sid
+              and acct.get("status") == "active",
+              "status=%s acct=%s" % (st_acct, acct))
+        st_dup_acct, _, _ = api_auth("POST", "/api/test/device/accounts", {
+            "username": acct_user, "password": "SelftestPw-1",
+            "station_id": pair_sid})
+        st_legacy_acct, _, _ = api("GET", "/api/test/device/accounts")
+        check("device account management needs admin (duplicates and shared token refused)",
+              st_dup_acct == 409 and st_legacy_acct == 403,
+              "dup=%s legacy=%s" % (st_dup_acct, st_legacy_acct))
+
+        dl_login = {"username": acct_user, "password": "SelftestPw-1",
+                    "purpose": "collector", "device_key": "acct-pc",
+                    "name": "账号采集机"}
+        st_dl, _, dl_body = public("POST", "/api/device/login", dl_login)
+        dl = json.loads(dl_body) if dl_body else {}
+        acct_token = dl.get("token") or ""
+        check("device account login issues a long-lived token",
+              st_dl == 200 and acct_token.startswith("pb_")
+              and dl.get("station_id") == pair_sid
+              and dl.get("station_name") == pair_station_name,
+              "status=%s token=%s station=%s" %
+              (st_dl, acct_token[:10], dl.get("station_name")))
+        st_bad_pw, _, bad_pw_body = public("POST", "/api/device/login", {
+            "username": acct_user, "password": "wrong-wrong",
+            "purpose": "collector"})
+        check("device account wrong password rejected",
+              st_bad_pw == 401
+              and json.loads(bad_pw_body).get("error") == "invalid_credentials",
+              "status=%s" % st_bad_pw)
+        # 独立账号验证失败锁定，不打扰上面那个账号的后续流程。
+        st_lock_acct, _, _ = api_auth("POST", "/api/test/device/accounts", {
+            "username": "lock-" + tag, "password": "LockPw-1",
+            "station_id": pair_sid})
+        last_locked = 0
+        for _ in range(testapi.LOGIN_MAX_FAILS):
+            st_l, _, _ = public("POST", "/api/device/login", {
+                "username": "lock-" + tag, "password": "bad-bad-bad",
+                "purpose": "collector"})
+            last_locked = st_l
+        st_l_ok, _, l_ok_body = public("POST", "/api/device/login", {
+            "username": "lock-" + tag, "password": "LockPw-1",
+            "purpose": "collector"})
+        check("device account locks after repeated failures",
+              st_lock_acct == 201 and last_locked == 423
+              and st_l_ok == 423
+              and json.loads(l_ok_body).get("error") == "account_locked",
+              "create=%s last=%s correct_while_locked=%s" %
+              (st_lock_acct, last_locked, st_l_ok))
+        st_dl_boot, _, _ = public(
+            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(acct_token))
+        check("device account token authenticates the test API",
+              st_dl_boot == 200, "status=%s" % st_dl_boot)
+
+        ws_ok1, acct_ws = open_ws("ws://127.0.0.1:%d/ws?role=agent&token=%s"
+                                  % (PORT, urllib.parse.quote(acct_token)))
+        st_dl2, _, dl2_body = public("POST", "/api/device/login", {
+            "username": acct_user, "password": "SelftestPw-1",
+            "purpose": "collector", "device_key": "acct-pc2",
+            "name": "账号采集机2"})
+        acct_token2 = (json.loads(dl2_body) or {}).get("token") or ""
+        st_dl_old, _, _ = public(
+            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(acct_token))
+        dropped_acct = ws_closed(acct_ws, 3.0)
+        acct_ws.stop()
+        acct_ws._stop.set()
+        check("re-login on the same purpose kicks the old device",
+              ws_ok1 and st_dl2 == 200 and acct_token2
+              and st_dl_old == 401 and dropped_acct,
+              "ws=%s dl2=%s old=%s dropped=%s" %
+              (ws_ok1, st_dl2, st_dl_old, dropped_acct))
+
+        st_dl_exec, _, dl_exec_body = public("POST", "/api/device/login", {
+            "username": acct_user, "password": "SelftestPw-1",
+            "purpose": "executor", "device_key": "acct-phone", "name": "账号执行端"})
+        exec_token = (json.loads(dl_exec_body) or {}).get("token") or ""
+        st_dl_rec, _, dl_rec_body = public("POST", "/api/device/login", {
+            "username": acct_user, "password": "SelftestPw-1",
+            "purpose": "recorder", "device_key": "acct-rec", "name": "账号录制端"})
+        rec_token = (json.loads(dl_rec_body) or {}).get("token") or ""
+        st_col_again, _, _ = public(
+            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(acct_token2))
+        st_exec_ok, _, _ = public(
+            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(exec_token))
+        st_rec_ok, _, _ = public(
+            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(rec_token))
+        check("three purposes on one account coexist (no cross-purpose kick)",
+              st_col_again == 200 and st_exec_ok == 200 and st_rec_ok == 200,
+              "col=%s exec=%s rec=%s" % (st_col_again, st_exec_ok, st_rec_ok))
+
+        _, _, acct_list_body = api_auth("GET", "/api/test/device/accounts")
+        acct_row = next((a for a in json.loads(acct_list_body).get("accounts") or []
+                         if a.get("username") == acct_user), {})
+        dev_keys = {d.get("device_key") for d in acct_row.get("devices") or []}
+        st_acct_manage, _, _ = public(
+            "POST", "/api/test/device/accounts?token=" + urllib.parse.quote(acct_token2),
+            {"username": "x" + tag, "password": "SelftestPw-1",
+             "station_id": pair_sid})
+        check("account list shows bound devices; device token cannot manage accounts",
+              {"acct-pc2", "acct-phone", "acct-rec"} <= dev_keys
+              and st_acct_manage == 403,
+              "keys=%s manage=%s" % (sorted(dev_keys), st_acct_manage))
+
+        st_pwd, _, _ = api_auth(
+            "POST", "/api/test/device/accounts/%s/password" % acct.get("id"),
+            {"password": "NewSelftestPw-2"})
+        st_old_pw, _, _ = public("POST", "/api/device/login", {
+            "username": acct_user, "password": "SelftestPw-1",
+            "purpose": "collector"})
+        st_new_pw, _, new_pw_body = public("POST", "/api/device/login", {
+            "username": acct_user, "password": "NewSelftestPw-2",
+            "purpose": "collector", "device_key": "acct-pc3"})
+        new_tok = (json.loads(new_pw_body) or {}).get("token") or ""
+        st_old_tok, _, _ = public(
+            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(acct_token2))
+        check("password reset kills old tokens and the old password",
+              st_pwd == 200 and st_old_pw == 401 and st_new_pw == 200 and new_tok
+              and st_old_tok == 401,
+              "pwd=%s old_pw=%s new_pw=%s old_tok=%s" %
+              (st_pwd, st_old_pw, st_new_pw, st_old_tok))
+
+        st_rev_acct, _, _ = api_auth(
+            "POST", "/api/test/device/accounts/%s/revoke" % acct.get("id"), {})
+        st_rev_login, _, rev_login_body = public("POST", "/api/device/login", {
+            "username": acct_user, "password": "NewSelftestPw-2",
+            "purpose": "collector"})
+        st_rev_tok, _, _ = public(
+            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(new_tok))
+        check("account revoke blocks login and kills every issued token",
+              st_rev_acct == 200 and st_rev_login == 403
+              and json.loads(rev_login_body).get("error") == "account_revoked"
+              and st_rev_tok == 401,
+              "revoke=%s login=%s tok=%s" % (st_rev_acct, st_rev_login, st_rev_tok))
+
+        st_restore, _, restore_body = api_auth(
+            "POST", "/api/test/device/accounts/%s/password" % acct.get("id"),
+            {"password": "RestoredPw-3"})
+        st_restore_login, _, restore_login_body = public("POST", "/api/device/login", {
+            "username": acct_user, "password": "RestoredPw-3",
+            "purpose": "collector", "device_key": "acct-pc4"})
+        check("password reset revives a revoked account",
+              st_restore == 200
+              and (json.loads(restore_body) or {}).get("account", {}).get("status") == "active"
+              and st_restore_login == 200,
+              "restore=%s login=%s" % (st_restore, st_restore_login))
 
         st_pub, _, pub_body = public("GET", "/api/public/packages")
         pub = json.loads(pub_body) if pub_body else {}

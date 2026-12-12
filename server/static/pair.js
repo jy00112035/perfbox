@@ -3,6 +3,7 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var STATUS = { unused: "未使用", used: "已使用", expired: "已过期", revoked: "已吊销" };
+  var ACCT_STATUS = { active: "正常", revoked: "已吊销" };
 
   function csrfToken() {
     var m = document.cookie.match(/(?:^|;\s*)perfbox_csrf=([^;]+)/);
@@ -72,21 +73,31 @@
     node.className = "msg" + (cls ? " " + cls : "");
   }
 
+  function setAcctMsg(text, cls) {
+    var node = $("acct-msg");
+    node.textContent = text || "";
+    node.className = "msg" + (cls ? " " + cls : "");
+  }
+
   function loadStations() {
     return api("GET", "/api/test/stations").then(function (data) {
-      var select = $("station");
-      select.innerHTML = "";
       var list = data.stations || [];
-      if (!list.length) {
-        select.appendChild(el("option", "", "（先在「工位配置」里新建工位）"));
-        select.disabled = true;
-        $("generate").disabled = true;
-        return;
-      }
-      list.forEach(function (s) {
-        var opt = el("option", "", s.name + (s.device ? "（" + s.device + "）" : ""));
-        opt.value = String(s.id);
-        select.appendChild(opt);
+      var fills = ["station", "acct-station"];
+      fills.forEach(function (id) {
+        var select = $(id);
+        select.innerHTML = "";
+        if (!list.length) {
+          select.appendChild(el("option", "", "（先在「工位配置」里新建工位）"));
+          select.disabled = true;
+          $("generate").disabled = true;
+          return;
+        }
+        select.disabled = false;
+        list.forEach(function (s) {
+          var opt = el("option", "", s.name + (s.device ? "（" + s.device + "）" : ""));
+          opt.value = String(s.id);
+          select.appendChild(opt);
+        });
       });
     });
   }
@@ -226,24 +237,139 @@
     }).catch(function (err) { setMsg("吊销失败：" + err.message, "bad"); });
   }
 
+  // ---- 设备账号（每工位一个，三端共用） -----------------------------------
+  function deviceChips(devices) {
+    var wrap = el("div", "ops");
+    (devices || []).forEach(function (dev) {
+      var span = el("span", "tag " + (dev.online ? "online" : "offline"),
+        (dev.purpose_label || dev.purpose) + "·" + (dev.online ? "在线" : "离线"));
+      if (dev.revoked_at > 0) {
+        span.className = "tag revoked";
+        span.textContent = (dev.purpose_label || dev.purpose) + "·已吊销";
+      }
+      span.style.marginRight = "6px";
+      wrap.appendChild(span);
+    });
+    if (!devices || !devices.length) {
+      wrap.appendChild(el("span", "mono", "—"));
+    }
+    return wrap;
+  }
+
+  function loadAccounts() {
+    return api("GET", "/api/test/device/accounts").then(function (data) {
+      var body = $("accounts-body");
+      body.innerHTML = "";
+      var rows = data.accounts || [];
+      if (!rows.length) {
+        var tr = el("tr");
+        var td = el("td", "empty", "还没有设备账号，先在上方新建一个");
+        td.colSpan = 7;
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+      rows.forEach(function (row) {
+        var tr = el("tr");
+        tr.appendChild(el("td", "mono", row.username));
+        tr.appendChild(el("td", "", row.station_name || ("#" + row.station_id)));
+        var tdState = el("td");
+        var status = row.status === "active" ? "active" : "revoked";
+        tdState.appendChild(tag(status === "active" ? "online" : "revoked",
+          ACCT_STATUS[status] || row.status));
+        tr.appendChild(tdState);
+        tr.appendChild(el("td", "", when(row.last_login_at)));
+        var tdDev = el("td");
+        tdDev.appendChild(deviceChips(row.devices));
+        tr.appendChild(tdDev);
+        tr.appendChild(el("td", "", when(row.created_at)));
+        var ops = el("td");
+        var wrap = el("div", "ops");
+        var pwd = el("button", "btn small", row.status === "active" ? "重置密码" : "改密恢复");
+        pwd.addEventListener("click", function () { resetAccountPassword(row.id); });
+        wrap.appendChild(pwd);
+        if (row.status === "active") {
+          var revoke = el("button", "btn small", "吊销");
+          revoke.addEventListener("click", function () { revokeAccount(row.id); });
+          wrap.appendChild(revoke);
+        }
+        ops.appendChild(wrap);
+        tr.appendChild(ops);
+        body.appendChild(tr);
+      });
+    });
+  }
+
+  function createAccount() {
+    var username = $("acct-user").value.trim();
+    var password = $("acct-pass").value;
+    var station = Number($("acct-station").value || 0);
+    if (!username) { setAcctMsg("请填写账号", "bad"); return; }
+    if (!password || password.length < 8) { setAcctMsg("密码至少 8 位", "bad"); return; }
+    if (!station) { setAcctMsg("请选择工位", "bad"); return; }
+    var button = $("acct-create");
+    button.disabled = true;
+    setAcctMsg("创建中…");
+    api("POST", "/api/test/device/accounts", {
+      username: username,
+      password: password,
+      station_id: station,
+      note: $("acct-note").value.trim(),
+    }).then(function () {
+      setAcctMsg("设备账号已创建", "ok");
+      $("acct-user").value = "";
+      $("acct-pass").value = "";
+      $("acct-note").value = "";
+      loadAccounts();
+    }).catch(function (err) {
+      setAcctMsg("创建失败：" + err.message, "bad");
+    }).then(function () { button.disabled = false; });
+  }
+
+  function resetAccountPassword(id) {
+    var password = prompt("输入新的设备账号密码（至少 8 位）：");
+    if (password === null) return;
+    if (!password || password.length < 8) { setAcctMsg("密码至少 8 位", "bad"); return; }
+    api("POST", "/api/test/device/accounts/" + id + "/password", { password: password })
+      .then(function () {
+        setAcctMsg("密码已重置，已签发的 token 全部失效，需要设备重新登录", "ok");
+        loadAccounts();
+      }).catch(function (err) { setAcctMsg("重置失败：" + err.message, "bad"); });
+  }
+
+  function revokeAccount(id) {
+    if (!confirm("吊销后该账号下所有设备立即断开并失效，只能通过「改密恢复」重新启用，确定？")) return;
+    api("POST", "/api/test/device/accounts/" + id + "/revoke", {}).then(function () {
+      setAcctMsg("设备账号已吊销", "ok");
+      loadAccounts();
+    }).catch(function (err) { setAcctMsg("吊销失败：" + err.message, "bad"); });
+  }
+
   function switchView(view) {
     $("tab-codes").classList.toggle("active", view === "codes");
     $("tab-devices").classList.toggle("active", view === "devices");
+    $("tab-accounts").classList.toggle("active", view === "accounts");
     $("codes-view").hidden = view !== "codes";
     $("devices-view").hidden = view !== "devices";
-    if (view === "devices") loadDevices(); else loadCodes();
+    $("accounts-view").hidden = view !== "accounts";
+    if (view === "devices") loadDevices();
+    else if (view === "accounts") loadAccounts();
+    else loadCodes();
   }
 
   $("generate").addEventListener("click", generate);
+  $("acct-create").addEventListener("click", createAccount);
   $("tab-codes").addEventListener("click", function () { switchView("codes"); });
   $("tab-devices").addEventListener("click", function () { switchView("devices"); });
+  $("tab-accounts").addEventListener("click", function () { switchView("accounts"); });
 
   api("GET", "/api/auth/me")
     .then(function (me) {
       var role = me.role || (me.person && me.person.role) || "tester";
       if (role !== "admin") {
-        setMsg("只有管理员可以生成或吊销配对码，当前账号仅可查看。", "bad");
+        setMsg("只有管理员可以生成或吊销配对码、管理设备账号，当前账号仅可查看。", "bad");
         $("generate").disabled = true;
+        $("acct-create").disabled = true;
       }
       return loadStations();
     })

@@ -1,19 +1,28 @@
 {
   "app": "executor",
   "latest": {
-    "code": 324,
-    "name": "0.3.24",
-    "file": "executor-324-0.3.24.apk",
-    "size": 769077,
-    "sha256": "4de6cffc913583f77b61ba97e3f9c3fd1488cf154c6d3c18fc361084cbe27788",
-    "notes": "支持预置服务器地址与配对码接入",
+    "code": 325,
+    "name": "0.3.25",
+    "file": "executor-325-0.3.25.apk",
+    "size": 770885,
+    "sha256": "afeab685bf5b2a2f5879a23a3eb49bf39e20656dc58261c4a8dc0c32fe446f09",
+    "notes": "新增设备账号登录（每工位一个、三端共用，同用途踢旧）；配对码入口保留",
     "mandatory": false,
-    "published_at": 1797002088
+    "published_at": 1797005871
   },
   "min_supported": {
     "code": 315
   },
   "history": [
+    {
+      "code": 324,
+      "name": "0.3.24",
+      "file": "executor-324-0.3.24.apk",
+      "size": 769077,
+      "sha256": "4de6cffc913583f77b61ba97e3f9c3fd1488cf154c6d3c18fc361084cbe27788",
+      "published_at": 1797002088,
+      "notes": "支持预置服务器地址与配对码接入"
+    },
     {
       "code": 323,
       "name": "0.3.23",
@@ -49,15 +58,6 @@
       "sha256": "ff6481b8d1541bee2fde7a8db6880947adbf3d7ed54334ee7fc57bc9be15ef27",
       "published_at": 1796019368,
       "notes": "首页新增「连接状态」卡片：服务器/采集盒子/录制端三行状态直接可见，进 App 第一屏即展示，15 秒自动刷新；「我的」页不再重复放置整卡（顶部仍保留精简状态行）。"
-    },
-    {
-      "code": 319,
-      "name": "0.3.19",
-      "file": "executor-319-0.3.19.apk",
-      "size": 754285,
-      "sha256": "88fa06bd406576a4e672f716e10eacf4d48b5e4d2c5b23f7139a18ccce483b12",
-      "published_at": 1796000365,
-      "notes": "修复 bug 详情页「回归」区块显示：回归状态按 0/1 映射为待回归/回归中；回归历史按 to_state（closed=通过、fixing=不通过）显示结论；「去回归」按钮改为按 person_id 判断是否本人。需配合已上线的服务端回归接口。"
     }
   ]
 }
