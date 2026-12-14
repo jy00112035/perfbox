@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PerfBox 采集端 · 界面优化方案</title>
+<style>
+  :root{
+    --bg:#070c15; --panel:#0d1524; --panel2:#111b2c; --line:#1e293b;
+    --txt:#e6edf7; --sub:#94a3b8; --dim:#64748b;
+    --cyan:#22d3ee; --emerald:#34d399; --amber:#fbbf24; --rose:#fb7185; --blue:#60a5fa; --violet:#a78bfa;
+    --win-bg:#f3f3f3; --win-card:#fbfbfa; --win-line:#d7d5cd;
+    --win-txt:#1f2328; --win-sub:#6b7280;
+    --accent:#185FA5; --accent-dark:#0C447C;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    font-family:'JetBrains Mono','Cascadia Code',Consolas,'Microsoft YaHei UI','PingFang SC','Segoe UI',sans-serif;
+    background:var(--bg);
+    background-image:linear-gradient(rgba(30,41,59,.22) 1px,transparent 1px),linear-gradient(90deg,rgba(30,41,59,.22) 1px,transparent 1px);
+    background-size:40px 40px;
+    color:var(--txt);min-height:100vh;padding:2rem 1.4rem 3rem;line-height:1.6;
+  }
+  .page{max-width:1420px;margin:0 auto}
+  .top{display:flex;align-items:flex-end;justify-content:space-between;gap:1.2rem;flex-wrap:wrap;margin-bottom:1.4rem}
+  .brand{display:flex;gap:.9rem;align-items:center}
+  .pulse{width:12px;height:12px;border-radius:50%;background:var(--cyan);box-shadow:0 0 14px var(--cyan);animation:pulse 2s infinite;flex:none}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+  h1{font-size:1.55rem;letter-spacing:-.02em;line-height:1.25}
+  .sub{color:var(--sub);font-size:.8rem;margin-top:.28rem}
+  .sub code{color:var(--amber);font-size:.94em}
+  .seg{display:flex;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:4px;gap:4px}
+  .seg button{
+    border:0;background:transparent;color:var(--sub);font:inherit;font-size:.8rem;
+    padding:.5rem 1rem;border-radius:999px;cursor:pointer;transition:.18s;white-space:nowrap;
+  }
+  .seg button:hover{color:var(--txt)}
+  .seg button.active{background:var(--cyan);color:#04121a;font-weight:700}
+  .layout{display:grid;grid-template-columns:minmax(0,880px) minmax(280px,1fr);gap:1.4rem;align-items:start}
+  @media(max-width:1180px){.layout{grid-template-columns:1fr}}
+  .stage{min-width:0}
+  .win-wrap{overflow-x:auto;padding-bottom:.4rem}
+  .hidden{display:none!important}
+
+  /* ---------- Windows GUI mock ---------- */
+  .win{
+    width:860px;height:800px;background:var(--win-bg);border:1px solid #0a0a0a;border-radius:9px;
+    box-shadow:0 28px 70px rgba(0,0,0,.6);overflow:hidden;display:flex;flex-direction:column;
+    font-family:'Microsoft YaHei UI','PingFang SC','Segoe UI',sans-serif;color:var(--win-txt);
+    letter-spacing:0;line-height:1.35;position:relative;
+  }
+  .titlebar{height:33px;flex:none;background:linear-gradient(#fdfdfd,#efefef);border-bottom:1px solid #d8d8d8;display:flex;align-items:center;padding-left:10px;font-size:11px;color:#3a3a3a;gap:8px}
+  .appicon{width:14px;height:14px;border-radius:3px;background:linear-gradient(135deg,#185FA5,#0C447C);flex:none}
+  .titlebar .winctl{margin-left:auto;display:flex;height:100%}
+  .titlebar .winctl span{width:38px;display:flex;align-items:center;justify-content:center;font-size:12px;color:#555}
+  .titlebar .winctl span:hover{background:#e6e6e6}
+  .winbody{padding:9px 14px 7px;display:flex;flex-direction:column;gap:7px;flex:1;min-height:0}
+  .apphead{display:flex;align-items:flex-start;gap:10px;padding:1px 0 2px}
+  .apphead .title{font-size:18px;font-weight:700;letter-spacing:-.01em}
+  .apphead .tagline{font-size:10.5px;color:var(--win-sub);margin-top:1px}
+  .apphead .ver{margin-left:auto;font-size:10.5px;color:var(--win-sub);text-align:right}
+
+  fieldset.card{
+    border:1px solid var(--win-line);border-radius:6px;background:var(--win-card);
+    padding:8px 11px 9px;min-width:0;min-inline-size:0;position:relative;
+  }
+  fieldset.card>legend{font-size:10.5px;color:#4b5563;padding:0 4px;margin-left:1px;white-space:nowrap}
+  .row{display:flex;align-items:center;gap:8px;min-width:0}
+  .row+.row{margin-top:6px}
+  .grow{flex:1 1 auto;min-width:0}
+  .lab{width:86px;flex:none;font-size:11.5px;color:#2b2f36}
+  .lab.sm{width:auto;flex:none}
+  .inp{
+    height:28px;border:1px solid #c9c7bf;border-radius:4px;background:#fff;
+    display:flex;align-items:center;padding:0 7px;font-size:11.5px;color:#1f2328;
+    overflow:hidden;white-space:nowrap;min-width:0;
+  }
+  .inp.grow{flex:1 1 auto}
+  .inp>span.ellip{flex:1 1 auto;min-width:0}
+  .inp.port{width:72px;flex:none}
+  .inp.token{width:118px;flex:none}
+  .inp.token-wide{width:198px;flex:none}
+  .hint{font-size:10.5px;color:var(--win-sub);white-space:nowrap;overflow:hidden;min-width:0}
+  .hint.wrap{white-space:normal;line-height:1.45}
+  .ellip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .btn{
+    height:30px;padding:0 12px;border:1px solid #c9c7bf;border-radius:4px;background:#f1efe8;
+    color:#2c2c2a;font:inherit;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;
+    justify-content:center;white-space:nowrap;flex:none;transition:.12s;
+  }
+  .btn:hover{background:#e7e5dc}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.primary:hover{background:var(--accent-dark)}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .btn.tiny{height:26px;padding:0 9px;font-size:11px}
+  .chk{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:#2c2c2a;cursor:pointer;flex:none}
+  .box{width:13px;height:13px;border:1px solid #9a988f;border-radius:2px;background:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:9px;color:#fff}
+  .box.checked{background:var(--accent);border-color:var(--accent)}
+  .box.checked::after{content:'✓'}
+
+  .statusdot{width:18px;height:18px;border-radius:50%;flex:none;box-shadow:inset 0 0 0 1px rgba(0,0,0,.08)}
+  .status-title{font-size:17px;font-weight:700;line-height:1.2}
+  .status-sub{font-size:10.5px;color:var(--win-sub);margin-top:2px}
+
+  .kv3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px 14px}
+  .kv{min-width:0}
+  .kv .k{font-size:10.5px;color:var(--win-sub)}
+  .kv .v{font-size:11.5px;margin-top:1px;min-width:0}
+
+  .logcard{flex:1 1 auto;display:flex;flex-direction:column;min-height:118px}
+  .log{
+    flex:1 1 auto;background:#17191F;border-radius:4px;padding:7px 9px;overflow:hidden;
+    font-family:Consolas,'Cascadia Mono',monospace;font-size:10.5px;line-height:1.55;color:#D7DBE3;
+    min-height:64px;
+  }
+  .log div{white-space:nowrap;overflow:hidden}
+  .log .g{color:#8fd6bd}.log .y{color:#e5c07b}.log .r{color:#f09595}.log .d{color:#8B93A3}
+  .hscroll{height:10px;border-radius:2px;background:#2a2d36;margin-top:4px;position:relative;flex:none}
+  .hscroll span{position:absolute;left:0;top:1px;height:8px;width:58%;border-radius:2px;background:#5b606e}
+  .nohscroll{height:10px;margin-top:4px;border-top:1px dashed rgba(251,113,133,.45);font-size:9px;color:var(--rose);line-height:10px;letter-spacing:.02em}
+  .winfoot{font-size:10px;color:var(--win-sub);padding:0 1px;white-space:nowrap;overflow:hidden;flex:none}
+
+  /* ---------- annotation ---------- */
+  .flag{outline:1px dashed rgba(239,68,68,.75);outline-offset:2px;border-radius:3px;background:rgba(239,68,68,.05)}
+  .pin{
+    display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:50%;
+    background:#e23b3b;color:#fff;font-size:10px;font-weight:700;flex:none;font-family:'Inter',system-ui,sans-serif;
+    box-shadow:0 0 0 2px rgba(226,59,59,.18);line-height:1;
+  }
+  .pin.right{margin-left:auto}
+
+  /* ---------- side panel ---------- */
+  .side{display:flex;flex-direction:column;gap:1rem;position:sticky;top:1.2rem}
+  @media(max-width:1180px){.side{position:static}}
+  .side-card{background:var(--panel);border:1px solid var(--line);border-radius:.9rem;padding:1.05rem 1.1rem}
+  .side-card h2{font-size:.92rem;display:flex;align-items:center;gap:.5rem;margin-bottom:.7rem}
+  .side-card h2 .bar{width:4px;height:16px;border-radius:2px;background:var(--cyan)}
+  .side-card.conclusion{border-color:rgba(34,211,238,.35);background:linear-gradient(180deg,rgba(8,51,68,.5),rgba(13,21,36,.7))}
+  .side-card.conclusion h2 .bar{background:var(--amber)}
+  .side-card p{font-size:.78rem;color:#cbd5e1;line-height:1.7}
+  .side-card p b{color:var(--cyan)}
+  .side-list{list-style:none;display:flex;flex-direction:column;gap:.65rem}
+  .side-list li{display:grid;grid-template-columns:20px 1fr;gap:.55rem;font-size:.76rem;color:#cbd5e1;line-height:1.55}
+  .num{width:20px;height:20px;border-radius:50%;background:#e23b3b;color:#fff;display:flex;align-items:center;justify-content:center;font-size:.66rem;font-weight:700}
+  .side-list.good .num{background:var(--emerald);color:#04121a}
+  .side-list code{color:var(--amber);font-size:.94em}
+  .side-note{font-size:.7rem;color:var(--dim);border-top:1px dashed var(--line);padding-top:.7rem;margin-top:.2rem}
+
+  /* ---------- doc sections ---------- */
+  .doc{margin-top:2.4rem;display:flex;flex-direction:column;gap:2.1rem}
+  .sec-title{display:flex;align-items:center;gap:.6rem;font-size:1.1rem;font-weight:700;margin-bottom:.9rem;flex-wrap:wrap}
+  .sec-title .bar{width:5px;height:20px;border-radius:3px;background:var(--cyan);flex:none}
+  .sec-title .bar.em{background:var(--emerald)} .sec-title .bar.am{background:var(--amber)} .sec-title .bar.vi{background:var(--violet)}
+  .sec-title small{font-weight:400;color:var(--dim);font-size:.74rem}
+  .lead{color:var(--sub);font-size:.82rem;margin-bottom:.85rem;max-width:1120px}
+  .lead b{color:var(--txt)}
+  .cols3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.85rem}
+  @media(max-width:960px){.cols3{grid-template-columns:1fr}}
+  .mini{background:var(--panel);border:1px solid var(--line);border-radius:.8rem;padding:1rem 1.05rem}
+  .mini h3{font-size:.86rem;margin-bottom:.5rem;display:flex;align-items:center;gap:.45rem}
+  .mini h3 .dot{width:8px;height:8px;border-radius:50%;flex:none}
+  .mini p,.mini li{font-size:.76rem;color:var(--sub);line-height:1.65}
+  .mini ul{list-style:none;margin-top:.15rem}
+  .mini li{padding-left:.85rem;position:relative;margin-bottom:.35rem}
+  .mini li::before{content:'▸';position:absolute;left:0;color:var(--dim)}
+  .mini code{color:var(--amber);font-size:.94em}
+  .mini.warn{border-color:rgba(251,191,36,.35);background:rgba(120,53,15,.13)}
+  .mini.good{border-color:rgba(52,211,153,.3);background:rgba(6,78,59,.16)}
+  .mini.bad{border-color:rgba(251,113,133,.35);background:rgba(136,19,55,.16)}
+
+  .flow{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:.55rem;margin-top:1rem}
+  @media(max-width:1100px){.flow{grid-template-columns:repeat(3,1fr)}}
+  @media(max-width:680px){.flow{grid-template-columns:1fr 1fr}}
+  .step{background:var(--panel);border:1px solid var(--line);border-radius:.7rem;padding:.75rem .8rem;position:relative}
+  .step .no{font-size:.64rem;color:var(--cyan);font-weight:700;letter-spacing:.08em}
+  .step b{display:block;font-size:.77rem;margin:.28rem 0 .2rem;color:var(--txt)}
+  .step span{font-size:.7rem;color:var(--dim);line-height:1.5;display:block}
+  .step::after{content:'›';position:absolute;right:-9px;top:50%;transform:translateY(-50%);color:var(--dim);font-size:1.1rem}
+  .step:last-child::after{display:none}
+  @media(max-width:1100px){.step::after{display:none}}
+
+  table{width:100%;border-collapse:collapse;font-size:.75rem}
+  th,td{border:1px solid var(--line);padding:.55rem .6rem;text-align:left;vertical-align:top}
+  th{background:rgba(30,41,59,.62);color:var(--sub);font-weight:600;white-space:nowrap}
+  td{color:#cbd5e1}
+  td code{color:var(--amber);font-size:.94em}
+  tr:nth-child(even) td{background:rgba(15,23,42,.32)}
+  .tbl-wrap{overflow-x:auto;border-radius:.6rem}
+
+  .note{margin-top:1rem;background:rgba(251,191,36,.07);border:1px solid rgba(251,191,36,.32);border-left:4px solid var(--amber);border-radius:.7rem;padding:.8rem 1rem;font-size:.76rem;color:#cbd5e1;line-height:1.7}
+  .note b{color:var(--amber)}
+  .footer{text-align:center;color:var(--dim);font-size:.72rem;margin-top:2.6rem;line-height:1.9}
+
+  /* ---------- modal ---------- */
+  .overlay{position:fixed;inset:0;background:rgba(2,6,23,.72);backdrop-filter:blur(3px);z-index:50;display:flex;align-items:center;justify-content:center;padding:1rem}
+  .dialog{
+    width:380px;background:#f7f7f5;border:1px solid #b9b7ae;border-radius:8px;color:#1f2328;
+    box-shadow:0 30px 80px rgba(0,0,0,.55);font-family:'Microsoft YaHei UI','PingFang SC','Segoe UI',sans-serif;
+    overflow:hidden;
+  }
+  .dialog .dtitle{height:34px;background:linear-gradient(#fdfdfd,#efefef);border-bottom:1px solid #d8d8d8;display:flex;align-items:center;padding:0 10px;font-size:11px;gap:8px}
+  .dialog .dtitle .x{margin-left:auto;color:#666;cursor:pointer;width:26px;height:26px;display:flex;align-items:center;justify-content:center;border-radius:3px}
+  .dialog .dtitle .x:hover{background:#e6e6e6}
+  .dialog .dbody{padding:16px 18px 14px}
+  .dialog h3{font-size:15px;margin-bottom:4px}
+  .dialog .desc{font-size:11px;color:#6b7280;line-height:1.6;margin-bottom:14px}
+  .code-row{display:flex;justify-content:center;margin:4px 0 8px}
+  .code-inp{
+    width:190px;height:50px;border:1px solid #b9b7ae;border-radius:5px;background:#fff;
+    font-family:Consolas,monospace;font-size:23px;letter-spacing:6px;text-align:center;color:#1f2328;
+    outline:none;padding-left:6px;
+  }
+  .code-inp:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(24,95,165,.14)}
+  .code-hint{text-align:center;font-size:10.5px;color:#6b7280;margin-bottom:6px}
+  .form-error{min-height:16px;font-size:11px;color:#b3261e;line-height:1.5;margin:4px 0 2px}
+  .dactions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
+  .dialog .btn{font-family:inherit}
+  .dialog.small{width:340px}
+  .toast{
+    position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:60;
+    background:#0f766e;color:#fff;font-size:.8rem;padding:.65rem 1.1rem;border-radius:999px;
+    box-shadow:0 12px 30px rgba(0,0,0,.45);display:flex;align-items:center;gap:.5rem;
+  }
+  .toast .ok{width:16px;height:16px;border-radius:50%;background:rgba(255,255,255,.2);display:flex;align-items:center;justify-content:center;font-size:10px}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="top">
+    <div class="brand">
+      <span class="pulse"></span>
+      <div>
+        <h1>PerfBox 采集端 · 界面优化方案</h1>
+        <div class="sub"><code>agent/gui.py</code>（tkinter） · 依据《PerfBox V1 工位会话需求说明》V1.4 · 2026-12-14 · 只给方案，不改代码</div>
+      </div>
+    </div>
+    <div class="seg" role="tablist" aria-label="视图切换">
+      <button id="tab-now" class="active" role="tab" aria-selected="true">现状 · 问题定位</button>
+      <button id="tab-next" role="tab" aria-selected="false">优化后 · 建议方案</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <section class="stage">
+
+      <!-- ================= 现状 ================= -->
+      <div class="win-wrap" id="view-now">
+        <div class="win">
+          <div class="titlebar">
+            <span class="appicon"></span><span>PerfBox 执行端 · Android 性能采集</span>
+            <span class="winctl"><span>—</span><span>□</span><span>×</span></span>
+          </div>
+          <div class="winbody">
+            <div class="apphead">
+              <div>
+                <div class="title">PerfBox 执行端</div>
+                <div class="tagline">Android 性能采集 · 数据回传到本机 Server 的看板</div>
+              </div>
+              <div class="ver">v270a683 · 与服务端一致</div>
+            </div>
+
+            <fieldset class="card">
+              <legend>运行状态</legend>
+              <div class="row">
+                <span class="statusdot" style="background:#B4B2A9"></span>
+                <div class="grow">
+                  <div class="status-title">未启动</div>
+                  <div class="status-sub">填好服务端地址后点「启动采集」；本机 IP 192.168.1.20</div>
+                </div>
+                <button class="btn primary" style="height:32px">启动采集</button>
+                <button class="btn" style="height:29px" disabled>停止</button>
+                <span class="pin">7</span>
+              </div>
+            </fieldset>
+
+            <fieldset class="card">
+              <legend>服务端配置（在 Server 那台电脑上双击 server\start.bat）</legend>
+              <div class="row">
+                <span class="lab">服务端地址</span>
+                <span class="inp grow">192.168.1.20</span>
+                <span class="lab sm">端口</span>
+                <span class="inp port">8765</span>
+                <span class="lab sm">Token</span>
+                <span class="inp token ellip">65a497ca9073…</span>
+                <span class="pin">2</span>
+              </div>
+              <div class="row">
+                <span class="hint ellip grow flag">可整段粘贴 ws://192.168.1.20:8765/ws?role=agent&amp;token=perfbox，回车自动拆成上面三项</span>
+                <span class="pin">1</span>
+              </div>
+              <div class="row">
+                <span class="lab">被测设备</span>
+                <span class="inp grow">192.168.20.91:5555</span>
+                <span class="hint ellip" style="max-width:300px">留空 = 自动选 adb 第一台；WiFi 盒子填 192.168.20.91:5555</span>
+              </div>
+              <div class="row">
+                <label class="chk"><span class="box"></span>模拟设备（无真机也能验证链路）</label>
+                <span class="grow"></span>
+                <button class="btn">测试连接</button>
+                <button class="btn">保存配置</button>
+                <button class="btn">打开看板</button>
+              </div>
+              <div class="row">
+                <span class="hint ellip grow flag" style="color:#0F6E56">连接正常：✓ TCP 192.168.1.20:8765 可达；✓ HTTP 健康检查；✓ WebSocket 与 token 校验</span>
+                <span class="pin">3</span>
+              </div>
+            </fieldset>
+
+            <fieldset class="card">
+              <legend>实时信息</legend>
+              <div class="kv3">
+                <div class="kv"><div class="k">设备</div><div class="v ellip">R58M12ABCD</div></div>
+                <div class="kv"><div class="k">应用</div><div class="v ellip flag">王者荣耀（com.tencent.tmgp.sgame）</div></div>
+                <div class="kv"><div class="k">帧源</div><div class="v ellip">SurfaceFlinger</div></div>
+                <div class="kv"><div class="k">已确认</div><div class="v">1,284</div></div>
+                <div class="kv"><div class="k">待补传</div><div class="v">0</div></div>
+                <div class="kv"><div class="k">会话</div><div class="v">S-7712</div></div>
+              </div>
+              <div class="row" style="margin-top:7px">
+                <span class="hint ellip grow flag">本地数据 320 MB · 磁盘剩余 45.2 GB · 已过预警线：请导出后手动删除 spool_*.jsonl / errors_raw.log / agent.log</span>
+                <span class="pin">4</span>
+                <button class="btn">打开数据目录</button>
+              </div>
+            </fieldset>
+
+            <fieldset class="card logcard">
+              <legend>采集日志</legend>
+              <div class="row">
+                <button class="btn tiny">清空</button>
+                <label class="chk"><span class="box checked"></span>自动滚动</label>
+                <span class="grow"></span>
+                <span class="hint">同步写入 agent.log（不自动覆盖删除）</span>
+              </div>
+              <div class="log" style="margin-top:6px">
+                <div class="d">13:05:12  [sys] 启动：agent.py --config config.json --server ws://192.168.1.20:8765/ws?role=agent&amp;token=perfbox</div>
+                <div class="g">13:05:14  [adb] device=R58M12ABCD state=device</div>
+                <div class="g">13:05:15  [fg] package -&gt; com.tencent.tmgp.sgame</div>
+                <div class="y">13:05:16  [label] com.tencent.tmgp.sgame -&gt; 王者荣耀</div>
+                <div class="g">13:05:18  [net] connected to server ws://192.168.1.20:8765/ws?role=agent&amp;token=perfbox</div>
+                <div class="d">13:05:20  [stat] sent=1284 acked=1284 pending=0 frame=SurfaceFlinger</div>
+                <div class="r flag" style="outline-offset:1px">13:05:22  [net] retry websocket handshake failed: timed out after 5000ms, target 192.168.1.20:8765</div>
+              </div>
+              <div class="nohscroll">wrap="none" 但没有横向滚动条：上面两行长内容右侧看不到 <span class="pin" style="width:15px;height:15px;font-size:9px">5</span></div>
+            </fieldset>
+
+            <div class="winfoot ellip">本机 192.168.1.20 · agent_id PC-TEST-07 · 配置 config.json <span class="pin" style="width:15px;height:15px;font-size:9px">6</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= 优化后 ================= -->
+      <div class="win-wrap hidden" id="view-next">
+        <div class="win" style="height:806px">
+          <div class="titlebar">
+            <span class="appicon"></span><span>PerfBox 执行端 · Android 性能采集</span>
+            <span class="winctl"><span>—</span><span>□</span><span>×</span></span>
+          </div>
+          <div class="winbody">
+            <div class="apphead">
+              <div>
+                <div class="title">PerfBox 执行端</div>
+                <div class="tagline">Android 性能采集 · 数据回传到本机 Server 的看板</div>
+              </div>
+              <div class="ver">v270a683 · 与服务端一致</div>
+            </div>
+
+            <fieldset class="card">
+              <legend>运行状态</legend>
+              <div class="row">
+                <span class="statusdot" style="background:#B4B2A9"></span>
+                <div class="grow">
+                  <div class="status-title">未启动</div>
+                  <div class="status-sub">填好服务端地址后点「启动采集」；本机 IP 192.168.1.20</div>
+                </div>
+                <button class="btn primary">启动采集</button>
+                <button class="btn" disabled>停止</button>
+              </div>
+            </fieldset>
+
+            <fieldset class="card" id="bind-card">
+              <legend>采集端绑定</legend>
+              <div class="row">
+                <span class="statusdot" id="bind-dot" style="width:12px;height:12px;background:#E0B44E"></span>
+                <span id="bind-state" style="font-size:12px;font-weight:700;white-space:nowrap">未绑定</span>
+                <span class="hint ellip" id="bind-hint">采集数据无法归属到人；请让使用人在执行端生成 6 位码</span>
+                <span class="grow"></span>
+                <button class="btn primary" id="btn-bind">输入绑定码</button>
+                <button class="btn" id="btn-unbind" disabled>解绑</button>
+              </div>
+            </fieldset>
+
+            <fieldset class="card">
+              <legend>服务端配置</legend>
+              <div class="row">
+                <span class="lab">服务端地址</span>
+                <span class="inp grow">192.168.1.20</span>
+              </div>
+              <div class="row">
+                <span class="lab">端口</span>
+                <span class="inp port" style="width:88px">8765</span>
+                <span class="lab sm">Token</span>
+                <span class="inp token-wide"><span class="ellip">65a497ca907364066c64e62b34efe148…</span></span>
+                <span class="grow"></span>
+              </div>
+              <div class="row">
+                <span class="lab">被测设备</span>
+                <span class="inp grow">192.168.20.91:5555</span>
+              </div>
+              <div class="row">
+                <span class="hint wrap">留空 = 自动选 adb 第一台；Wi-Fi 盒子填 192.168.20.91:5555。可整段粘贴 ws://…，回车自动拆成 IP / 端口 / Token。</span>
+              </div>
+              <div class="row">
+                <label class="chk"><span class="box"></span>模拟设备（无真机也能验证链路）</label>
+                <span class="grow"></span>
+                <button class="btn">测试连接</button>
+                <button class="btn">保存配置</button>
+                <button class="btn">打开看板</button>
+              </div>
+              <div class="row">
+                <span class="hint" id="test-status" style="color:#0F6E56">连接正常（3/3）· 详情见日志</span>
+              </div>
+            </fieldset>
+
+            <fieldset class="card">
+              <legend>实时信息</legend>
+              <div class="kv3">
+                <div class="kv"><div class="k">设备</div><div class="v ellip" title="R58M12ABCD">R58M12ABCD</div></div>
+                <div class="kv"><div class="k">应用</div><div class="v ellip" title="王者荣耀（com.tencent.tmgp.sgame）">王者荣耀（com.tencent.tmgp.sgame）</div></div>
+                <div class="kv"><div class="k">帧源</div><div class="v ellip" title="SurfaceFlinger">SurfaceFlinger</div></div>
+                <div class="kv"><div class="k">已确认</div><div class="v">1,284</div></div>
+                <div class="kv"><div class="k">待补传</div><div class="v">0</div></div>
+                <div class="kv"><div class="k">会话</div><div class="v">S-7712</div></div>
+              </div>
+              <div class="row" style="margin-top:7px">
+                <span class="hint wrap grow">本地数据 320 MB · 磁盘剩余 45.2 GB。已过预警线：请导出后手动删除 spool_*.jsonl / errors_raw.log / agent.log。</span>
+                <button class="btn" style="align-self:flex-start">打开数据目录</button>
+              </div>
+            </fieldset>
+
+            <fieldset class="card logcard">
+              <legend>采集日志</legend>
+              <div class="row">
+                <button class="btn tiny">清空</button>
+                <label class="chk"><span class="box checked"></span>自动滚动</label>
+                <span class="grow"></span>
+                <span class="hint">同步写入 agent.log（不自动覆盖删除）</span>
+              </div>
+              <div class="log" id="next-log" style="margin-top:6px">
+                <div class="d">13:05:12  [sys] 启动：agent.py --config config.json --server ws://192.168.1.20:8765/ws?role=agent&amp;token=perfbox</div>
+                <div class="g">13:05:14  [adb] device=R58M12ABCD state=device</div>
+                <div class="g">13:05:15  [fg] package -&gt; com.tencent.tmgp.sgame</div>
+                <div class="y">13:05:16  [label] com.tencent.tmgp.sgame -&gt; 王者荣耀</div>
+                <div class="g">13:05:18  [net] connected to server ws://192.168.1.20:8765/ws?role=agent&amp;token=perfbox</div>
+                <div class="d">13:05:20  [stat] sent=1284 acked=1284 pending=0 frame=SurfaceFlinger</div>
+              </div>
+              <div class="hscroll" title="横向滚动条"><span></span></div>
+            </fieldset>
+
+            <div class="winfoot ellip">本机 192.168.1.20 · agent_id PC-TEST-07 · config.json</div>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <aside class="side">
+      <div class="side-card">
+        <h2><span class="bar"></span><span id="side-title">现状：7 个具体问题</span></h2>
+        <ol class="side-list" id="side-now">
+          <li><span class="num">1</span><span>长提示只有一行、没有 <code>wraplength</code>。125% 或 150% 缩放下超出卡片宽度，直接被右边缘裁掉（L342-344、L352）。</span></li>
+          <li><span class="num">2</span><span>一行塞 3 个字段，宽度规则不统一：地址随列拉伸，端口 7 字符、Token 12 字符。再塞一个绑定码框，就是第四档宽度（L329-353）。</span></li>
+          <li><span class="num">3</span><span>测试结果三项拼成一行，失败项和原因经常只看得到前半截；其实完整内容已经写进日志（L369-370）。</span></li>
+          <li><span class="num">4</span><span>实时信息的值不省略，长应用名会把列撑宽或被裁；本地数据+预警文案一行写不完（L377-390）。</span></li>
+          <li><span class="num">5</span><span>日志 <code>wrap="none"</code> 却没横向滚动条，长 URL / 命令右侧永远看不到（L412-418）。</span></li>
+          <li><span class="num">6</span><span>底栏三段信息挤一行；窗口宽度又固定往 860 收，没有省略或换行策略（L265-272、L428-431）。</span></li>
+          <li><span class="num">7</span><span>主按钮用 <code>tk.Button</code>、次按钮用 <code>ttk.Button</code>，高度、字号、圆角天然不一致（L311-320 vs L362-367）。</span></li>
+        </ol>
+        <ol class="side-list good hidden" id="side-next">
+          <li><span class="num">1</span><span>绑定码不删，改成「一行状态 + 一个按钮」，输码进弹窗；主界面不再常驻输入框。</span></li>
+          <li><span class="num">2</span><span>地址、设备各占一整行、同宽；端口固定 88px、Token 固定 198px，全部统一 <code>ttk.Entry</code>。</span></li>
+          <li><span class="num">3</span><span>标签列固定 86px，控件从同一 x 轴开始；行高 28px，行距 6–8px。</span></li>
+          <li><span class="num">4</span><span>长提示统一换行；测试结果只留「连接正常（3/3）」，细节进日志。</span></li>
+          <li><span class="num">5</span><span>实时信息值超长用省略号 + 悬停看全；本地数据行允许换行。</span></li>
+          <li><span class="num">6</span><span>日志保留 nowrap，补横向滚动条；底栏缩短到一屏放得下。</span></li>
+        </ol>
+        <div class="side-note">红框/红点是问题位置，数字与左侧列表一一对应。窗口按 860×800 还原，和当前 <code>root.geometry</code> 同尺寸。</div>
+      </div>
+
+      <div class="side-card conclusion">
+        <h2><span class="bar"></span>一句话结论</h2>
+        <p><b>绑定码不能去掉。</b>V1.4 里采集端就是靠它认人：没有码，会话只能停在 <b>UNVERIFIED</b>，采集数据挂不到人，看板会一直显示「采集端未绑定」。<br><br>但可以从主界面<b>挪进弹窗</b>：主界面只回答「在采吗、绑给谁」，输码这种低频动作放弹窗，既满足需求，也顺手解决输入框宽度不统一。</p>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ================= 方案正文 ================= -->
+  <div class="doc">
+
+    <section>
+      <div class="sec-title"><span class="bar em"></span>1. 绑定码：去还是留<span class="bar" style="display:none"></span><small>结论：留，但从常驻输入框改成「状态 + 弹窗」</small></div>
+      <div class="cols3">
+        <div class="mini bad">
+          <h3><span class="dot" style="background:var(--rose)"></span>不能删的原因</h3>
+          <ul>
+            <li>V1.4 1.1 与 1.2 第 3 条：采集端通过一次性绑定码挂到当前账号。</li>
+            <li>6.2 流程：执行端出码 → 采集端输码 → 服务端校验并绑定；删掉没有第二条路径。</li>
+            <li>没有绑定，会话停在 <code>UNVERIFIED</code>；4.1 的 <code>agent_device_id</code> 为空，数据无法归属到人。</li>
+            <li>9.3 看板会一直标「采集端未绑定」，值班的人分不清是谁在采。</li>
+            <li>3.4 的「设备自动认领」明确放到 V2，V1 不做。</li>
+          </ul>
+        </div>
+        <div class="mini good">
+          <h3><span class="dot" style="background:var(--emerald)"></span>建议的形态</h3>
+          <ul>
+            <li>主界面加一张紧凑的「采集端绑定」卡片，只显示状态和按钮。</li>
+            <li>未绑定：黄点 +「未绑定 · 采集数据无法归属」+「输入绑定码」。</li>
+            <li>已绑定：绿点 +「已绑定 张三 · W-01 · S-7712」+「解绑」。</li>
+            <li>会话结束：红/黄提示「会话已结束，数据不再上传」，允许重新绑。</li>
+            <li>换人：必须先解绑，再重新输码，和 6.2 第 5 条一致。</li>
+          </ul>
+        </div>
+        <div class="mini">
+          <h3><span class="dot" style="background:var(--cyan)"></span>为什么放弹窗</h3>
+          <ul>
+            <li>换人才用一次，不是每次启动都输；常驻输入框占首屏、还制造第四种宽度。</li>
+            <li>输码需要专注：弹窗能把字号放大、错误文案放正下方、不误触其他配置。</li>
+            <li>主界面第一屏应该回答「在采吗、绑给谁」，而不是「去哪输码」。</li>
+            <li>绑定码只有 6 位数字，弹窗 380px 宽足够，不需要占一整行。</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="flow">
+        <div class="step"><div class="no">STEP 1</div><b>执行端生成码</b><span>登录后生成 6 位码，10 分钟有效，一码一次。</span></div>
+        <div class="step"><div class="no">STEP 2</div><b>采集端点按钮</b><span>卡片显示未绑定，点「输入绑定码」。</span></div>
+        <div class="step"><div class="no">STEP 3</div><b>弹窗输码</b><span>只收数字、最多 6 位；Enter 提交，Esc 取消；<b>不自动提交</b>，避免打错消耗限流次数。</span></div>
+        <div class="step"><div class="no">STEP 4</div><b>成功</b><span>弹窗关闭，卡片变绿并显示姓名/工位/会话，日志记一行。</span></div>
+        <div class="step"><div class="no">STEP 5</div><b>失败</b><span>弹窗不关，原地红字提示；按 9.2 文案。</span></div>
+        <div class="step"><div class="no">STEP 6</div><b>换人</b><span>解绑二次确认 → 回到未绑定 → 重新输码。</span></div>
+      </div>
+
+      <div class="tbl-wrap" style="margin-top:1rem">
+        <table>
+          <thead><tr><th style="width:110px">状态</th><th style="width:290px">卡片显示</th><th style="width:200px">按钮</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td>未绑定</td><td>黄点 ·「未绑定 · 采集数据无法归属到人」</td><td>「输入绑定码」可用，「解绑」禁用</td><td>服务端地址为空时按钮禁用，并提示「先填写服务端地址」。</td></tr>
+            <tr><td>绑定中</td><td>黄点 ·「绑定中…」</td><td>两个按钮都禁用</td><td>防重复提交；成功或失败后恢复。</td></tr>
+            <tr><td>已绑定</td><td>绿点 ·「已绑定 张三 · W-01 · S-7712」</td><td>隐藏「输入绑定码」，「解绑」可用</td><td>换人必须先解绑，再重新输码。</td></tr>
+            <tr><td>会话已结束</td><td>红/黄点 ·「会话已结束，数据不再上传」</td><td>「输入绑定码」可用</td><td>让使用人在执行端重新生成码后重绑。</td></tr>
+            <tr><td>服务端不可达</td><td>灰点 · 保留当前状态，不假装成功</td><td>按钮恢复可用</td><td>错误写在弹窗里：「连不上服务端，请先测试连接」。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="note" style="margin-top:1rem">
+        <b>一个实现边界（交给开发定）：</b>现在 <code>gui.py</code> 的定位是「只启动 agent 子进程、只读它的日志」，协议实现都在 <code>agent.py</code>。绑定动作建议继续遵守这个边界——GUI 不直接说 <code>/api/agent/bind</code>，而是把码交给 agent 进程，由 agent 回显 <code>[bind] ...</code> 结果行给 GUI 解析。若开发选择 GUI 直连接口（现在已有 <code>/api/version</code>、<code>/api/health</code> 的先例），也可以，但产品只要求：<b>协议不重复实现、建议绑定不要求先启动采集、失败原因能回到界面</b>。如果实现上必须先启动采集，按钮要给「请先启动采集」的明确提示，不能静默失败。
+      </div>
+    </section>
+
+    <section>
+      <div class="sec-title"><span class="bar"></span>2. 字符截断：具体修法</div>
+      <p class="lead">截断不是「字太大」一个问题，而是<b>长文本没有换行/省略策略</b> + <b>窗口宽度按固定值收</b> 两个原因叠加。按下面 8 处改，100% / 125% / 150% 缩放都不会再裁字。</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th style="width:150px">位置</th><th style="width:250px">现在为什么会被截断</th><th>改成什么样</th><th style="width:190px">验收</th></tr></thead>
+          <tbody>
+            <tr><td>长提示<br><code>L342-344 / L352</code></td><td>整句中文 + 长 URL 单行显示，没有 <code>wraplength</code>；窗口一窄或缩放一开就超出右边缘。</td><td>拆成两句短文案，给 <code>ttk.Label</code> 设 <code>wraplength</code>（随卡片宽度，约 520–700px），或收进输入框右侧的问号提示。卡片标题只保留「服务端配置」。</td><td>820 宽、125% 下提示完整可见，不出现半句。</td></tr>
+            <tr><td>测试结果<br><code>L369-370</code></td><td>三项结果拼成一行，失败项和原因容易被裁；信息本身已经写进日志。</td><td>界面只显示摘要：「连接正常（3/3）」或「失败：WebSocket 与 token 校验」；完整结果保留在日志，不再塞进 <code>lbl_test</code>。</td><td>失败时一眼看到哪一项失败，点日志能看详情。</td></tr>
+            <tr><td>实时信息值<br><code>L377-385</code></td><td>应用名 = 中文名 + 包名，长度不可控；值标签不省略，会把列撑宽或被裁。</td><td>值标签单行 + 省略号（设备 22 字符、应用 26 字符、帧源 12 字符、会话 14 字符）；完整值放 <code>title</code>/tooltip，同时写日志。</td><td>三列宽度稳定，长应用名不推挤其他列。</td></tr>
+            <tr><td>本地数据行<br><code>L389-390</code></td><td>「占用 + 磁盘 + 预警 + 文件名」一句到底，超宽后半句消失。</td><td>允许换行（<code>wraplength</code>），或拆两行：第一行容量，第二行橙色预警。</td><td>预警文案完整可读，橙色不被裁。</td></tr>
+            <tr><td>采集日志<br><code>L412-418</code></td><td><code>wrap="none"</code> 但没有横向滚动条，长 URL / 命令行右侧看不到。</td><td>保留 <code>wrap="none"</code>，补 <code>ttk.Scrollbar(orient="horizontal")</code>，和日志框联动；日志高度保持至少 6–8 行。</td><td>长行可以横向拖到底，URL 参数能看到。</td></tr>
+            <tr><td>卡片标题<br><code>L322-324</code></td><td>LabelFrame 的标题不走换行，长标题在窄窗口会被裁。</td><td>标题缩短为「服务端配置」；「在 Server 那台电脑上双击 server\start.bat」移到正文提示或 tooltip。</td><td>最窄 820 宽标题完整。</td></tr>
+            <tr><td>底栏<br><code>L428-431</code></td><td>本机 IP + agent_id + 配置文件名一行塞满，窗口一窄就裁。</td><td>缩短为「本机 IP · agent_id · config.json」；agent_id 超过 16 字符时中间省略。</td><td>800 宽完整，不出现半个文件名。</td></tr>
+            <tr><td>窗口尺寸<br><code>L265-272</code></td><td>宽度固定往 860 收，不参考内容需要的 <code>reqwidth</code>；高度在小屏被压到 640，日志行会被挤没。</td><td>宽度取 <code>max(860, reqwidth)</code> 且不超过屏幕；默认 900×820，最小 820×700；小屏把「服务端配置」做成可折叠摘要。</td><td>1366×768 / 1920×1080 都不裁，日志至少 6 行。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="note"><b>省略策略怎么选：</b>动态值（设备、应用、会话）用<b>省略号 + 悬停看全</b>，保证三列不跳动；说明性文案（提示、预警）用<b>换行</b>，不省略；日志用<b>横向滚动</b>，因为 URL / 命令截断等于丢信息。</div>
+    </section>
+
+    <section>
+      <div class="sec-title"><span class="bar am"></span>3. 输入框大小不一致：统一规格</div>
+      <p class="lead">根因是同一张卡片里混了两种定宽方式：地址/设备靠 <code>grid</code> 拉伸，端口/Token 靠「字符数」定宽；再混用 <code>tk.Button</code> 和 <code>ttk.Button</code>，高度和字号也会差 1–2px。统一成一套规格即可。</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th style="width:130px">控件</th><th style="width:180px">宽度</th><th>规则</th></tr></thead>
+          <tbody>
+            <tr><td>服务端地址</td><td>整行拉伸，最小 400px</td><td>独占一行，<code>sticky="ew"</code>，控件列 <code>weight=1</code>。</td></tr>
+            <tr><td>被测设备</td><td>整行拉伸，与地址同宽</td><td>独占一行；不再和长提示挤在同一行。</td></tr>
+            <tr><td>端口</td><td>固定 88px（约 6 位数字）</td><td>不要用 <code>width=7</code> 字符；用列 <code>minsize</code> 或固定像素容器。</td></tr>
+            <tr><td>Token</td><td>固定 198px（32 位哈希）</td><td>超出用省略号；完整值可复制，不要靠加宽窗口硬塞。</td></tr>
+            <tr><td>绑定码</td><td>弹窗内 190×50px</td><td>字号 18–20，居中，只收 0-9，最多 6 位；单行 Entry 即可，不强求 6 个格子。</td></tr>
+            <tr><td>标签列</td><td>固定 86px</td><td>所有行从同一 x 轴开始；标签左对齐，右侧留 8px。</td></tr>
+            <tr><td>行高 / 行距</td><td>28px / 6–8px</td><td>所有 <code>ttk.Entry</code> 同一 <code>style</code>，不混 <code>tk.Entry</code>。</td></tr>
+            <tr><td>按钮</td><td>高 30px，同圆角</td><td>统一 <code>ttk.Button</code>（或统一自绘 style）；主按钮蓝底白字，次按钮白底灰边，同一组等宽。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="cols3" style="margin-top:1rem">
+        <div class="mini bad"><h3><span class="dot" style="background:var(--rose)"></span>不要这样做</h3><ul><li>用 <code>width=7</code> / <code>width=12</code> 这种字符数去对齐不同字体。</li><li>把绑定码框、端口框、Token 框塞进地址同一行。</li><li>同一屏混用 <code>tk.Button</code> 和 <code>ttk.Button</code>。</li></ul></div>
+        <div class="mini good"><h3><span class="dot" style="background:var(--emerald)"></span>推荐做法</h3><ul><li>「主字段整行、短字段固定像素档」两档就够。</li><li>标签列 86px + 控件列 <code>weight=1</code>，全局一套栅格。</li><li>所有输入框一个 <code>Form.TEntry</code> style，所有按钮一个 <code>Action.TButton</code> style。</li></ul></div>
+        <div class="mini"><h3><span class="dot" style="background:var(--cyan)"></span>绑定码弹窗</h3><ul><li>标题「输入 6 位绑定码」，副标题「在执行端生成绑定码后填到这里，一码一次」。</li><li>大输入框居中，下方固定一行错误提示，不跳动。</li><li>按钮「取消 / 绑定」；绑定中禁用并显示「绑定中…」。</li></ul></div>
+      </div>
+    </section>
+
+    <section>
+      <div class="sec-title"><span class="bar vi"></span>4. 开发改动清单</div>
+      <p class="lead">按 <code>agent/gui.py</code> 现有行号给到控件级改动；绑定相关是新增，其余是布局/尺寸调整。产品不改代码，具体实现方式由开发评估。</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th style="width:120px">位置</th><th style="width:170px">控件</th><th>改成什么样</th></tr></thead>
+          <tbody>
+            <tr><td><code>L298-320</code></td><td>运行状态卡片</td><td><code>lbl_detail</code> 加 <code>wraplength</code>；主/次按钮统一为同一套控件和高度（30–32px）。</td></tr>
+            <tr><td><code>L320</code> 后</td><td>新增「采集端绑定」卡片</td><td>一行状态（黄点/绿点 + 文字 + 姓名·工位·会话）+「输入绑定码」/「解绑」。放在运行状态下面、服务端配置上面。新增方法：打开弹窗、提交、解绑、状态刷新。</td></tr>
+            <tr><td><code>L322-370</code></td><td>服务端配置卡片</td><td>重排栅格：地址整行、端口/Token 单独一行、设备整行；标签列 <code>minsize=86</code>，控件列 <code>weight=1</code>；长提示换行；测试结果只留摘要。</td></tr>
+            <tr><td><code>L372-393</code></td><td>实时信息卡片</td><td>改成 3 个等宽列（<code>uniform</code>），去掉现在的 6 列空列；值单行省略 + tooltip；本地数据行允许换行。</td></tr>
+            <tr><td><code>L395-423</code></td><td>采集日志</td><td>补横向滚动条，保持 <code>wrap="none"</code>；日志高度至少 6–8 行。</td></tr>
+            <tr><td><code>L425-432</code></td><td>底栏</td><td>缩短文案，agent_id 中间省略。</td></tr>
+            <tr><td><code>L246-257</code></td><td>ttk Style</td><td>新增 <code>Form.TEntry</code>、<code>Action.TButton</code>，统一字体/内边距/高度；不要再让每个控件各自带 <code>width</code> 字符。</td></tr>
+            <tr><td><code>L265-272</code></td><td>窗口尺寸</td><td>把 <code>winfo_reqwidth()</code> 纳入宽度计算；默认 900×820，最小 820×700；小屏可折叠服务端配置。</td></tr>
+            <tr><td><code>L749</code></td><td>日志解析</td><td>如果绑定走 agent 进程，新增解析 <code>[bind] state=bound user=张三 station=W-01 session=S-7712</code> 这类回显，刷新卡片；失败也回显错误码。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <div class="sec-title"><span class="bar em"></span>5. 验收清单</div>
+      <div class="cols3">
+        <div class="mini good">
+          <h3><span class="dot" style="background:var(--emerald)"></span>布局</h3>
+          <ul>
+            <li>820 / 900 宽，100% / 125% / 150% 缩放，无任何文字被裁。</li>
+            <li>地址与设备输入框同宽；端口/Token 不随窗口缩放变形。</li>
+            <li>所有输入框同高、同边框；主次按钮同高。</li>
+            <li>日志长行可横向拖到底。</li>
+          </ul>
+        </div>
+        <div class="mini good">
+          <h3><span class="dot" style="background:var(--emerald)"></span>绑定</h3>
+          <ul>
+            <li>未绑定 / 已绑定 / 会话结束 / 失败四种状态文案正确。</li>
+            <li>非 6 位、非数字不能提交；错误码按 9.2 文案原样展示。</li>
+            <li>成功后弹窗关闭，卡片显示「已绑定 姓名 · 工位 · 会话」。</li>
+            <li>换人必须先解绑；重启后仍显示已绑定。</li>
+          </ul>
+        </div>
+        <div class="mini good">
+          <h3><span class="dot" style="background:var(--emerald)"></span>首屏</h3>
+          <ul>
+            <li>不滚动就能同时看到运行状态和绑定状态。</li>
+            <li>主界面没有常驻的绑定码输入框。</li>
+            <li>绑定失败不用翻日志就能看到原因。</li>
+            <li>采集中解绑有二次确认，文案说明数据不再归属。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <div class="note">
+      <b>说明：</b>这台环境是 Linux 且没有装 tkinter，无法直接启动这个 Windows 窗口，所以上面按 <code>860×800</code> 做了 1:1 的静态原型。实际字体（Microsoft YaHei UI）和 DPI 缩放请在 Windows 机器上按第 5 节逐条复核。当前仓库的 <code>agent/gui.py</code> 里还没有绑定码控件，本文的绑定部分以共享目录 V1.4 的 6.2 / 9.2 为准。
+    </div>
+  </div>
+
+  <div class="footer">PerfBox · 采集端界面优化方案 · 只给方案不改代码 · 2026-12-14</div>
+</div>
+
+<!-- ============ 绑定弹窗 ============ -->
+<div class="overlay hidden" id="bind-overlay" role="dialog" aria-modal="true" aria-labelledby="bind-title">
+  <div class="dialog">
+    <div class="dtitle"><span class="appicon" style="width:12px;height:12px"></span><span>PerfBox 执行端</span><span class="x" id="bind-close">×</span></div>
+    <div class="dbody">
+      <h3 id="bind-title">输入 6 位绑定码</h3>
+      <div class="desc">在执行端生成绑定码后填到这里，一码一次。绑定码 10 分钟内有效。</div>
+      <div class="code-row"><input id="code-input" class="code-inp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="······" aria-label="6 位绑定码"></div>
+      <div class="code-hint">只支持数字；输错可重试，连续错误会被限流</div>
+      <div class="form-error" id="bind-error"></div>
+      <div class="dactions">
+        <button class="btn" id="bind-cancel">取消</button>
+        <button class="btn primary" id="bind-submit">绑定</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 解绑确认 ============ -->
+<div class="overlay hidden" id="unbind-overlay" role="dialog" aria-modal="true">
+  <div class="dialog small">
+    <div class="dtitle"><span class="appicon" style="width:12px;height:12px"></span><span>PerfBox 执行端</span><span class="x" id="unbind-close">×</span></div>
+    <div class="dbody">
+      <h3>确定要解绑采集端吗？</h3>
+      <div class="desc">解绑后，本机采集的数据将不再上传；需要重新输入绑定码才能恢复。</div>
+      <div class="dactions">
+        <button class="btn" id="unbind-cancel">取消</button>
+        <button class="btn primary" id="unbind-confirm">确定解绑</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"><span class="ok">✓</span><span id="toast-text"></span></div>
+
+<script>
+(function(){
+  var tabNow = document.getElementById('tab-now');
+  var tabNext = document.getElementById('tab-next');
+  var viewNow = document.getElementById('view-now');
+  var viewNext = document.getElementById('view-next');
+  var sideNow = document.getElementById('side-now');
+  var sideNext = document.getElementById('side-next');
+  var sideTitle = document.getElementById('side-title');
+
+  function setView(next){
+    var isNext = next === 'next';
+    tabNow.classList.toggle('active', !isNext);
+    tabNext.classList.toggle('active', isNext);
+    tabNow.setAttribute('aria-selected', String(!isNext));
+    tabNext.setAttribute('aria-selected', String(isNext));
+    viewNow.classList.toggle('hidden', isNext);
+    viewNext.classList.toggle('hidden', !isNext);
+    sideNow.classList.toggle('hidden', isNext);
+    sideNext.classList.toggle('hidden', !isNext);
+    sideTitle.textContent = isNext ? '优化后：6 个改动点' : '现状：7 个具体问题';
+  }
+  tabNow.addEventListener('click', function(){ setView('now'); });
+  tabNext.addEventListener('click', function(){ setView('next'); });
+  var qp = new URLSearchParams(location.search);
+  if(qp.get('view') === 'next') setView('next');
+
+  var bindOverlay = document.getElementById('bind-overlay');
+  var unbindOverlay = document.getElementById('unbind-overlay');
+  var codeInput = document.getElementById('code-input');
+  var errorBox = document.getElementById('bind-error');
+  var submitBtn = document.getElementById('bind-submit');
+  var bindDot = document.getElementById('bind-dot');
+  var bindState = document.getElementById('bind-state');
+  var bindHint = document.getElementById('bind-hint');
+  var bindBtn = document.getElementById('btn-bind');
+  var unbindBtn = document.getElementById('btn-unbind');
+  var toast = document.getElementById('toast');
+  var toastText = document.getElementById('toast-text');
+  var toastTimer = null;
+
+  function showToast(msg){
+    toastText.textContent = msg;
+    toast.classList.remove('hidden');
+    if(toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function(){ toast.classList.add('hidden'); }, 2600);
+  }
+
+  function openBind(){
+    errorBox.textContent = '';
+    codeInput.value = '';
+    submitBtn.disabled = false;
+    submitBtn.textContent = '绑定';
+    bindOverlay.classList.remove('hidden');
+    setTimeout(function(){ codeInput.focus(); }, 40);
+  }
+  function closeBind(){
+    bindOverlay.classList.add('hidden');
+  }
+  function openUnbind(){
+    unbindOverlay.classList.remove('hidden');
+  }
+  function closeUnbind(){
+    unbindOverlay.classList.add('hidden');
+  }
+
+  codeInput.addEventListener('input', function(){
+    codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, 6);
+    if(errorBox.textContent) errorBox.textContent = '';
+  });
+  codeInput.addEventListener('keydown', function(e){
+    if(e.key === 'Enter'){ e.preventDefault(); doBind(); }
+  });
+
+  function doBind(){
+    var code = codeInput.value;
+    if(code.length !== 6){
+      errorBox.textContent = '请输入 6 位数字绑定码';
+      codeInput.focus();
+      return;
+    }
+    if(code === '000000'){
+      errorBox.textContent = '绑定码已过期，请在执行端重新生成';
+      return;
+    }
+    if(code === '111111'){
+      errorBox.textContent = '该绑定码已被使用';
+      return;
+    }
+    if(code === '222222'){
+      errorBox.textContent = '该采集端当前属于 李四，需先解绑';
+      return;
+    }
+    if(code === '333333'){
+      errorBox.textContent = '会话已结束，数据不再上传';
+      return;
+    }
+    submitBtn.disabled = true;
+    submitBtn.textContent = '绑定中…';
+    errorBox.textContent = '';
+    setTimeout(function(){
+      closeBind();
+      bindDot.style.background = '#1D9E75';
+      bindState.textContent = '已绑定 张三 · W-01 · S-7712';
+      bindHint.textContent = '换人需先解绑，再重新输入绑定码';
+      bindBtn.classList.add('hidden');
+      unbindBtn.disabled = false;
+      var log = document.getElementById('next-log');
+      if(log){
+        var line = document.createElement('div');
+        line.className = 'g';
+        line.textContent = '13:06:02  [bind] state=bound user=张三 station=W-01 session=S-7712';
+        log.appendChild(line);
+      }
+      showToast('已绑定 张三 · W-01 · S-7712');
+    }, 650);
+  }
+
+  function doUnbind(){
+    closeUnbind();
+    bindDot.style.background = '#E0B44E';
+    bindState.textContent = '未绑定';
+    bindHint.textContent = '采集数据无法归属到人；请让使用人在执行端生成 6 位码';
+    bindBtn.classList.remove('hidden');
+    unbindBtn.disabled = true;
+    var log = document.getElementById('next-log');
+    if(log){
+      var line = document.createElement('div');
+      line.className = 'y';
+      line.textContent = '13:08:40  [bind] state=unbound 已解绑，采集数据将不再上传';
+      log.appendChild(line);
+    }
+    showToast('已解绑，采集数据将不再上传');
+  }
+
+  bindBtn.addEventListener('click', openBind);
+  document.getElementById('bind-cancel').addEventListener('click', closeBind);
+  document.getElementById('bind-close').addEventListener('click', closeBind);
+  submitBtn.addEventListener('click', doBind);
+  bindOverlay.addEventListener('click', function(e){ if(e.target === bindOverlay) closeBind(); });
+
+  unbindBtn.addEventListener('click', openUnbind);
+  document.getElementById('unbind-cancel').addEventListener('click', closeUnbind);
+  document.getElementById('unbind-close').addEventListener('click', closeUnbind);
+  document.getElementById('unbind-confirm').addEventListener('click', doUnbind);
+  unbindOverlay.addEventListener('click', function(e){ if(e.target === unbindOverlay) closeUnbind(); });
+
+  if(qp.get('dialog') === 'bind') setTimeout(openBind, 120);
+
+  document.addEventListener('keydown', function(e){
+    if(e.key !== 'Escape') return;
+    if(!bindOverlay.classList.contains('hidden')) closeBind();
+    if(!unbindOverlay.classList.contains('hidden')) closeUnbind();
+  });
+
+  var testBtn = Array.prototype.filter.call(document.querySelectorAll('#view-next .btn'), function(b){
+    return b.textContent.trim() === '测试连接';
+  })[0];
+  if(testBtn){
+    testBtn.addEventListener('click', function(){
+      var st = document.getElementById('test-status');
+      st.style.color = '#6B7280';
+      st.textContent = '正在测试 192.168.1.20:8765 …';
+      setTimeout(function(){
+        st.style.color = '#0F6E56';
+        st.textContent = '连接正常（3/3）· 详情见日志';
+        showToast('TCP、HTTP、WebSocket 三项均通过');
+      }, 700);
+    });
+  }
+})();
+</script>
+</body>
+</html>
