@@ -16,6 +16,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import ssl
@@ -245,6 +246,62 @@ def login_cookie_headers(extra_headers=None):
         return resp.headers.get_all("Set-Cookie") or []
 
 
+def shared_navigation_check():
+    """五个页面必须共用 sidebar.js 的同一份入口集，不允许页面各自写导航。"""
+    static = ROOT / "server" / "static"
+    source = (static / "sidebar.js").read_text(encoding="utf-8")
+    match = re.search(r"var NAV = (\[.*?\n\s*\]);", source, re.S)
+    if not match:
+        return False, "sidebar.js 里找不到 NAV 定义"
+    try:
+        nav = json.loads(match.group(1))
+    except ValueError as exc:
+        return False, "NAV 不是合法 JSON：%s" % exc
+
+    leaves = []
+    for item in nav:
+        if item.get("group"):
+            leaves.extend(item["group"])
+        elif not item.get("divider"):
+            leaves.append(item)
+    keys = [item["key"] for item in leaves]
+    expected = ["home", "cases", "assign", "results", "bugs", "regressions",
+                "stats", "stations", "pair", "download", "help", "accounts",
+                "storage", "monitor"]
+    if sorted(keys) != sorted(expected) or len(set(keys)) != len(keys):
+        return False, "入口集不一致：%s" % keys
+
+    expect_roles = {
+        "admin": set(expected),
+        "lead": set(expected) - {"stations", "accounts"},
+        "tester": {"results", "bugs", "regressions", "pair", "download",
+                   "help", "monitor"},
+    }
+    for role, want in expect_roles.items():
+        perms = testapi._role_permissions(role)
+        got = {item["key"] for item in leaves
+               if not (item.get("roles") and role not in item["roles"])
+               and (not item.get("perm") or perms.get(item["perm"]))}
+        if got != want:
+            return False, "%s 可见入口不一致：%s" % (role, sorted(got))
+
+    pages = ("index.html", "test.html", "pair.html", "download.html",
+             "help.html")
+    for name in pages:
+        html = (static / name).read_text(encoding="utf-8")
+        if html.count("data-sidebar-nav") != 1:
+            return False, "%s 的共享导航容器数量不对" % name
+        if "/sidebar.js" not in html:
+            return False, "%s 没有加载 sidebar.js" % name
+        if "class=\"tab side-link" in html or "class=\"side-link" in html:
+            return False, "%s 还留着写死的导航项" % name
+        if not re.search(r"<nav[^>]*data-sidebar-nav[^>]*>\s*</nav>", html):
+            return False, "%s 的导航容器不是空的" % name
+    return True, "pages=%d admin=%d lead=%d tester=%d" % (
+        len(pages), len(expect_roles["admin"]), len(expect_roles["lead"]),
+        len(expect_roles["tester"]))
+
+
 def main():
     global PORT, TOKEN, BASE
     PORT = pick_port()
@@ -320,6 +377,8 @@ def main():
         check("server health", wait_health())
         if not checks[-1][1]:
             return 1
+        nav_ok, nav_detail = shared_navigation_check()
+        check("web pages share one navigation source", nav_ok, nav_detail)
         st_login, _, login_body = api("POST", "/api/auth/login",
                                       {"username": admin_user, "password": admin_pass})
         AUTH["token"] = (json.loads(login_body) or {}).get("token") or ""

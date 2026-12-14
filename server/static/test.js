@@ -3507,29 +3507,45 @@
   }
 
   // ---- events -------------------------------------------------------------
+  function showTab(name, keepHash) {
+    const tab = document.querySelector('.tab[data-tab="' + name + '"]');
+    if (!tab) return false;
+    const group = tab.closest('.nav-group');
+    if (group) group.open = true;
+    document.querySelectorAll('.tab[data-tab]').forEach((t) => t.classList.toggle('active', t === tab));
+    document.querySelectorAll('.sheet').forEach((sheet) => {
+      sheet.classList.toggle('active', sheet.id === 'sheet-' + name);
+    });
+    if (window.PerfBoxNav) window.PerfBoxNav.setActive(name);
+    if (!keepHash && history.replaceState) {
+      const want = name === 'home' ? location.pathname : location.pathname + '#' + name;
+      if (location.pathname + location.hash !== want) history.replaceState(null, '', want);
+    }
+    if (name === 'home') { loadHome().catch((err) => toast(err.message, true)); }
+    if (name === 'assign') {
+      fillAssignScope();
+      loadAssignAll().catch((err) => toast(err.message, true));
+      loadAssignments().catch((err) => toast(err.message, true));
+    }
+    if (name === 'results') { loadResults().catch((err) => toast(err.message, true)); }
+    if (name === 'storage') { loadStoragePage(); }
+    if (name === 'stations') {
+      loadBootstrap().catch((err) => toast(err.message, true));
+      loadConnections().catch((err) => toast(err.message, true));
+    }
+    return true;
+  }
+
   function bindTabs() {
-    document.querySelectorAll('.tab[data-tab]').forEach((tab) => {
-      tab.addEventListener('click', () => {
-        const group = tab.closest('.nav-group');
-        if (group) group.open = true;
-        document.querySelectorAll('.tab[data-tab]').forEach((t) => t.classList.toggle('active', t === tab));
-        document.querySelectorAll('.sheet').forEach((sheet) => {
-          sheet.classList.toggle('active', sheet.id === 'sheet-' + tab.dataset.tab);
-        });
-        const name = tab.dataset.tab;
-        if (name === 'home') { loadHome().catch((err) => toast(err.message, true)); }
-        if (name === 'assign') {
-          fillAssignScope();
-          loadAssignAll().catch((err) => toast(err.message, true));
-          loadAssignments().catch((err) => toast(err.message, true));
-        }
-        if (name === 'results') { loadResults().catch((err) => toast(err.message, true)); }
-        if (name === 'storage') { loadStoragePage(); }
-        if (name === 'stations') {
-          loadBootstrap().catch((err) => toast(err.message, true));
-          loadConnections().catch((err) => toast(err.message, true));
-        }
-      });
+    // 导航由 sidebar.js 统一渲染，用事件委托保证异步渲染后也能切换。
+    document.addEventListener('click', (ev) => {
+      const tab = ev.target.closest('.tab[data-tab]');
+      if (!tab) return;
+      ev.preventDefault();
+      showTab(tab.dataset.tab);
+    });
+    window.addEventListener('hashchange', () => {
+      showTab((location.hash || '').slice(1) || 'home', true);
     });
     $('storage-go').addEventListener('click', () => {
       const tab = document.querySelector('.tab[data-tab="results"]');
@@ -4264,6 +4280,10 @@
     document.querySelectorAll('[data-perm]').forEach((el) => {
       const key = el.dataset.perm;
       el.hidden = !perms[key];
+    });
+    document.querySelectorAll('[data-roles]').forEach((el) => {
+      const roles = (el.dataset.roles || '').split(',');
+      el.hidden = roles.indexOf(me.role) < 0;
     });
     // 测试员没有首页/看板权限时，默认落在“我的测试结果”。
     if ($('sheet-home').classList.contains('active') && !perms.view_board) {
@@ -5099,8 +5119,7 @@
     // 支持从监控台带 #cases / #results 等直接落到对应 Tab
     const initialTab = (location.hash || '').slice(1);
     if (initialTab && initialTab !== 'home') {
-      const tab = document.querySelector('.tab[data-tab="' + initialTab + '"]');
-      if (tab) tab.click();
+      showTab(initialTab, true);
     }
     setInterval(() => { loadBootstrap().catch(() => {}); }, 30000);
     loadStorage();

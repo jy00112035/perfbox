@@ -35,6 +35,8 @@
 .sidebar .nav-caret { margin-left: auto; font-size: 9px; color: #94a3b8;
   transition: transform .15s ease; }
 .sidebar .nav-group[open] .nav-caret { transform: rotate(90deg); }
+.sidebar .nav-group[hidden] { display: none; }
+.sidebar .nav-group.has-active > summary { color: #1d4ed8; font-weight: 600; }
 .sidebar .nav-sub { display: flex; flex-direction: column; gap: 1px;
   margin: 2px 0 4px 21px; padding-left: 8px; border-left: 1px solid #eef2f7; }
 

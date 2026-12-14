@@ -431,54 +431,7 @@
         <p>安卓性能采集 · 测试任务 · 工位与监控</p>
       </div>
     </div>
-    <nav class="side-nav" role="tablist" aria-label="主导航">
-      <button class="tab side-link active" data-tab="home" role="tab" data-perm="view_board">
-        <span class="side-ico">⌂</span><span>首页</span>
-      </button>
-      <span class="nav-divider"></span>
-      <details class="nav-group" id="nav-task-group">
-        <summary class="nav-group-toggle">
-          <span class="side-ico">▣</span><span>测试任务管理</span>
-          <span class="nav-caret">▶</span>
-        </summary>
-        <div class="nav-sub">
-          <button class="tab side-link" data-tab="cases" role="tab" data-perm="manage_cases">测试用例管理</button>
-          <button class="tab side-link" data-tab="assign" role="tab" data-perm="assign_tasks">测试任务分配</button>
-          <button class="tab side-link" data-tab="results" role="tab">测试结果</button>
-        </div>
-      </details>
-      <button class="tab side-link" data-tab="bugs" role="tab">
-        <span class="side-ico">⚠</span><span>缺陷管理</span>
-      </button>
-      <button class="tab side-link" data-tab="regressions" role="tab">
-        <span class="side-ico">↺</span><span>回归任务</span>
-      </button>
-      <button class="tab side-link" data-tab="stats" role="tab" data-perm="view_board">
-        <span class="side-ico">∑</span><span>统计报表</span>
-      </button>
-      <span class="nav-divider"></span>
-      <button class="tab side-link" data-tab="stations" role="tab" data-perm="manage_stations">
-        <span class="side-ico">▦</span><span>工位配置</span>
-      </button>
-      <a class="tab side-link tab-link" href="/pair.html">
-        <span class="side-ico">⇄</span><span>工位账号</span>
-      </a>
-      <a class="tab side-link tab-link" href="/download" target="_blank" rel="noopener">
-        <span class="side-ico">⤓</span><span>下载中心</span>
-      </a>
-      <a class="tab side-link tab-link" href="/help.html">
-        <span class="side-ico">?</span><span>帮助</span>
-      </a>
-      <button class="tab side-link" data-tab="accounts" role="tab" data-perm="manage_accounts">
-        <span class="side-ico">☺</span><span>账号管理</span>
-      </button>
-      <button class="tab side-link" data-tab="storage" role="tab" data-perm="view_board">
-        <span class="side-ico">▤</span><span>存储与保留</span>
-      </button>
-      <a class="tab side-link tab-link" id="nav-monitor" href="/">
-        <span class="side-ico">◎</span><span>PerfBox 监控台</span>
-      </a>
-    </nav>
+    <nav class="side-nav" role="tablist" aria-label="主导航" data-sidebar-nav></nav>
     <div class="side-status">
       <span class="pill" id="pill-live"><i></i><span id="pill-text">连接中…</span></span>
       <div class="side-user" id="side-user">
@@ -1483,6 +1436,7 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261214-06"></script>
+<script src="/sidebar.js"></script>
+<script src="/test.js?v=20261214-07"></script>
 </body>
 </html>

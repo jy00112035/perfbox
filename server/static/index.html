@@ -17,45 +17,7 @@
         <p>安卓性能采集 · 测试任务 · 工位与监控</p>
       </div>
     </div>
-    <nav class="side-nav" aria-label="主导航">
-      <a class="side-link" id="nav-home" href="/test.html">
-        <span class="side-ico">⌂</span><span>首页</span>
-      </a>
-      <span class="nav-divider"></span>
-      <details class="nav-group">
-        <summary class="nav-group-toggle">
-          <span class="side-ico">▣</span><span>测试任务管理</span>
-          <span class="nav-caret">▶</span>
-        </summary>
-        <div class="nav-sub">
-          <a class="side-link" id="nav-tests" href="/test.html#cases">测试用例管理</a>
-          <a class="side-link" id="nav-assign" href="/test.html#assign">测试任务分配</a>
-          <a class="side-link" id="nav-results" href="/test.html#results">测试结果</a>
-        </div>
-      </details>
-      <a class="side-link" id="nav-bugs" href="/test.html#bugs">
-        <span class="side-ico">⚠</span><span>缺陷管理</span>
-      </a>
-      <a class="side-link" id="nav-regressions" href="/test.html#regressions">
-        <span class="side-ico">↺</span><span>回归任务</span>
-      </a>
-      <a class="side-link" id="nav-stats" href="/test.html#stats">
-        <span class="side-ico">∑</span><span>统计报表</span>
-      </a>
-      <span class="nav-divider"></span>
-      <a class="side-link" id="nav-stations" href="/test.html#stations">
-        <span class="side-ico">▦</span><span>工位配置</span>
-      </a>
-      <a class="side-link" id="nav-accounts" href="/test.html#accounts">
-        <span class="side-ico">☺</span><span>账号管理</span>
-      </a>
-      <a class="side-link" id="nav-help" href="/help.html">
-        <span class="side-ico">?</span><span>帮助</span>
-      </a>
-      <a class="side-link active" id="nav-monitor" href="/">
-        <span class="side-ico">◎</span><span>PerfBox 监控台</span>
-      </a>
-    </nav>
+    <nav class="side-nav" aria-label="主导航" data-sidebar-nav></nav>
     <div class="side-status">
       <span class="pill" id="pill-conn"><i></i>连接中</span>
       <span class="pill" id="pill-agent"><i></i>Agent 离线</span>
@@ -278,6 +240,7 @@
 </div>
 </main>
 </div>
+<script src="/sidebar.js"></script>
 <script src="/app.js?v=20261115-4"></script>
 </body>
 </html>

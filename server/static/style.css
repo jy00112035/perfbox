@@ -54,6 +54,8 @@ body {
 .side-link.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
 .side-ico { width: 16px; text-align: center; color: #94a3b8; font-size: 14px; line-height: 1; }
 .side-link.active .side-ico { color: #1d4ed8; }
+.side-nav .side-link[hidden], .side-nav .nav-group[hidden] { display: none; }
+.side-nav .nav-group.has-active > summary { color: #1d4ed8; font-weight: 600; }
 
 /* 侧边栏里的 tab 按钮（test.html 用 button + data-tab 驱动切换） */
 .side-nav .tab {
