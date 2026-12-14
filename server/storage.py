@@ -2189,6 +2189,13 @@ class Store:
                                   (device,)).fetchone()
         return dict(row) if row else {}
 
+    def station_by_name(self, name):
+        """工位名唯一：分配用例时靠名字认工位，重名会直接分错人。"""
+        with self.lock:
+            row = self.db.execute("SELECT * FROM stations WHERE name=?",
+                                  (str(name or ""),)).fetchone()
+        return dict(row) if row else {}
+
     def station_app_seen(self):
         """station id -> last time the executor app talked to us (epoch seconds)."""
         with self.lock:

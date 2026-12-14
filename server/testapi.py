@@ -2370,6 +2370,9 @@ def _create_station(handler, hub):
         raise ApiError(400, "name_required")
     if not device:
         raise ApiError(400, "device_required")
+    if hub.store.station_by_name(name):
+        raise ApiError(409, "station_name_exists",
+                       "工位名「%s」已经被使用了，换一个名字再添加" % name)
     _require_bindable_device(hub, device)
     try:
         sid = hub.store.create_station(name, device, _text(body.get("agent_id"), 120))
@@ -6992,6 +6995,10 @@ def handle(handler, method, path, query):
                     name = _text(body["name"], 60)
                     if not name:
                         raise ApiError(400, "name_required")
+                    same = hub.store.station_by_name(name)
+                    if same and int(same.get("id") or 0) != rid:
+                        raise ApiError(409, "station_name_exists",
+                                       "工位名「%s」已经被使用了，换一个名字" % name)
                     fields["name"] = name
                 if "device" in body:
                     device = _text(body["device"], 120)

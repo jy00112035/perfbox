@@ -33,7 +33,7 @@
     conn: null, connOpen: "",
     home: null, homeFilter: "", homeStation: null, wsFilter: "",
     wsAction: null, wsSid: 0, wsCode: null,
-    onlineDevices: [], rebind: null,
+    onlineDevices: [], rebind: null, rename: null,
     historyResults: [], logCaseId: 0,
     resultPage: 1, resultPageSize: 50, resultTotal: 0,
     resultFilters: { station: '', video: '', log: '' },
@@ -2982,17 +2982,26 @@
   function renderStations() {
     const rows = state.stations.map((s) => {
       const rebinding = state.rebind === s.id;
+      const renaming = state.rename === s.id;
+      const nameCell = renaming
+        ? '<input class="rebind-select" data-rename-input="' + s.id + '" value="' +
+          esc(s.name) + '">'
+        : esc(s.name);
       const deviceCell = rebinding
         ? '<select class="rebind-select" data-rebind-select="' + s.id + '">' +
           deviceOptions(s.device) + '</select>'
         : '<span class="mono">' + esc(s.device) + '</span>';
-      const actions = rebinding
+      const actions = renaming
+        ? '<div class="row-actions"><button class="op-link" data-rename-save="' + s.id +
+          '">保存</button><button class="op-link" data-rename-cancel="1">取消</button></div>'
+        : rebinding
         ? '<div class="row-actions"><button class="op-link" data-rebind-save="' + s.id +
           '">保存</button><button class="op-link" data-rebind-cancel="1">取消</button></div>'
-        : '<div class="row-actions"><button class="op-link" data-rebind-station="' + s.id +
+        : '<div class="row-actions"><button class="op-link" data-rename-station="' + s.id +
+          '">改名</button><button class="op-link" data-rebind-station="' + s.id +
           '">改绑设备</button><button class="op-link danger" data-del-station="' + s.id +
           '">删除</button></div>';
-      return '<tr><td class="num">' + s.id + '</td><td>' + esc(s.name) + '</td>' +
+      return '<tr><td class="num">' + s.id + '</td><td>' + nameCell + '</td>' +
         '<td>' + deviceCell + '</td>' +
         '<td><span class="status-tag ' + (s.agent_online ? 'pass' : 'expired') + '">' +
         (s.agent_online ? '在线' : '离线') + '</span></td>' +
@@ -3771,9 +3780,52 @@
       } catch (err) { toast(err.message, true); }
     });
     $('station-rows').addEventListener('click', async (event) => {
+      const renameOpen = event.target.closest('[data-rename-station]');
+      if (renameOpen) {
+        state.rename = Number(renameOpen.dataset.renameStation);
+        state.rebind = null;
+        renderStations();
+        const input = $('station-rows').querySelector('[data-rename-input]');
+        if (input) { input.focus(); input.select(); }
+        return;
+      }
+      const renameCancel = event.target.closest('[data-rename-cancel]');
+      if (renameCancel) {
+        state.rename = null;
+        renderStations();
+        return;
+      }
+      const renameSave = event.target.closest('[data-rename-save]');
+      if (renameSave) {
+        const sid = Number(renameSave.dataset.renameSave);
+        const station = state.stations.find((s) => s.id === sid) || {};
+        const input = $('station-rows').querySelector('[data-rename-input]');
+        const name = (input ? input.value : '').trim();
+        if (!name) return toast('工位名不能为空', true);
+        if (name === (station.name || '')) {
+          return toast('名字没变，改完再保存', true);
+        }
+        if (!confirm('把工位「' + (station.name || '') + '」改名为「' + name +
+                     '」？分配任务里显示的工位名会一起变。')) return;
+        renameSave.disabled = true;
+        try {
+          await api('/api/test/stations/' + sid, {
+            method: 'PUT', body: JSON.stringify({ name: name }),
+          });
+          state.rename = null;
+          toast('工位已改名为 ' + name);
+          await loadBootstrap();
+          if (state.home) await loadHome();
+        } catch (err) {
+          renameSave.disabled = false;
+          toast(err.message, true);
+        }
+        return;
+      }
       const open = event.target.closest('[data-rebind-station]');
       if (open) {
         state.rebind = Number(open.dataset.rebindStation);
+        state.rename = null;
         renderStations();
         return;
       }
