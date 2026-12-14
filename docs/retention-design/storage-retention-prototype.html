@@ -1,0 +1,1153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PerfBox · 存储与保留（原型）</title>
+<style>
+  :root {
+    --bg: #f5f7fa;
+    --card: #ffffff;
+    --ink: #1e293b;
+    --ink-2: #334155;
+    --muted: #64748b;
+    --muted-2: #94a3b8;
+    --line: #e2e8f0;
+    --line-soft: #eef2f7;
+    --blue: #2563eb;
+    --blue-dark: #1d4ed8;
+    --blue-weak: #eff6ff;
+    --green: #16a34a;
+    --green-weak: #f0fdf4;
+    --amber: #b45309;
+    --amber-weak: #fffbeb;
+    --red: #dc2626;
+    --red-weak: #fef2f2;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--ink); font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font-family: inherit; }
+
+  /* ---------- 框架 ---------- */
+  .app-shell { display: flex; min-height: 100vh; }
+  .sidebar {
+    width: 232px; flex: none; position: sticky; top: 0; height: 100vh;
+    background: #fff; border-right: 1px solid var(--line);
+    padding: 20px 12px; display: flex; flex-direction: column; gap: 20px; overflow-y: auto;
+  }
+  .brand { display: flex; gap: 10px; align-items: flex-start; padding: 0 8px; }
+  .dot-mark { width: 10px; height: 10px; border-radius: 50%; background: var(--blue);
+    box-shadow: 0 0 0 4px rgba(37,99,235,.12); margin-top: 4px; flex: none; }
+  .brand h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  .brand p { margin: 3px 0 0; color: var(--muted-2); font-size: 11px; }
+  .side-nav { display: flex; flex-direction: column; gap: 1px; }
+  .nav-label { padding: 8px 11px 4px; font-size: 10.5px; color: var(--muted-2);
+    letter-spacing: .6px; }
+  .side-link {
+    display: flex; align-items: center; gap: 9px; padding: 8px 11px;
+    border-radius: 8px; font-size: 12.5px; color: var(--ink-2); text-decoration: none;
+    white-space: nowrap; cursor: default;
+  }
+  .side-link:hover { background: #f1f5f9; }
+  .side-link.active { background: var(--blue-weak); color: var(--blue-dark); font-weight: 600; }
+  .side-link .ico { width: 14px; text-align: center; color: var(--muted-2); font-size: 12px; }
+  .side-link.active .ico { color: var(--blue); }
+  .nav-divider { height: 1px; background: var(--line-soft); margin: 7px 4px; }
+  .side-foot { margin-top: auto; padding: 10px 11px; border-top: 1px solid var(--line-soft);
+    color: var(--muted-2); font-size: 11px; line-height: 1.6; }
+
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .topbar {
+    height: 56px; background: #fff; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 14px; padding: 0 24px;
+    position: sticky; top: 0; z-index: 20;
+  }
+  .crumb { color: var(--muted-2); font-size: 12px; }
+  .crumb b { color: var(--ink); font-weight: 500; }
+  .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+  .segment { display: inline-flex; background: #f1f5f9; border-radius: 8px; padding: 2px; }
+  .segment button {
+    border: 0; background: transparent; color: var(--muted); font-size: 12px;
+    padding: 5px 10px; border-radius: 6px; cursor: pointer;
+  }
+  .segment button.on { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(15,23,42,.1); }
+  .proto-flag { font-size: 10.5px; color: var(--blue-dark); background: var(--blue-weak);
+    border: 1px solid #dbeafe; padding: 3px 8px; border-radius: 999px; }
+
+  .wrap { padding: 20px 24px 40px; max-width: 1380px; width: 100%; }
+
+  /* ---------- 页头 ---------- */
+  .page-head { display: flex; align-items: flex-start; gap: 18px; margin-bottom: 16px; }
+  .eyebrow { font-size: 11px; color: var(--muted-2); letter-spacing: .8px; margin-bottom: 6px; }
+  .page-head h2 { font-size: 21px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  .page-head .desc { margin: 6px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; max-width: 720px; }
+  .page-head-right { margin-left: auto; text-align: right; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+  .meta-line { font-size: 11.5px; color: var(--muted-2); }
+
+  .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px;
+    border: 1px solid var(--line); border-radius: 999px; font-size: 12px; background: #fff; color: var(--muted); }
+  .pill i { width: 7px; height: 7px; border-radius: 50%; background: #cbd5e1; }
+  .pill.ok { color: #166534; background: var(--green-weak); border-color: #bbf7d0; }
+  .pill.ok i { background: var(--green); }
+  .pill.warn { color: var(--amber); background: var(--amber-weak); border-color: #fde68a; }
+  .pill.warn i { background: #d97706; }
+  .pill.bad { color: #991b1b; background: var(--red-weak); border-color: #fecaca; }
+  .pill.bad i { background: var(--red); }
+
+  /* ---------- 提示条 ---------- */
+  .banner { display: flex; gap: 12px; align-items: flex-start; padding: 13px 15px;
+    border-radius: var(--radius); border: 1px solid var(--line); background: #fff; margin-bottom: 16px; }
+  .banner .b-ico { width: 22px; height: 22px; border-radius: 6px; flex: none;
+    display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+  .banner .b-title { font-size: 12.8px; font-weight: 600; margin-bottom: 3px; }
+  .banner .b-body { color: var(--muted); font-size: 12px; line-height: 1.65; }
+  .banner .b-actions { margin-left: auto; display: flex; gap: 8px; flex: none; padding-top: 2px; }
+  .banner.ok { background: var(--green-weak); border-color: #d1fae5; }
+  .banner.ok .b-ico { background: #dcfce7; color: var(--green); }
+  .banner.ok .b-title { color: #166534; }
+  .banner.warn { background: var(--amber-weak); border-color: #fde68a; }
+  .banner.warn .b-ico { background: #fef3c7; color: #b45309; }
+  .banner.warn .b-title { color: #92400e; }
+  .banner.bad { background: var(--red-weak); border-color: #fecaca; }
+  .banner.bad .b-ico { background: #fee2e2; color: var(--red); }
+  .banner.bad .b-title { color: #991b1b; }
+
+  /* ---------- 卡片 ---------- */
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 14px 15px 13px; }
+  .card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .card-head .name { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+  .card-head .tag { margin-left: auto; }
+  .metric { font-size: 20px; font-weight: 650; letter-spacing: -.2px; line-height: 1.1; }
+  .metric small { font-size: 11.5px; font-weight: 400; color: var(--muted-2); margin-left: 3px; }
+  .metric-sub { color: var(--muted); font-size: 11.5px; margin-top: 5px; line-height: 1.5; }
+  .bar { height: 5px; border-radius: 4px; background: #eef2f7; margin: 10px 0 7px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; border-radius: 4px; background: var(--blue); }
+  .bar.warn > span { background: #d97706; }
+  .bar.bad > span { background: var(--red); }
+  .bar-cap { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted-2); }
+  .card-foot { margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--line-soft);
+    color: var(--muted); font-size: 11px; line-height: 1.55; }
+  .card-foot b { color: var(--ink-2); font-weight: 500; }
+
+  .tag { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px;
+    font-size: 10.5px; line-height: 1.6; background: #f1f5f9; color: var(--muted); white-space: nowrap; }
+  .tag.blue { background: var(--blue-weak); color: var(--blue-dark); }
+  .tag.green { background: var(--green-weak); color: #166534; }
+  .tag.amber { background: var(--amber-weak); color: var(--amber); }
+  .tag.red { background: var(--red-weak); color: #991b1b; }
+
+  /* ---------- tabs ---------- */
+  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+  .tab { border: 0; background: transparent; padding: 10px 14px; font-size: 12.5px; color: var(--muted);
+    cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .tab:hover { color: var(--ink); }
+  .tab.on { color: var(--blue-dark); font-weight: 600; border-bottom-color: var(--blue); }
+  .panel { display: none; }
+  .panel.on { display: block; animation: fade .18s ease; }
+  @keyframes fade { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+  .section { background: #fff; border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 16px 18px; margin-bottom: 14px; }
+  .section-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 13px; }
+  .section-head h3 { font-size: 13.5px; margin: 0; font-weight: 600; }
+  .section-head p { margin: 4px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+  .section-head .right { margin-left: auto; display: flex; gap: 8px; align-items: center; flex: none; }
+
+  .note { background: #f8fafc; border: 1px solid var(--line-soft); border-radius: 8px;
+    padding: 10px 12px; color: var(--muted); font-size: 11.5px; line-height: 1.7; }
+  .note b { color: var(--ink-2); font-weight: 600; }
+  .note.blue { background: var(--blue-weak); border-color: #dbeafe; color: #1e40af; }
+  .note.amber { background: var(--amber-weak); border-color: #fde68a; color: #92400e; }
+  .note.red { background: var(--red-weak); border-color: #fecaca; color: #991b1b; }
+
+  /* ---------- 表格 ---------- */
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--line-soft);
+    vertical-align: top; font-size: 12px; line-height: 1.6; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; background: #f8fafc;
+    border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child { padding-left: 12px; }
+  th:last-child, td:last-child { padding-right: 12px; }
+  tbody tr:hover { background: #fafcff; }
+  tbody tr:last-child td { border-bottom: 0; }
+  td .main-cell { font-weight: 600; color: var(--ink); font-size: 12.5px; }
+  td .sub-cell { color: var(--muted-2); font-size: 10.5px; margin-top: 2px; }
+  .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .muted { color: var(--muted); }
+  .mini { font-size: 11px; color: var(--muted-2); }
+
+  /* ---------- 按钮 / 表单 ---------- */
+  .btn { height: 30px; padding: 0 12px; border: 1px solid #d8e0ea; background: #fff;
+    color: var(--ink-2); border-radius: 7px; font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .btn:hover { border-color: #94a3b8; background: #f8fafc; }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.primary:hover { background: var(--blue-dark); }
+  .btn.danger { color: var(--red); border-color: #fecaca; background: #fff; }
+  .btn.danger:hover { background: var(--red-weak); }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--blue-dark); padding: 0 6px; }
+  .btn.sm { height: 26px; font-size: 11.5px; padding: 0 9px; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .link { color: var(--blue-dark); cursor: pointer; text-decoration: none; font-size: 12px; }
+  .link:hover { text-decoration: underline; }
+
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field > span { font-size: 11px; color: var(--muted); }
+  .field input, .field select { height: 32px; padding: 0 9px; border: 1px solid #d8e0ea;
+    border-radius: 7px; font-size: 12px; color: var(--ink); background: #fff; outline: none; }
+  .field input:focus, .field select:focus { border-color: var(--blue);
+    box-shadow: 0 0 0 3px rgba(37,99,235,.1); }
+  .field-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+  .field-row .field { min-width: 120px; }
+  .checkline { display: flex; gap: 14px; flex-wrap: wrap; color: var(--ink-2); font-size: 12px; }
+  .checkline label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .checkline input { accent-color: var(--blue); }
+  .switch { position: relative; width: 34px; height: 19px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span { position: absolute; inset: 0; background: #cbd5e1; border-radius: 999px;
+    transition: .15s; cursor: pointer; }
+  .switch span::after { content: ""; position: absolute; width: 15px; height: 15px;
+    background: #fff; border-radius: 50%; top: 2px; left: 2px; transition: .15s; }
+  .switch input:checked + span { background: var(--blue); }
+  .switch input:checked + span::after { transform: translateX(15px); }
+  .switch input:disabled + span { opacity: .5; cursor: not-allowed; }
+
+  /* ---------- 阈值阶梯 ---------- */
+  .ladder { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .step { border: 1px solid var(--line); border-radius: 9px; padding: 12px 13px; background: #fff; }
+  .step .pct { font-size: 18px; font-weight: 650; }
+  .step .lbl { font-size: 12px; font-weight: 600; margin: 2px 0 6px; }
+  .step .txt { color: var(--muted); font-size: 11px; line-height: 1.65; }
+  .step.s1 { border-top: 3px solid #fbbf24; }
+  .step.s1 .pct { color: #b45309; }
+  .step.s2 { border-top: 3px solid #f97316; }
+  .step.s2 .pct { color: #c2410c; }
+  .step.s3 { border-top: 3px solid var(--red); }
+  .step.s3 .pct { color: var(--red); }
+
+  /* ---------- 清理顺序 ---------- */
+  .order-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .order { border: 1px solid var(--line); border-radius: 9px; padding: 13px 15px; }
+  .order h4 { margin: 0 0 4px; font-size: 12.5px; }
+  .order .sub { color: var(--muted-2); font-size: 10.5px; margin-bottom: 9px; }
+  .order ol { margin: 0; padding-left: 18px; color: var(--ink-2); font-size: 11.5px; line-height: 1.85; }
+  .order ol b { font-weight: 600; }
+  .order.emergency { background: #fffdfd; border-color: #fecaca; }
+  .order.emergency h4 { color: #991b1b; }
+
+  /* ---------- 分级流 ---------- */
+  .tier-flow { display: flex; align-items: stretch; gap: 8px; flex-wrap: wrap; }
+  .tier { flex: 1; min-width: 150px; border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 12px; background: #fff; }
+  .tier .t-top { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; }
+  .tier .t-name { font-size: 12px; font-weight: 600; }
+  .tier .t-time { margin-left: auto; font-size: 10.5px; color: var(--muted-2); }
+  .tier .t-desc { font-size: 11px; color: var(--muted); line-height: 1.6; }
+  .arrow { align-self: center; color: var(--muted-2); font-size: 13px; }
+
+  /* ---------- 权限 / 角色 ---------- */
+  .role-note { display: flex; align-items: center; gap: 10px; padding: 9px 13px;
+    border-radius: 8px; background: var(--blue-weak); border: 1px solid #dbeafe;
+    color: #1e40af; font-size: 11.5px; margin-bottom: 14px; }
+  .role-note b { font-weight: 600; }
+  .no-access { display: none; background: #fff; border: 1px dashed #cbd5e1; border-radius: 12px;
+    padding: 48px 24px; text-align: center; color: var(--muted); }
+  .no-access h3 { margin: 0 0 8px; color: var(--ink); font-size: 15px; }
+  .no-access p { margin: 0; font-size: 12px; line-height: 1.7; }
+  body.tester .wrap > *:not(.no-access) { display: none; }
+  body.tester .side-link[data-admin-only] { display: none; }
+  body.tester .no-access { display: block; }
+
+  /* ---------- 抽屉 ---------- */
+  .overlay { position: fixed; inset: 0; background: rgba(15,23,42,.35); opacity: 0;
+    pointer-events: none; transition: opacity .18s; z-index: 60; }
+  .overlay.on { opacity: 1; pointer-events: auto; }
+  .drawer { position: fixed; top: 0; right: 0; height: 100vh; width: 470px; max-width: 94vw;
+    background: #fff; z-index: 70; box-shadow: -16px 0 40px rgba(15,23,42,.16);
+    transform: translateX(100%); transition: transform .22s ease; display: flex; flex-direction: column; }
+  .drawer.on { transform: none; }
+  .drawer-head { padding: 18px 20px 14px; border-bottom: 1px solid var(--line); }
+  .drawer-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+  .drawer-head p { margin: 5px 0 0; color: var(--muted); font-size: 11.5px; }
+  .drawer-body { padding: 18px 20px; overflow-y: auto; flex: 1; }
+  .drawer-foot { padding: 13px 20px; border-top: 1px solid var(--line); display: flex;
+    gap: 9px; justify-content: flex-end; background: #fbfcfe; }
+  .form-block { margin-bottom: 18px; }
+  .form-block > .fb-title { font-size: 11px; color: var(--muted-2); letter-spacing: .4px;
+    margin-bottom: 8px; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 11px; }
+  .impact { border: 1px solid #fde68a; background: var(--amber-weak); border-radius: 9px;
+    padding: 12px 13px; margin-bottom: 16px; }
+  .impact .i-title { font-size: 12px; font-weight: 600; color: #92400e; margin-bottom: 7px; }
+  .impact ul { margin: 0; padding-left: 17px; color: #92400e; font-size: 11.5px; line-height: 1.8; }
+  .impact .i-ok { color: #166534; }
+  .danger-zone { border: 1px solid #fecaca; background: var(--red-weak); border-radius: 9px;
+    padding: 11px 13px; color: #991b1b; font-size: 11.5px; line-height: 1.7; }
+
+  /* ---------- 其他 ---------- */
+  .cols-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .cols-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .kv { display: flex; gap: 8px; font-size: 11.5px; color: var(--muted); line-height: 1.9; }
+  .kv b { color: var(--ink-2); font-weight: 500; min-width: 64px; }
+  .audit td { font-size: 11.5px; }
+  .empty { padding: 26px; text-align: center; color: var(--muted-2); font-size: 12px; }
+  .toast { position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 12px);
+    background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 12px;
+    opacity: 0; pointer-events: none; transition: .2s; z-index: 90; }
+  .toast.on { opacity: 1; transform: translate(-50%, 0); }
+  .copy-block { position: relative; background: #f8fafc; border: 1px solid var(--line-soft);
+    border-radius: 8px; padding: 12px 44px 12px 13px; font-size: 11.8px; line-height: 1.8;
+    color: var(--ink-2); white-space: pre-wrap; }
+  .copy-block .btn { position: absolute; top: 8px; right: 8px; }
+  .proto-only { display: inline-flex; align-items: center; gap: 5px; }
+
+  @media (max-width: 1180px) {
+    .cards { grid-template-columns: repeat(2, 1fr); }
+    .ladder { grid-template-columns: 1fr; }
+    .order-cols, .cols-2, .cols-3 { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 900px) {
+    .sidebar { display: none; }
+    .cards { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <!-- 左侧导航：沿用管理端结构 -->
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="dot-mark"></span>
+      <div><h1>PerfBox</h1><p>安卓性能测试平台</p></div>
+    </div>
+    <nav class="side-nav">
+      <a class="side-link"><span class="ico">▦</span>监控看板</a>
+      <div class="nav-divider"></div>
+      <div class="nav-label">测试</div>
+      <a class="side-link"><span class="ico">▤</span>测试用例管理</a>
+      <a class="side-link"><span class="ico">◫</span>测试任务分配</a>
+      <a class="side-link"><span class="ico">▥</span>测试结果</a>
+      <a class="side-link"><span class="ico">◈</span>缺陷与回归</a>
+      <div class="nav-divider"></div>
+      <div class="nav-label">系统</div>
+      <a class="side-link"><span class="ico">◉</span>工位管理</a>
+      <a class="side-link"><span class="ico">◎</span>账号管理</a>
+      <a class="side-link active" data-admin-only><span class="ico">▣</span>存储与保留</a>
+    </nav>
+    <div class="side-foot">原型演示 · 数据为示例<br>不连接真实服务</div>
+  </aside>
+
+  <div class="main">
+    <div class="topbar">
+      <div class="crumb">系统设置 <span class="muted">/</span> <b>存储与保留</b></div>
+      <div class="topbar-right">
+        <span class="proto-flag">原型 · 非生产</span>
+        <span class="mini">原型身份</span>
+        <div class="segment" id="role-switch">
+          <button data-role="admin" class="on">管理员</button>
+          <button data-role="lead">主管</button>
+          <button data-role="tester">测试员</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="wrap">
+      <!-- 无权限占位 -->
+      <div class="no-access">
+        <h3>该页面仅管理员可见</h3>
+        <p>「存储与保留」涉及全平台的数据删除和磁盘配额，测试员不展示入口。<br>
+        主管可只读查看占用与策略，修改请联系管理员。</p>
+      </div>
+
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">SYSTEM · STORAGE</div>
+          <h2>存储与保留</h2>
+          <p class="desc">一个页面管住三类数据：性能打点、fail 日志、fail 录像。默认都有上限，
+            超过阈值先提醒、再按固定顺序清理，最后才停收新录像，绝不先删正在排查的证据。</p>
+        </div>
+        <div class="page-head-right">
+          <span class="pill ok" id="status-pill"><i></i>存储健康</span>
+          <div class="meta-line">最近自动清理：今天 03:00 · 释放 2.1 GB</div>
+          <div class="meta-line">
+            <span class="proto-only">演示状态：
+              <span class="segment" id="state-switch" style="transform:scale(.92);transform-origin:right">
+                <button data-state="ok" class="on">正常</button>
+                <button data-state="warn">预警</button>
+                <button data-state="bad">紧急</button>
+              </span>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="role-note" id="role-note">
+        <b>管理员</b><span>可修改阈值与保留策略、执行手动清理和导出。所有删除都会记录审计。</span>
+      </div>
+
+      <!-- 状态横幅 -->
+      <div class="banner ok" id="banner">
+        <div class="b-ico" id="banner-ico">✓</div>
+        <div>
+          <div class="b-title" id="banner-title">存储健康：总占用 89.4 GB，磁盘剩余 372 GB</div>
+          <div class="b-body" id="banner-body">
+            三类数据都在阈值内。下一次自动清理：今天 03:00；下一次容量回收：每周日 03:00。
+          </div>
+        </div>
+        <div class="b-actions" id="banner-actions">
+          <button class="btn sm" onclick="switchTab('capacity')">查看规则</button>
+        </div>
+      </div>
+
+      <!-- 概览卡 -->
+      <div class="cards" id="cards">
+        <div class="card" data-tone="db">
+          <div class="card-head"><span class="name">数据库</span><span class="tag">perfbox.db</span></div>
+          <div class="metric">8.4<small>GB</small></div>
+          <div class="metric-sub">打点明细 6.1 GB · 会话与汇总 2.3 GB</div>
+          <div class="bar"><span style="width:52%"></span></div>
+          <div class="bar-cap"><span>预警线 16 GB</span><span>52%</span></div>
+          <div class="card-foot"><b>原始明细 30 天</b> → 1 分钟聚合 180 天 → 会话汇总永久。<br>每日 03:00 清理并 VACUUM。</div>
+        </div>
+        <div class="card" data-tone="samples">
+          <div class="card-head"><span class="name">性能打点</span><span class="tag">samples</span></div>
+          <div class="metric">1.24<small>亿行</small></div>
+          <div class="metric-sub">覆盖 3,860 个会话 · 平均 1.5 秒/点</div>
+          <div class="bar"><span style="width:52%"></span></div>
+          <div class="bar-cap"><span>容量上限 20 GB</span><span>52%</span></div>
+          <div class="card-foot"><b>未结单会话不删</b>；超限时先删 errors/events，再删最旧 samples。</div>
+        </div>
+        <div class="card" data-tone="logs">
+          <div class="card-head"><span class="name">fail 日志</span><span class="tag green">仅失败会话</span></div>
+          <div class="metric">12.8<small>GB</small></div>
+          <div class="metric-sub">1,842 个会话 · 4,106 段 logcat.gz</div>
+          <div class="bar"><span style="width:64%"></span></div>
+          <div class="bar-cap"><span>容量上限 20 GB</span><span>64%</span></div>
+          <div class="card-foot"><b>14 天</b>；每项目保留最近 <b>50 条 fail</b>；非 fail 结单即删。</div>
+        </div>
+        <div class="card" data-tone="videos">
+          <div class="card-head"><span class="name">fail 录像</span><span class="tag amber" id="video-tag">85%</span></div>
+          <div class="metric">68.2<small>GB</small></div>
+          <div class="metric-sub">860 个会话 · 3,140 段 mp4</div>
+          <div class="bar warn"><span style="width:85%"></span></div>
+          <div class="bar-cap"><span>容量上限 80 GB</span><span>85%</span></div>
+          <div class="card-foot"><b>14 天</b>；每用例保留最近 3 次 fail；<b>打上证据标记的永久保留</b>。</div>
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button class="tab on" data-tab="policy">保留策略</button>
+        <button class="tab" data-tab="capacity">容量与预警</button>
+        <button class="tab" data-tab="cleanup">清理与导出</button>
+        <button class="tab" data-tab="copy">给工程 / 运营的说明</button>
+        <button class="tab" data-tab="plan">落地说明</button>
+      </div>
+
+      <!-- ============ 1. 保留策略 ============ -->
+      <section class="panel on" id="panel-policy">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h3>三类数据，同一套口径</h3>
+              <p>以前是「打点永久、日志 30 天、录像 30 天」，默认值互相打架。现在统一为：
+                每类都有时间上限和容量上限，谁先到按谁清，并且都有不可删的保护名单。</p>
+            </div>
+            <div class="right"><span class="tag blue">默认全部开启</span></div>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th style="width:15%">数据</th>
+                <th style="width:19%">范围</th>
+                <th style="width:16%">时间上限</th>
+                <th style="width:14%">容量上限</th>
+                <th style="width:22%">分级 / 例外</th>
+                <th style="width:14%">清理粒度</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><div class="main-cell">性能打点</div><div class="sub-cell">SQLite · samples / errors / events</div></td>
+                <td class="muted">所有项目的明细采样</td>
+                <td><b class="num">原始 30 天</b><div class="mini">可按项目改为 7 / 30 / 90 天</div></td>
+                <td><b class="num">20 GB</b><div class="mini">含 errors / events</div></td>
+                <td>1 分钟聚合留 180 天；会话汇总与 session_stats <b>永久</b>；未结单会话不删</td>
+                <td>先删 events / errors，再按最旧会话删 samples</td>
+                <td><button class="btn sm admin-only" onclick="openDrawer('samples')">修改</button></td>
+              </tr>
+              <tr>
+                <td><div class="main-cell">fail 日志</div><div class="sub-cell">server/logs/*.log.gz</div></td>
+                <td class="muted">仅失败会话</td>
+                <td><b class="num">14 天</b><div class="mini">按采集时间算</div></td>
+                <td><b class="num">20 GB</b><div class="mini">与录像互相独立</div></td>
+                <td>每项目保留最近 <b>50 条 fail</b>；证据标记永久；非 fail 结单立即删；未结单不删</td>
+                <td>按 run 整组删，回写 log_state=expired</td>
+                <td><button class="btn sm admin-only" onclick="openDrawer('logs')">修改</button></td>
+              </tr>
+              <tr>
+                <td><div class="main-cell">fail 录像</div><div class="sub-cell">server/artifacts/*.mp4</div></td>
+                <td class="muted">仅失败会话</td>
+                <td><b class="num">14 天</b><div class="mini">按采集时间算</div></td>
+                <td><b class="num">80 GB</b><div class="mini">单段上限沿用 50 MB 规则</div></td>
+                <td>每用例保留最近 <b>3 次 fail</b>；证据标记永久；未结单不删</td>
+                <td>按 run 整组删，回写 video_state=expired</td>
+                <td><button class="btn sm admin-only" onclick="openDrawer('videos')">修改</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h3>打点分级：原始会过期，趋势不丢</h3>
+              <p>性能数据的价值随时间从「逐点排查」变成「看趋势」，所以按精度分层，而不是一刀切删光。</p>
+            </div>
+          </div>
+          <div class="tier-flow">
+            <div class="tier"><div class="t-top"><span class="tag blue">热</span><span class="t-name">逐点原始</span><span class="t-time">0–7 天</span></div>
+              <div class="t-desc">保留完整采样，用于定位卡顿、掉帧的具体时刻。</div></div>
+            <span class="arrow">→</span>
+            <div class="tier"><div class="t-top"><span class="tag blue">温</span><span class="t-name">原始明细</span><span class="t-time">7–30 天</span></div>
+              <div class="t-desc">仍保留原始点，供迭代内复盘；超过 30 天转聚合。</div></div>
+            <span class="arrow">→</span>
+            <div class="tier"><div class="t-top"><span class="tag">冷</span><span class="t-name">1 分钟聚合</span><span class="t-time">30–180 天</span></div>
+              <div class="t-desc">只留均值 / P95 / 峰值，体积约为原始的 3%。</div></div>
+            <span class="arrow">→</span>
+            <div class="tier"><div class="t-top"><span class="tag green">永久</span><span class="t-name">会话汇总</span><span class="t-time">180 天以上</span></div>
+              <div class="t-desc">session_stats、结论、缺陷关联永久保留，趋势页始终可用。</div></div>
+          </div>
+          <div class="note blue" style="margin-top:12px">
+            <b>为什么录像和日志不做降采样：</b>它们是证据，压缩或抽帧后就失去排查价值。
+            因此这两类只做「到期删除 + 少量长期保留」，不做格式转换。
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>默认值怎么定的</h3></div></div>
+          <div class="cols-3">
+            <div class="note"><b>14 天：</b>覆盖一个常规迭代回归周期。fail 录像约 19 MB/分钟，
+              按每天 60 条 fail、单条 3 分钟估算约 3.4 GB/天，14 天约 48 GB，80 GB 上限能兜住突发。</div>
+            <div class="note"><b>30 天原始打点：</b>问题通常在一个版本内闭环；更长时间的对比看聚合即可。
+              原始转聚合后数据库增长从每天约 200 MB 降到约 6 MB。</div>
+            <div class="note"><b>最近 50 条 / 3 次：</b>防止「时间到了但这条 fail 还没修完」。
+              数量型保留比单纯加天数更省空间，也更贴合排查习惯。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 2. 容量与预警 ============ -->
+      <section class="panel" id="panel-capacity">
+        <div class="section">
+          <div class="section-head">
+            <div><h3>三级阈值：先提示，再清理，最后才限流</h3>
+              <p>百分比按各自容量上限算；磁盘剩余单独一条红线，防止数据库写满导致采集全部失败。</p></div>
+            <div class="right"><span class="tag">管理员可调</span></div>
+          </div>
+          <div class="ladder">
+            <div class="step s1">
+              <div class="pct">70%</div><div class="lbl">提示</div>
+              <div class="txt">本页与测试页顶部显示黄色提示；不清理、不通知个人。<br>建议运营挑时间导出归档。</div>
+            </div>
+            <div class="step s2">
+              <div class="pct">85%</div><div class="lbl">预警</div>
+              <div class="txt">站内横幅常驻；每日 9:00 摘要发给管理员与主管；自动清理按顺序提前执行一次。<br>录像卡显示橙色。</div>
+            </div>
+            <div class="step s3">
+              <div class="pct">95%</div><div class="lbl">紧急</div>
+              <div class="txt">进入紧急回收：只删过期且未保护的录像/日志；仍不足则<b>暂停接收新录像</b>，
+                打点与日志继续采集。</div>
+            </div>
+          </div>
+          <div class="note amber" style="margin-top:12px">
+            另有独立红线：<b>磁盘剩余低于 20 GB 预警、低于 10 GB 紧急</b>。
+            数据库写不进去会连带丢失打点，所以磁盘红线优先级高于单类配额。
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>通知去哪儿</h3><p>不发短信，全部走已有的站内通道，避免多一套运维。</p></div></div>
+          <table>
+            <thead><tr><th style="width:26%">通道</th><th style="width:18%">触发级别</th><th>内容</th></tr></thead>
+            <tbody>
+              <tr><td><b>本页顶部横幅</b></td><td>70 / 85 / 95</td><td>占用、阈值、预计触顶时间、建议动作（导出 / 调策略 / 立即处理）。</td></tr>
+              <tr><td><b>测试页顶部横幅</b></td><td>85 / 95</td><td>沿用现有 storage-alert，只提示「去结果页导出」，不打断测试。</td></tr>
+              <tr><td><b>每日摘要</b></td><td>70 及以上</td><td>每天 9:00 一条站内消息给管理员、主管：昨日新增、当前占用、清理结果、待处理项。</td></tr>
+              <tr><td><b>审计与清理日志</b></td><td>每次清理</td><td>删除对象、数量、释放空间、触发原因（到期 / 超限 / 手动 / 紧急），保留 180 天。</td></tr>
+            </tbody>
+          </table>
+          <div class="note" style="margin-top:12px">二期可选：企业微信机器人 / 邮件。局域网环境不保证外网，因此只作为可选插件，不作为默认依赖。</div>
+        </div>
+
+        <div class="section">
+          <div class="section-head">
+            <div><h3>清理顺序固定，不按「哪个大先删哪个」</h3>
+              <p>常规清理每 6 小时一次；紧急回收只在 95% 或磁盘红线时触发。</p></div>
+          </div>
+          <div class="order-cols">
+            <div class="order">
+              <h4>常规清理（到期 + 超限）</h4>
+              <div class="sub">每 6 小时 · 低峰执行 · 单次最多删 5 GB，避免 I/O 抖动</div>
+              <ol>
+                <li><b>.part / 临时文件</b>超过 24 小时</li>
+                <li><b>非 fail 会话日志</b>结单即删（现有行为，不动）</li>
+                <li><b>过期录像</b>：超 14 天，最旧优先，整组删</li>
+                <li><b>过期日志</b>：超 14 天，整组删</li>
+                <li><b>超容量录像</b>：仍超 80 GB 时从最旧删到线下</li>
+                <li><b>超容量日志</b>：仍超 20 GB 时从最旧删到线下</li>
+                <li><b>过期打点明细</b>：先 events / errors，再 samples；03:00 后 VACUUM</li>
+              </ol>
+            </div>
+            <div class="order emergency">
+              <h4>紧急回收（仅容量保护）</h4>
+              <div class="sub">95% 或磁盘剩余 &lt; 10 GB · 自动执行并立即通知</div>
+              <ol>
+                <li>再跑一次第 3–6 步，<b>只删已过期且未保护</b>的数据</li>
+                <li>把录像上限临时下调到当前占用的 90%，仅本次生效</li>
+                <li>仍不足 → <b>暂停接收新录像</b>，界面红条提示；打点、日志继续</li>
+                <li>记录「未满足」原因，等管理员处理，<b>绝不越界删保护数据</b></li>
+              </ol>
+            </div>
+          </div>
+          <div class="note red" style="margin-top:12px">
+            <b>保护名单（任何自动清理都不碰）：</b>未结单会话 · 最近 7 天的数据 ·
+            打了「证据」标记的录像/日志 · 每个用例最近 3 次 fail 录像 · 每个项目最近 50 条 fail 日志 ·
+            会话汇总与 session_stats · baseline 版本的抽样记录。
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>明确不做的事</h3></div></div>
+          <div class="cols-2">
+            <div class="note"><b>不跨类挪用配额：</b>日志空着也不给录像用，避免一类暴涨拖垮另一类。</div>
+            <div class="note"><b>不在采集过程中删：</b>正在写入的 run 与其分段永远跳过，防止半截文件。</div>
+            <div class="note"><b>不静默删除：</b>每次自动删除都写审计并在每日摘要里出现，运营能对上账。</div>
+            <div class="note"><b>不自动删汇总：</b>会话结论、缺陷关联、趋势数据永久保留，这是产品的底账。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 3. 清理与导出 ============ -->
+      <section class="panel" id="panel-cleanup">
+        <div class="section">
+          <div class="section-head">
+            <div><h3>手动清理</h3><p>用于「策略还没生效但磁盘已经告急」的情况。必须预览、必须输入确认词、必须留审计。</p></div>
+            <div class="right"><span class="tag amber">仅管理员</span></div>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>项目</span><select id="mf-project"><option>全部项目</option><option>影音 App</option><option>车机 Launcher</option></select></label>
+            <label class="field"><span>版本</span><select id="mf-version"><option>全部版本</option><option>v3.2.0</option><option>v3.1.4</option></select></label>
+            <label class="field"><span>时间范围</span><select id="mf-range"><option>90 天前</option><option>180 天前</option><option>全部历史</option></select></label>
+            <label class="field"><span>数据类型</span>
+              <div class="checkline" style="height:32px;align-items:center">
+                <label><input type="checkbox" checked> 录像</label>
+                <label><input type="checkbox" checked> 日志</label>
+                <label><input type="checkbox"> 打点明细</label>
+              </div>
+            </label>
+            <button class="btn primary admin-only" onclick="previewPurge()">预览影响</button>
+          </div>
+          <div id="purge-preview" hidden style="margin-top:12px">
+            <div class="impact" style="margin-bottom:12px">
+              <div class="i-title">预览结果：将删除 214 个会话，释放约 31.6 GB</div>
+              <ul>
+                <li>录像 148 个会话 / 24.8 GB；日志 66 个会话 / 6.8 GB</li>
+                <li class="i-ok">受保护跳过：证据标记 12 条、最近 7 天 38 条、未结单 2 条</li>
+                <li class="i-ok">删除后仍保留每个用例最近 3 次 fail 录像、每个项目最近 50 条 fail 日志</li>
+                <li>手动清理进入回收站，保留 7 天，可整组恢复；自动清理不进回收站</li>
+              </ul>
+            </div>
+            <div class="field-row">
+              <label class="field" style="min-width:240px"><span>输入「清理」以确认</span><input id="purge-confirm" placeholder="清理"></label>
+              <button class="btn danger admin-only" onclick="doPurge()">执行清理</button>
+              <button class="btn" onclick="hidePurge()">取消</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="cols-2">
+          <div class="section" style="margin-bottom:0">
+            <div class="section-head"><div><h3>导出</h3><p>导出后再删，是运营最稳的习惯。</p></div></div>
+            <div class="kv"><b>范围</b><span>按项目 / 版本 / 时间，可只导 fail 证据</span></div>
+            <div class="kv"><b>内容</b><span>录像 mp4 + 日志 gz + 打点 CSV + manifest.json（含文件大小与 SHA256）</span></div>
+            <div class="kv"><b>形式</b><span>单个 zip，下载链接保留 7 天，过期自动清</span></div>
+            <div class="kv"><b>限制</b><span>单次最大 20 GB；超过请分版本导出，避免拖垮服务</span></div>
+            <div style="margin-top:12px;display:flex;gap:8px">
+              <button class="btn admin-only" onclick="toast('已创建导出任务：export-20261214-1032.zip，预计 6 分钟完成')">创建导出任务</button>
+              <button class="btn ghost">查看导出记录</button>
+            </div>
+          </div>
+          <div class="section" style="margin-bottom:0">
+            <div class="section-head"><div><h3>归档（二期）</h3><p>有 NAS 或外挂盘时，优先归档而不是直接删。</p></div></div>
+            <div class="kv"><b>目标</b><span>挂载路径，例如 \\nas\perfbox-archive</span></div>
+            <div class="kv"><b>方式</b><span>按 run 打包成 zip 移动，数据库只留索引与校验值</span></div>
+            <div class="kv"><b>回看</b><span>结果页仍可点「已归档」，从归档盘取回后播放</span></div>
+            <div class="kv"><b>状态</b><span><span class="tag">未启用 · 建议二期</span></span></div>
+            <div class="note" style="margin-top:12px">没有 NAS 时不建议做归档：本地再存一份等于没省空间，只会增加复杂度。</div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>回收站与审计</h3><p>只对手动清理生效，自动清理不占回收站空间。</p></div></div>
+          <div class="cols-2">
+            <div>
+              <div class="note"><b>回收站：</b>3 个批次 · 31.6 GB · 最早 12-12 18:20 到期。
+                整组恢复会把 log_state / video_state 改回原值。</div>
+              <div class="note" style="margin-top:8px"><b>自动清理记录：</b>今天 03:00 删除 18 个过期会话日志，释放 2.1 GB。</div>
+            </div>
+            <table class="audit">
+              <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>结果</th></tr></thead>
+              <tbody>
+                <tr><td class="num">12-14 10:32</td><td>admin</td><td>手动清理 v3.1.4 录像</td><td>214 个会话 / 31.6 GB</td></tr>
+                <tr><td class="num">12-14 03:00</td><td>系统</td><td>到期清理日志</td><td>18 个 / 2.1 GB</td></tr>
+                <tr><td class="num">12-13 15:10</td><td>admin</td><td>修改录像保留 30 → 14 天</td><td>已生效</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 4. 文案 ============ -->
+      <section class="panel" id="panel-copy">
+        <div class="section">
+          <div class="section-head">
+            <div><h3>先统一口径：现在的文案和实际行为对不上</h3>
+              <p>这是上线前必须修的第一件事，否则运营会按界面理解做错判断。</p></div>
+          </div>
+          <table>
+            <thead><tr><th style="width:18%">位置</th><th style="width:33%">现在的说法</th><th style="width:30%">实际行为</th><th>问题</th></tr></thead>
+            <tbody>
+              <tr><td>测试页存储横幅</td><td>「自动清理已关闭：不会自动删除任何视频或日志」</td>
+                  <td>日志 / 录像默认 30 天，到期会真删</td><td><span class="tag red">文案错误</span> 容易误以为数据安全</td></tr>
+              <tr><td>README / 部署文档</td><td>「日志默认永久保留，参数默认全 0」</td>
+                  <td>代码里 <code>--log-days</code> / <code>--artifact-days</code> 默认 30</td><td><span class="tag amber">文档过期</span></td></tr>
+              <tr><td>性能打点</td><td>无提示，无人知道会一直长</td>
+                  <td><code>--keep-days 0</code> 永久保留</td><td><span class="tag amber">无上限</span></td></tr>
+            </tbody>
+          </table>
+          <div class="note red" style="margin-top:12px">
+            <b>建议：</b>以本页为准，统一成「默认有上限 + 保护名单」；
+            启动参数保留作为兜底，但界面展示的必须是<b>最终生效值</b>，并标注来源（界面配置 / 启动参数）。
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>给工程师</h3><p>接口和数据边界，可直接进需求评审。</p></div>
+            <div class="right"><button class="btn sm" onclick="copyText('eng-copy', this)">复制</button></div>
+          </div>
+          <div class="copy-block" id="eng-copy">【存储与保留 · 工程口径】
+
+1. 三类数据统一「时间 + 容量」双上限，谁先到按谁清；默认值：
+   - 性能打点：原始明细 30 天 / 20 GB；1 分钟聚合 180 天；会话汇总永久
+   - fail 日志：14 天 / 20 GB；每项目保留最近 50 条 fail
+   - fail 录像：14 天 / 80 GB；每用例保留最近 3 次 fail
+2. 清理必须整组：日志按 run_id 前缀、录像按 run 整组删除，禁止只删前几段；
+   删除后回写 log_state / video_state = expired，并清空段元数据。
+3. 保护名单优先级高于一切清理规则：未结单 run、最近 7 天、pin=1、每用例最近 3 次 fail、
+   每项目最近 50 条 fail 日志、session_stats、baseline 抽样。
+4. 顺序：.part → 非 fail 日志（结单即删）→ 过期录像 → 过期日志 → 超容量录像 → 超容量日志
+   → 打点明细（先 events/errors 再 samples）→ 03:00 VACUUM。
+5. 打点分级：原始 30 天后转 1 分钟聚合（均值/P95/峰值），聚合保留 180 天；
+   禁止直接删掉整个会话的明细而不留聚合。
+6. 策略存库、热生效（5 分钟内），启动参数仅作为首次初始化的默认值；
+   实际生效值必须在接口里返回 source=ui|arg。
+7. 清理任务每 6 小时一次，单次上限 5 GB；任务失败不能影响采集服务。
+8. 紧急模式（95% 或磁盘 < 10 GB）只删过期且未保护的数据；
+   仍不足则暂停接收新录像，打点与日志继续。
+9. 每次删除写审计：时间、触发原因、范围、数量、释放空间、操作人/系统。
+10. 手动清理：先预览、再输入确认词、进回收站 7 天；自动清理不进回收站。</div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>给运营</h3><p>不讲参数，只讲「什么会没、什么时候没、你该做什么」。</p></div>
+            <div class="right"><button class="btn sm" onclick="copyText('ops-copy', this)">复制</button></div>
+          </div>
+          <div class="copy-block" id="ops-copy">【存储与保留 · 运营说明】
+
+平台不会无限期保存所有东西，默认规则如下（都能在「系统设置 → 存储与保留」里看到）：
+
+· 性能打点：明细保留 30 天，30 天后只留每分钟的汇总，趋势图不受影响；
+  会话结论和缺陷关联永久保留。
+· 失败日志：保留 14 天；每个项目最近 50 条失败日志会一直留着；
+  每个用例最近 3 次失败录像也会一直留着。
+· 失败录像：保留 14 天；重要录像请点「标记为证据」，标记后不会被自动清理。
+
+看到顶部的黄色 / 橙色提示怎么办：
+1. 先看是「哪一类」快满了，不要直接改小天数。
+2. 把要留的证据标上「证据」，再考虑导出（导出可整批打包，带校验清单）。
+3. 确实要腾空间，用「手动清理」：先预览，再输入「清理」确认；
+   手动删的会进回收站，7 天内可以恢复。
+4. 磁盘低于 10 GB 时会自动暂停接收新录像，打点和日志不受影响；
+   处理后点「继续接收录像」即可恢复。
+
+不要做的事：
+· 不要为了腾空间删数据库文件，也不要手动删 server/artifacts 里正在写入的文件。
+· 不要把一个类别的上限调得特别小，例如录像 3 天，会删掉还在排查的失败证据。
+· 调整策略前先看预览：界面会告诉你「会删多少、释放多少、哪些受保护」。</div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>界面上的提示文案（直接可用）</h3></div></div>
+          <table>
+            <thead><tr><th style="width:20%">场景</th><th>文案</th></tr></thead>
+            <tbody>
+              <tr><td>正常</td><td>存储健康：总占用 89.4 GB，磁盘剩余 372 GB。下次自动清理：今天 03:00。</td></tr>
+              <tr><td>70%</td><td>fail 录像已用 85%（68.2 / 80 GB）。可先标记重要证据，或导出后手动清理。</td></tr>
+              <tr><td>85%</td><td>fail 录像将在约 3 天后触顶，系统会从最旧的未保护录像开始清理。建议现在导出或下调保留天数。</td></tr>
+              <tr><td>95%</td><td>磁盘空间不足，已暂停接收新录像；性能打点与日志继续采集。请立即导出或清理。</td></tr>
+              <tr><td>调整确认</td><td>改为 7 天后，将立即删除 428 个会话、约 33.8 GB 录像，且不可恢复。证据标记的 12 条和最近 3 次 fail 不受影响。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============ 5. 落地 ============ -->
+      <section class="panel" id="panel-plan">
+        <div class="section">
+          <div class="section-head"><div><h3>分两期落地，一期不用动业务代码</h3>
+            <p>先把「看得见、算得清」做出来；策略入库和热生效放二期，避免一次改动太大。</p></div></div>
+          <div class="cols-2">
+            <div class="note blue">
+              <b>一期（只读 + 告警，改动最小）</b><br>
+              · 新增「存储与保留」页，展示三类占用、当前参数、下次清理时间<br>
+              · 修正测试页横幅与文档里「自动清理已关闭」的错误文案<br>
+              · 统一默认值，启动时打印最终生效策略<br>
+              · 阈值提示、保护名单说明、导出与手动清理仍走现有下载 + 人工删除<br>
+              <b>验收：</b>运营能在一个页面看懂「哪类快满、什么时候删、删了会怎样」。
+            </div>
+            <div class="note">
+              <b>二期（策略入库 + 热生效）</b><br>
+              · 策略表 + 管理员编辑 + 预览影响 + 审计<br>
+              · 手动清理预览、回收站、导出任务、归档索引<br>
+              · 紧急模式与暂停接收录像开关<br>
+              <b>验收：</b>改策略 5 分钟内生效；每次删除可在审计里对上；紧急模式不越界删保护数据。
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>接口与权限（给开发对齐）</h3></div></div>
+          <table>
+            <thead><tr><th style="width:38%">接口</th><th style="width:14%">权限</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code>GET /api/admin/retention</code></td><td>admin / lead</td><td>三类占用、阈值、生效策略、下次清理时间、保护数量。</td></tr>
+              <tr><td><code>PUT /api/admin/retention/{class}</code></td><td>admin</td><td>改时间/容量/保留条数；返回影响预览；需二次确认。</td></tr>
+              <tr><td><code>POST /api/admin/storage/purge/preview</code></td><td>admin</td><td>按项目/版本/类型/时间预览，返回会删与受保护数量。</td></tr>
+              <tr><td><code>POST /api/admin/storage/purge</code></td><td>admin</td><td>执行手动清理，需 confirm_token；写入回收站与审计。</td></tr>
+              <tr><td><code>POST /api/admin/storage/exports</code></td><td>admin</td><td>创建导出任务，返回任务 id；异步打包。</td></tr>
+              <tr><td><code>POST /api/admin/storage/emergency</code></td><td>admin</td><td>紧急时暂停/恢复接收录像，记录原因。</td></tr>
+            </tbody>
+          </table>
+          <div class="note" style="margin-top:12px">
+            权限沿用现有角色模型：admin 可改；lead 只读；tester 不显示入口。
+            删除类接口要求 <code>confirm_token</code>，并与 CSRF/登录态一起校验。
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><div><h3>验收清单</h3></div></div>
+          <div class="cols-2">
+            <div class="note">□ 三类数据默认都有上限，不再出现「一类永久」<br>
+              □ 界面显示的值 = 实际生效值，并标注来源<br>
+              □ 到达阈值只提示、不误删；提示文案与行为一致</div>
+            <div class="note">□ 任何清理都不碰保护名单，可用小容量参数复现验证<br>
+              □ 录像/日志整组删除，不停留半组文件<br>
+              □ 手动清理有预览、确认词、回收站与审计</div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- 抽屉：修改策略 -->
+<div class="overlay" id="overlay" onclick="closeDrawer()"></div>
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <h3 id="drawer-title">修改「fail 录像」保留策略</h3>
+    <p id="drawer-sub">保存后 5 分钟内生效；已过期数据会在下一次清理时删除。</p>
+  </div>
+  <div class="drawer-body">
+    <div class="form-block">
+      <div class="fb-title">时间与容量</div>
+      <div class="form-grid">
+        <label class="field"><span>保留天数</span><input id="d-days" type="number" min="1" max="365" value="14"></label>
+        <label class="field"><span>容量上限（GB）</span><input id="d-gb" type="number" min="1" max="2000" value="80"></label>
+      </div>
+    </div>
+    <div class="form-block" id="drawer-keep-block">
+      <div class="fb-title">长期保留（按数量，不受天数影响）</div>
+      <div class="form-grid">
+        <label class="field"><span id="d-keep-label">每个用例保留最近几次 fail</span><input id="d-keep" type="number" min="0" max="200" value="3"></label>
+        <label class="field"><span>证据标记</span>
+          <div style="height:32px;display:flex;align-items:center;gap:8px">
+            <label class="switch"><input type="checkbox" checked disabled><span></span></label>
+            <span class="mini">永久保留（不可关闭）</span>
+          </div>
+        </label>
+      </div>
+    </div>
+    <div class="note" id="drawer-samples-note" hidden>
+      打点的 1 分钟聚合保留 180 天、会话汇总永久，属于固定分级，不在本抽屉调整；
+      如需按项目单独设置，走「按项目覆盖」入口（二期）。
+    </div>
+    <div class="impact" id="impact">
+      <div class="i-title" id="impact-title">影响预览</div>
+      <ul id="impact-list">
+        <li>当前 860 个会话 / 68.2 GB，上限 80 GB</li>
+        <li>按 14 天：无到期数据，本次不会删除</li>
+        <li class="i-ok">证据标记 12 条、每用例最近 3 次 fail 均受保护</li>
+      </ul>
+    </div>
+    <div class="form-block">
+      <div class="fb-title">来源</div>
+      <div class="kv"><b>当前生效</b><span id="d-source">启动参数 <code>--artifact-days 30</code>（与界面 14 天不一致，以界面为准）</span></div>
+      <div class="kv"><b>保存后</b><span>界面配置优先，重启仍生效；启动参数只作为首次默认值</span></div>
+    </div>
+    <div class="danger-zone" id="drawer-warn" hidden>
+      保留天数低于 7 天，会删掉当前仍在排查的失败证据。请确认团队已不再需要这些录像。
+    </div>
+  </div>
+  <div class="drawer-foot">
+    <button class="btn" onclick="closeDrawer()">取消</button>
+    <button class="btn primary" onclick="savePolicy()">保存并应用</button>
+  </div>
+</aside>
+
+<div class="toast" id="toast"></div>
+
+<script>
+  const state = { role: 'admin', demo: 'ok', tab: 'policy', policy: { class: 'videos', days: 14, gb: 80, keep: 3 } };
+
+  function $(id) { return document.getElementById(id); }
+
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('on');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('on'), 2600);
+  }
+
+  function switchTab(name) {
+    state.tab = name;
+    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === name));
+    document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('on', p.id === 'panel-' + name));
+    if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+  // ---- 角色 ----
+  document.querySelectorAll('#role-switch button').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.role = b.dataset.role;
+      document.querySelectorAll('#role-switch button').forEach((x) => x.classList.toggle('on', x === b));
+      applyRole();
+    });
+  });
+
+  function applyRole() {
+    document.body.classList.toggle('tester', state.role === 'tester');
+    const note = $('role-note');
+    document.querySelectorAll('.admin-only').forEach((el) => { el.disabled = state.role !== 'admin'; });
+    if (state.role === 'admin') {
+      note.innerHTML = '<b>管理员</b><span>可修改阈值与保留策略、执行手动清理和导出。所有删除都会记录审计。</span>';
+    } else if (state.role === 'lead') {
+      note.innerHTML = '<b>主管（只读）</b><span>可查看占用、策略和审计；修改、清理、导出仅管理员可用。需要调整请联系管理员。</span>';
+    }
+    if (state.role === 'tester') { closeDrawer(); }
+  }
+
+  // ---- 演示状态 ----
+  const states = {
+    ok: {
+      pill: ['ok', '存储健康'],
+      banner: ['ok', '✓', '存储健康：总占用 89.4 GB，磁盘剩余 372 GB',
+        '三类数据都在阈值内。下一次自动清理：今天 03:00；下一次容量回收：每周日 03:00。',
+        '<button class="btn sm" onclick="switchTab(\'capacity\')">查看规则</button>']
+    },
+    warn: {
+      pill: ['warn', '录像接近上限'],
+      banner: ['warn', '!', 'fail 录像已用 85%（68.2 / 80 GB），预计 3 天后触顶',
+        '系统会按顺序删除最旧的未保护录像。建议现在导出，或把保留天数从 14 天下调到 10 天。',
+        '<button class="btn sm primary" onclick="openDrawer(\'videos\')">调整策略</button><button class="btn sm" onclick="switchTab(\'cleanup\')">去导出</button>']
+    },
+    bad: {
+      pill: ['bad', '已暂停接收录像'],
+      banner: ['bad', '!', '磁盘剩余 8.2 GB，低于 10 GB 红线，已暂停接收新录像',
+        '性能打点与 fail 日志继续采集。请立即导出或手动清理；处理完成后在「容量与预警」页恢复接收录像。',
+        '<button class="btn sm primary" onclick="switchTab(\'cleanup\')">立即处理</button>']
+    }
+  };
+
+  document.querySelectorAll('#state-switch button').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.demo = b.dataset.state;
+      document.querySelectorAll('#state-switch button').forEach((x) => x.classList.toggle('on', x === b));
+      renderState();
+    });
+  });
+
+  function renderState() {
+    const s = states[state.demo];
+    const pill = $('status-pill');
+    pill.className = 'pill ' + s.pill[0];
+    pill.innerHTML = '<i></i>' + s.pill[1];
+    const b = $('banner');
+    b.className = 'banner ' + s.banner[0];
+    $('banner-ico').textContent = s.banner[1];
+    $('banner-title').textContent = s.banner[2];
+    $('banner-body').textContent = s.banner[3];
+    const acts = $('banner-actions');
+    acts.innerHTML = state.role === 'admin' ? s.banner[4] : '';
+  }
+
+  // ---- 抽屉 ----
+  const titles = {
+    samples: ['修改「性能打点」保留策略', '原始明细到期后转 1 分钟聚合，会话汇总永久保留。'],
+    logs: ['修改「fail 日志」保留策略', '仅保留失败会话；非 fail 结单立即删除。'],
+    videos: ['修改「fail 录像」保留策略', '按 run 整组删除，证据标记与最近 3 次 fail 永久优先。']
+  };
+
+  function openDrawer(cls) {
+    if (state.role !== 'admin') { toast('仅管理员可修改策略'); return; }
+    state.policy.class = cls;
+    $('drawer-title').textContent = titles[cls][0];
+    $('drawer-sub').textContent = titles[cls][1];
+    const preset = cls === 'logs' ? [14, 20, 50] : cls === 'samples' ? [30, 20, 0] : [14, 80, 3];
+    state.policy.days = preset[0];
+    $('d-days').value = preset[0];
+    $('d-gb').value = preset[1];
+    $('d-keep').value = preset[2];
+    $('d-keep').disabled = cls !== 'videos' && cls !== 'logs';
+    $('drawer-keep-block').hidden = cls === 'samples';
+    $('drawer-samples-note').hidden = cls !== 'samples';
+    $('d-keep-label').textContent = cls === 'logs' ? '每个项目保留最近几条 fail 日志' : '每个用例保留最近几次 fail';
+    $('d-source').innerHTML = cls === 'samples'
+      ? '启动参数 <code>--keep-days 0</code>（永久保留，无时间上限）'
+      : cls === 'logs'
+        ? '启动参数 <code>--log-days 30</code>（与界面 14 天不一致，以界面为准）'
+        : '启动参数 <code>--artifact-days 30</code>（与界面 14 天不一致，以界面为准）';
+    $('drawer-warn').hidden = true;
+    updateImpact();
+    $('drawer').classList.add('on');
+    $('overlay').classList.add('on');
+    $('drawer').setAttribute('aria-hidden', 'false');
+  }
+
+  function closeDrawer() {
+    $('drawer').classList.remove('on');
+    $('overlay').classList.remove('on');
+    $('drawer').setAttribute('aria-hidden', 'true');
+  }
+
+  function updateImpact() {
+    const days = Math.max(1, parseInt($('d-days').value || '14', 10));
+    const gb = Math.max(1, parseFloat($('d-gb').value || '80'));
+    const cls = state.policy.class;
+    const baseDays = 14;
+    const perDay = cls === 'videos' ? 61 : cls === 'logs' ? 132 : 0;
+    const perGroupGb = cls === 'videos' ? 0.079 : 0.007;
+    const removed = Math.max(0, Math.round((baseDays - days) * perDay));
+    const freed = (removed * perGroupGb).toFixed(1);
+    const total = cls === 'videos' ? 860 : cls === 'logs' ? 1842 : 3860;
+    const capNow = cls === 'videos' ? 68.2 : cls === 'logs' ? 12.8 : 8.4;
+    const list = $('impact-list');
+    const head = $('impact-title');
+    if (cls === 'samples') {
+      head.textContent = '影响预览';
+      const rows = Math.max(0, Math.round((30 - days) * 4.2));
+      const freedS = Math.max(0, (30 - days) * 0.2).toFixed(1);
+      const changeS = rows > 0
+        ? '改为原始 ' + days + ' 天后：下一次清理约删 ' + rows + ' 万行明细，释放约 ' + freedS + ' GB'
+        : (days > 30
+            ? '放宽到 ' + days + ' 天：本次不删，后续明细多保留 ' + (days - 30) + ' 天'
+            : '与当前一致，本次不会删除任何数据');
+      list.innerHTML =
+        '<li>当前数据库 8.4 GB，容量上限 ' + gb + ' GB</li>' +
+        '<li>' + changeS + '</li>' +
+        '<li class="i-ok">会话汇总、session_stats、最近 7 天数据、未结单会话均不受影响</li>';
+    } else {
+      head.textContent = '影响预览';
+      const change = removed > 0
+        ? '改为 ' + days + ' 天：将立即删除 ' + removed + ' 个会话，释放约 ' + freed + ' GB'
+        : (days > baseDays
+            ? '改为 ' + days + ' 天：无到期数据，本次不删，仅放宽后续保留'
+            : '与当前一致，本次不会删除任何数据');
+      list.innerHTML =
+        '<li>当前 ' + total + ' 个会话 / ' + capNow + ' GB，容量上限 ' + gb + ' GB</li>' +
+        '<li>' + change + '</li>' +
+        '<li class="i-ok">证据标记 12 条、' + (cls === 'logs'
+          ? '每个项目最近 ' + ($('d-keep').value || 50) + ' 条 fail 日志'
+          : '每个用例最近 ' + ($('d-keep').value || 3) + ' 次 fail') + '、最近 7 天数据受保护</li>';
+    }
+    $('drawer-warn').hidden = !(cls !== 'samples' && days < 7);
+  }
+
+  ['d-days', 'd-gb', 'd-keep'].forEach((id) => $(id).addEventListener('input', updateImpact));
+
+  function savePolicy() {
+    if (state.role !== 'admin') { toast('仅管理员可修改策略'); return; }
+    const cls = state.policy.class;
+    const days = $('d-days').value;
+    closeDrawer();
+    toast('策略已保存：' + (cls === 'videos' ? '录像' : cls === 'logs' ? '日志' : '打点') +
+      ' 保留 ' + days + ' 天，5 分钟内生效');
+    const rows = document.querySelectorAll('#panel-policy tbody tr');
+    const idx = cls === 'videos' ? 2 : cls === 'logs' ? 1 : 0;
+    if (rows[idx] && cls !== 'samples') {
+      rows[idx].querySelector('td:nth-child(3) b').textContent = days + ' 天';
+    }
+  }
+
+  // ---- 手动清理 ----
+  function previewPurge() {
+    if (state.role !== 'admin') { toast('仅管理员可执行清理'); return; }
+    $('purge-preview').hidden = false;
+    $('purge-preview').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  function hidePurge() { $('purge-preview').hidden = true; $('purge-confirm').value = ''; }
+  function doPurge() {
+    if (state.role !== 'admin') { toast('仅管理员可执行清理'); return; }
+    if ($('purge-confirm').value.trim() !== '清理') {
+      toast('请输入「清理」两个字以确认');
+      $('purge-confirm').focus();
+      return;
+    }
+    hidePurge();
+    toast('已清理 214 个会话，释放 31.6 GB；可在回收站 7 天内恢复');
+  }
+
+  // ---- 复制 ----
+  function copyText(id, btn) {
+    const text = $(id).innerText;
+    const done = () => { btn.textContent = '已复制'; setTimeout(() => (btn.textContent = '复制'), 1500); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(fallback);
+    } else { fallback(); }
+    function fallback() {
+      const ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) { toast('复制失败，请手动选择文本'); }
+      document.body.removeChild(ta);
+    }
+  }
+
+  // ---- 初始化 ----
+  applyRole();
+  renderState();
+  const initial = (location.hash || '').replace('#', '');
+  if (['policy', 'capacity', 'cleanup', 'copy', 'plan'].includes(initial)) switchTab(initial);
+</script>
+</body>
+</html>
