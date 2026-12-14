@@ -3600,7 +3600,8 @@ def _report_params(fields):
     }
 
 
-def _report_options(handler, hub, query):
+def _report_options(handler, hub, principal, query):
+    report_store.require_admin(principal)
     project_id = _int_field(_q(query, "project_id", ""), "project_id", 1)
     version_id = _int_field(_q(query, "version_id", ""), "version_id", 1)
     project = hub.store.get_project(project_id)
@@ -3669,10 +3670,9 @@ def _report_list(handler, hub, principal, query):
 
 
 def _report_create(handler, hub, principal):
+    report_store.require_admin(principal)
     fields, filename, blob = _report_multipart(handler)
     params = _report_params(fields)
-    if params["defect_mode"] == "customer":
-        report_store.require_admin(principal)
     if params["defect_mode"] == "customer":
         if not blob:
             raise ApiError(400, "customer_file_required", "请上传客户清单")
@@ -7157,7 +7157,7 @@ _TESTER_GET = ("bootstrap", "cases", "cases/tree", "cases/types", "cases/ids",
                "workstation/session/current",
                "workstation/notify/poll", "exec/notify/poll")
 _TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
-                "app/report", "bugs", "reports",
+                "app/report", "bugs",
                 "workstation/login", "workstation/heartbeat",
                 "workstation/logout", "workstation/bind-code",
                 "workstation/agent/bind", "workstation/agent/heartbeat",
@@ -7170,7 +7170,7 @@ _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
                   r"bugs/\d+/package/parts/\d+/download",
                   r"bugs/\d+/regression", r"recorders",
                   r"workstation/session/\d+",
-                  r"reports", r"reports/options", r"reports/\d+/download")
+                  r"reports", r"reports/\d+/download")
 _TESTER_POST_RE = (r"runs/[^/]+/(result|cancel|rec)",
                    r"bugs/\d+/package",
                    r"bugs/\d+/regression/result",
@@ -7416,7 +7416,7 @@ def handle(handler, method, path, query):
             if route == "app/version":
                 return _app_version(handler, query)
             if route == "reports/options":
-                return _report_options(handler, hub, query)
+                return _report_options(handler, hub, principal, query)
             if route == "reports":
                 return _report_list(handler, hub, principal, query)
             m = re.fullmatch(r"reports/(\d+)/download", route)

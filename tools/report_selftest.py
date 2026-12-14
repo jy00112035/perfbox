@@ -207,6 +207,9 @@ def main():
     check(len(wb.sheetnames) == 11, "应生成 11 个页签")
     check(wb["07 缺陷清单"].cell(row=4, column=1).value == 1, "07 序号错误")
     check(wb["07 缺陷清单"].cell(row=144, column=1).value == 141, "07 应为 141 行")
+    check(all(wb["07 缺陷清单"].cell(row=r, column=c).value is not None
+              for r in range(4, 145) for c in range(1, 11)),
+          "07 实际数据行不能留空白")
     dv = [str(d.sqref) for d in wb["07 缺陷清单"].data_validations.dataValidation]
     check(any("F4:F144" in ref for ref in dv), "07 验证范围应为 F4:F144: %s" % dv)
     check(wb["06 缺陷统计"]["C4"].value == 21, "06 致命计数错误")
@@ -264,6 +267,9 @@ def main():
     check(cwb["06 缺陷统计"]["B5"].value == "—", "客户模式 B5 应为 —")
     check(cwb["06 缺陷统计"]["B7"].value == "—", "客户模式遗留应为 —")
     check(cwb["07 缺陷清单"].cell(row=99, column=1).value == 96, "客户 07 应 96 行")
+    check(all(cwb["07 缺陷清单"].cell(row=r, column=c).value is not None
+              for r in range(4, 100) for c in range(1, 11)),
+          "客户 07 实际数据行不能留空白")
     cdv = [str(d.sqref) for d in cwb["07 缺陷清单"].data_validations.dataValidation]
     check(any("F4:F99" in ref for ref in cdv), "客户验证范围应为 F4:F99: %s" % cdv)
     check("客户未提供关闭状态" in cwb["06 缺陷统计"]["A8"].value, "客户 06 说明缺失")
@@ -284,13 +290,22 @@ def main():
     # Permission matrix and formula injection.
     tester = {"role": "tester", "person_id": 1, "legacy": False}
     lead = {"role": "lead", "person_id": 1, "legacy": False}
-    check(testapi._permission_problem(tester, "GET", "reports") == "", "tester 应能看列表")
+    check(testapi._permission_problem(tester, "GET", "reports") == "",
+          "tester 应能看自己的报告列表")
+    check(testapi._permission_problem(tester, "POST", "reports") == "forbidden",
+          "tester 不应能生成报告")
+    check(testapi._permission_problem(tester, "GET", "reports/options") ==
+          "forbidden", "tester 不应能访问生成参数")
     check(testapi._permission_problem(tester, "GET", "reports/1/download") == "",
-          "tester 应能下载")
+          "tester 下载入口应放行，归属在对象层校验")
     check(testapi._permission_problem(tester, "GET", "reports/1/source") == "forbidden",
           "tester 不应能下载源文件")
     check(testapi._permission_problem(tester, "DELETE", "reports/1") == "forbidden",
           "tester 不应能删除")
+    check(testapi._permission_problem(lead, "POST", "reports") == "",
+          "lead 应能生成报告")
+    check(testapi._permission_problem(lead, "GET", "reports/options") == "",
+          "lead 应能访问生成参数")
     check(testapi._permission_problem(lead, "GET", "reports/1/source") == "",
           "lead 应能下载源文件")
     check(testapi._permission_problem(lead, "DELETE", "reports/1") == "",
@@ -331,6 +346,9 @@ def main():
     zwb = load_workbook(zero_path)
     check(zwb["06 缺陷统计"]["C4"].value == 0, "0 条缺陷应写 0")
     check(zwb["06 缺陷统计"]["B6"].value == 0, "0 条已拒绝应为 0")
+    check(zwb["07 缺陷清单"]["A4"].value == "本周期无缺陷记录", "0 条缺陷提示缺失")
+    check(all(zwb["07 缺陷清单"].cell(row=4, column=c).value is not None
+              for c in range(1, 11)), "0 条缺陷时第 4 行不能留空白")
     check(zwb["08 性能-玩法"]["B5"].value == "本次未采集", "无性能应写本次未采集")
     check(zwb["09 性能-长时"]["B5"].value == "本次未采集", "无长时应写本次未采集")
 
@@ -352,6 +370,20 @@ def main():
     check(any(item["id"] == rid for item in listed["items"]), "tester 应看到自己的报告")
     check(report_store.require_view(store, {"role": "tester", "person_id": 1,
                                             "legacy": False}, rid), "tester 应能看自己的报告")
+    others = report_store.create_report(store, {
+        "project_id": 1, "version_id": 1, "project_name": "合成项目",
+        "version_name": "v1.0", "defect_mode": "system", "created_by": 2,
+        "created_by_name": "李四", "created_at": time.time(),
+        "filename": "others.xlsx", "file_size": 0, "params": {},
+    })
+    check(all(item["id"] != others for item in listed["items"]),
+          "tester 不应看到别人创建的报告")
+    try:
+        report_store.require_view(store, {"role": "tester", "person_id": 1,
+                                          "legacy": False}, others)
+        raise AssertionError("tester 不应能看别人的报告")
+    except names.ReportError as exc:
+        check(exc.status == 403, "别人报告对 tester 应为 403")
     customer_row = report_store.create_report(store, {
         "project_id": 1, "version_id": 1, "project_name": "合成项目",
         "version_name": "v1.0", "defect_mode": "customer", "created_by": 1,
@@ -438,9 +470,16 @@ def main():
             "date_to": "2026-12-10", "cutoff": "2026-12-10 14:43",
             "defect_mode": "system", "perf_modules": '["Gameplay"]',
             "long_session_id": "sess-long"}
+    denied = FakeHandler(*multipart(base))
+    try:
+        testapi._report_create(denied, hub, {"role": "tester", "person_id": 1,
+                                             "name": "张三", "legacy": False})
+        raise AssertionError("tester POST 生成应被拒绝")
+    except names.ReportError as exc:
+        check(exc.status == 403, "tester POST 生成应为 403")
     boundary, body = multipart(base)
     handler = FakeHandler(boundary, body)
-    testapi._report_create(handler, hub, {"role": "tester", "person_id": 1,
+    testapi._report_create(handler, hub, {"role": "lead", "person_id": 1,
                                           "name": "张三", "legacy": False})
     check(handler.status == 201, "报告创建应返回 201")
     created = handler.payload["report"]

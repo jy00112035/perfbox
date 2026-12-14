@@ -143,7 +143,7 @@ def require_view(store, principal, report_id):
 
 def require_admin(principal):
     if principal.get("legacy") or principal.get("role") not in ("admin", "lead"):
-        raise ReportError(403, "forbidden", "只有管理员或测试负责人可以操作客户报告")
+        raise ReportError(403, "forbidden", "只有管理员或测试负责人可以执行该操作")
 
 
 def list_reports(store, principal, project_id=0, version_id=0, limit=100,

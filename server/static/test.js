@@ -3555,13 +3555,16 @@
   }
 
   async function loadReportsPage() {
+    if (state.role === 'tester') {
+      $('report-gen-panel').hidden = true;
+      $('report-readonly').hidden = false;
+      await loadReportHistory();
+      return;
+    }
+    $('report-gen-panel').hidden = false;
+    $('report-readonly').hidden = true;
     reportDefaults();
     const mode = $('report-mode');
-    if (state.role === 'tester') {
-      const opt = mode.querySelector('option[value="customer"]');
-      if (opt) { opt.disabled = true; opt.hidden = true; }
-      if (mode.value === 'customer') mode.value = 'system';
-    }
     $('report-file-wrap').hidden = mode.value !== 'customer';
     if (!state.reportProjects.length) {
       const data = await api('/api/test/projects?all=1');

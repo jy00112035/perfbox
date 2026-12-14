@@ -916,7 +916,7 @@
 
   <!-- 测试报告 -->
   <section class="sheet" id="sheet-reports">
-    <div class="panel">
+    <div class="panel" id="report-gen-panel">
       <div class="panel-head"><h2>生成测试报告</h2>
         <span class="err-meta" id="report-meta">—</span></div>
       <div class="controls">
@@ -944,6 +944,9 @@
         <button class="btn primary" id="report-generate">生成报告</button>
         <span class="err-meta" id="report-effective">—</span>
       </div>
+    </div>
+    <div class="panel" id="report-readonly" hidden>
+      <span class="hint">报告生成仅管理员/测试负责人可用；测试员只能查看和下载自己创建的系统版报告。</span>
     </div>
     <div class="panel">
       <div class="panel-head"><h2>历史报告</h2>

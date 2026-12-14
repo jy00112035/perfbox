@@ -34,6 +34,12 @@ def _text_cell(cell, value):
         cell.data_type = "s"
 
 
+def _dash(value):
+    """Missing values must be visibly marked, never left blank."""
+    text = "" if value is None else str(value)
+    return text if text.strip() else "—"
+
+
 def _copy_style(src, dst):
     if src.has_style:
         dst._style = copy(src._style)
@@ -209,8 +215,8 @@ def _fill_03(ws, data):
                                               "skip", "duplicate")):
                 ws.cell(row=row, column=col).value = int(bucket.get(key, 0))
         else:
-            for col in range(1, 7):
-                ws.cell(row=row, column=col).value = None
+            for col in range(1, 8):
+                ws.cell(row=row, column=col).value = "—"
     if not days:
         ws["A14"] = "本次未采集"
     for col in range(2, 7):
@@ -258,11 +264,11 @@ def _fill_04(ws, data):
                 '=IF(COUNT(B%d:C%d)=0,"",B%d+C%d)' % (row, row, row, row))
             ws.cell(row=row, column=8).value = (
                 '=IF(OR(G%d="",G%d=0),"—",C%d/G%d)' % (row, row, row, row))
-            ws.cell(row=row, column=9).value = ""
+            ws.cell(row=row, column=9).value = "—"
             ws.cell(row=row, column=8).number_format = PCT
         else:
             for col in range(1, 10):
-                ws.cell(row=row, column=col).value = None
+                ws.cell(row=row, column=col).value = "—"
     ws.cell(row=total_row, column=1).value = "合计"
     for col in range(2, 7):
         letter = get_column_letter(col)
@@ -287,13 +293,15 @@ def _fill_05(ws, data):
         if i < len(items):
             item = items[i]
             ws.cell(row=row, column=1).value = item["case_no"] or "未编号"
-            ws.cell(row=row, column=2).value = item["title"]
-            ws.cell(row=row, column=3).value = item["status"]
-            ws.cell(row=row, column=4).value = item["note"]
+            ws.cell(row=row, column=2).value = _dash(item["title"])
+            ws.cell(row=row, column=3).value = _dash(item["status"])
+            ws.cell(row=row, column=4).value = _dash(item["note"])
         else:
             for col in range(1, 5):
-                ws.cell(row=row, column=col).value = None
+                ws.cell(row=row, column=col).value = "—"
     if not items:
+        for col in range(2, 5):
+            ws.cell(row=5, column=col).value = None
         ws["A5"] = "本批无网络异常用例"
         ws.merge_cells("A5:D5")
     rest = items[20:]
@@ -303,6 +311,8 @@ def _fill_05(ws, data):
         for item in rest:
             dist[item["status"]] = dist.get(item["status"], 0) + 1
         ws["D25"] = "；".join("%s %d" % (k, v) for k, v in sorted(dist.items()))
+    else:
+        ws["D25"] = "—"
     counts = data["network_counts"]
     for row, key in zip(range(27, 33), ("pass", "fail", "blocked", "skip",
                                         "duplicate", "未执行")):
@@ -342,8 +352,8 @@ def _fill_06(ws, data):
             ws.cell(row=row, column=1).value = modules[i][0]
             ws.cell(row=row, column=2).value = int(modules[i][1])
         else:
-            ws.cell(row=row, column=1).value = None
-            ws.cell(row=row, column=2).value = None
+            ws.cell(row=row, column=1).value = "—"
+            ws.cell(row=row, column=2).value = "—"
     ws["B32"].value = '=IF(COUNT(B12:B31)=0,"—",SUM(B12:B31))'
 
 
@@ -361,11 +371,12 @@ def _fill_07(ws, data):
         row = 4 + i
         if i < len(rows):
             item = rows[i]
-            values = [i + 1, item.get("firmware", ""), item.get("app_version", ""),
-                      item.get("module", ""), item.get("description", ""),
-                      item.get("severity", ""), item.get("case_no", ""),
-                      item.get("creator") or item.get("reporter", ""),
-                      item.get("created_at", ""), item.get("note", "")]
+            values = [i + 1, _dash(item.get("firmware")),
+                      _dash(item.get("app_version")),
+                      _dash(item.get("module")), _dash(item.get("description")),
+                      _dash(item.get("severity")), _dash(item.get("case_no")),
+                      _dash(item.get("creator") or item.get("reporter")),
+                      _dash(item.get("created_at")), _dash(item.get("note"))]
             for col, value in enumerate(values, start=1):
                 cell = ws.cell(row=row, column=col)
                 if col == 1:
@@ -374,9 +385,11 @@ def _fill_07(ws, data):
                     _text_cell(cell, value)
         else:
             for col in range(1, 11):
-                ws.cell(row=row, column=col).value = None
+                ws.cell(row=row, column=col).value = "—"
     if not rows:
         ws["A4"] = "本周期无缺陷记录"
+        for col in range(2, 11):
+            ws.cell(row=4, column=col).value = "—"
     elif len(rows) > 50:
         for i in range(50, len(rows)):
             ws.row_dimensions[4 + i].height = ws.row_dimensions[53].height
@@ -454,7 +467,7 @@ def _fill_09(ws, data):
             ws.cell(row=row, column=2).value = "本次未采集"
         for row in range(17, 37):
             for col in range(1, 10):
-                ws.cell(row=row, column=col).value = None
+                ws.cell(row=row, column=col).value = "—"
         data["_09_total_row"] = 37
         return
     sess = long_data["session"]
@@ -527,7 +540,7 @@ def _fill_09(ws, data):
             ws.cell(row=row, column=4).number_format = PCT
         else:
             for col in range(1, 10):
-                ws.cell(row=row, column=col).value = None
+                ws.cell(row=row, column=col).value = "—"
     last = total_row - 1
     ws.cell(row=total_row, column=1).value = "合计/均值"
     ws.cell(row=total_row, column=2).value = (
