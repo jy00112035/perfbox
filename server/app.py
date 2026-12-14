@@ -834,6 +834,24 @@ class Hub:
             if not run:
                 return
             self.store.set_run_rec(run_id, state, reason)
+            if state == "started":
+                # V1 §3.4 E30：录制端自报工位与注册表不符只告警，不改归属。
+                uid = self.recorder_uid.get(conn)
+                rec = self.store.get_recorder(uid) if uid else {}
+                run_station = int(run.get("station_id") or 0)
+                rec_station = int((rec or {}).get("station_id") or 0)
+                if uid and run_station and rec_station and \
+                        run_station != rec_station and not self.store.has_notify(
+                            "ADMIN", "RECORDER_STATION_MISMATCH", run_id):
+                    self.store.add_notify(
+                        "ADMIN", "", "RECORDER_STATION_MISMATCH",
+                        "录制工位不一致",
+                        "录制端 %s 注册在 %s，本次录制属于 %s，请核对工位号"
+                        % ((rec or {}).get("name") or uid,
+                           (rec or {}).get("station_name") or rec_station,
+                           (self.store.get_station(run_station) or {}).get("name")
+                           or run_station),
+                        run_id)
             self.broadcast({"type": "rec_event", "run_id": run_id,
                             "event": event, "reason": reason,
                             "station_id": run.get("station_id")})
@@ -1411,6 +1429,22 @@ def _retention_loop(store, days, artifact_days=0, artifact_gb=0,
             print("[retention] log cleanup failed: %s" % exc)
 
 
+def _workstation_patrol_loop(store, every=10.0):
+    """V1 工位会话巡检：离线判定、宽限到期、申请超时、绑定码过期。
+
+    幂等，允许重复执行；单次批量上限由 patrol_workstation_sessions 控制。
+    """
+    while True:
+        time.sleep(every)
+        try:
+            closed = testapi.patrol_workstation_sessions(store)
+            if closed:
+                print("[workstation] auto-released %d stale session(s)"
+                      % len(closed))
+        except Exception as exc:  # noqa: BLE001 - 巡检绝不能杀服务
+            print("[workstation] patrol failed: %s" % exc)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="0.0.0.0")
@@ -1509,6 +1543,8 @@ def main():
                                args.artifact_gb, args.log_days, args.log_gb),
                          daemon=True).start()
     srv = Server((args.host, args.port), Handler, store, args.token)
+    threading.Thread(target=_workstation_patrol_loop, args=(store,),
+                     daemon=True).start()
     srv.hub.log_devices = log_devices
     srv.hub.log_full = bool(args.log_full)
     srv.hub.log_max_total_bytes = max(0, int(args.log_max_total_mb)) * 1024 * 1024

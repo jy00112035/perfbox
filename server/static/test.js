@@ -31,7 +31,8 @@
     projectsAll: [], scopeProjectId: 0,
     versionDiff: null, importDigest: "",
     conn: null, connOpen: "",
-    home: null, homeFilter: "", homeStation: null,
+    home: null, homeFilter: "", homeStation: null, wsFilter: "",
+    wsAction: null, wsSid: 0, wsCode: null,
     onlineDevices: [], rebind: null,
     historyResults: [], logCaseId: 0,
     resultPage: 1, resultPageSize: 50, resultTotal: 0,
@@ -1607,6 +1608,11 @@
       } else if (r.video_state === 'discarded') {
         video = '<span class="status-tag expired" title="只有 fail 保留录像">不保留</span>';
       }
+      if (r.recording) {
+        video += '<div class="mono">' + (r.recording.unknown
+          ? '归属未知' : '归属 ' + esc(r.recording.user_name || '')) +
+          (r.recording.cross_session ? ' · 跨会话' : '') + '</div>';
+      }
       return '<tr><td class="mono">' + fmtTime(r.started_at) + '</td>' +
         '<td><button class="op-link case-link" data-case="' + r.case.id + '" ' +
         'title="查看用例完整字段">' + esc(r.case.title || ('#' + r.case.id)) +
@@ -2370,8 +2376,60 @@
       '<span class="tile-last-when">' + esc(fmtWhen(last.ended_at)) + '</span></div>';
   }
 
+  function clockText(seconds) {
+    const s = Math.max(0, Math.floor(seconds || 0));
+    const m = Math.floor(s / 60);
+    return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  // 工位会话六状态 -> 方块配色。没有会话时沿用原来的运行状态配色。
+  const WS_TILE_CLASS = { ACTIVE: 'active', UNVERIFIED: 'unverified',
+    OFFLINE: 'ws-offline', STALE: 'stale', CLOSED: 'idle' };
+
+  function wsTileClass(row) {
+    if (!row.session) return row.locked ? 'locked' : 'idle';
+    return WS_TILE_CLASS[row.session.state] || 'idle';
+  }
+
+  function sessionTileHtml(row) {
+    const s = row.session;
+    if (!s) {
+      return row.locked
+        ? '<div class="tile-session"><div class="tile-session-head">' +
+          '<span class="ws-tag">维修锁定</span></div>' +
+          '<div class="tile-session-flags">' +
+          esc(row.lock_note || '仅管理员可操作') + '</div></div>'
+        : '';
+    }
+    const used = fmtDur(Math.max(0, (row.now || 0) - (s.started_at || row.now || 0)));
+    let flags = '';
+    if (s.state === 'OFFLINE') {
+      flags = '心跳中断 · 宽限剩余 ' + clockText(s.grace_left);
+    } else if (s.state === 'STALE') {
+      flags = '未正常结束 / 待回收';
+    } else if (s.state === 'UNVERIFIED') {
+      flags = '采集端未绑定';
+    } else if (s.agent_bound && !s.agent_online) {
+      flags = '采集端掉线，工位仍归 ' + (s.user_name || '使用者');
+    }
+    return '<div class="tile-session"><div class="tile-session-head">' +
+      '<span>' + esc(s.user_name || '未知使用者') + '</span>' +
+      '<span class="ws-tag">' + esc(s.state_text || '') + '</span>' +
+      '<span class="ws-tag">' + esc(s.code || '') + '</span></div>' +
+      '<div class="tile-session-meta"><span>已用 ' + used + '</span>' +
+      (s.task_running ? '<span>有任务在跑</span>' : '') +
+      '<span>' + (s.agent_bound
+        ? (s.agent_online ? '采集端在线' : '采集端掉线') : '采集端未绑定') +
+      '</span></div>' +
+      (flags ? '<div class="tile-session-flags' +
+        (s.state === 'ACTIVE' ? ' ok' : '') + '">' + esc(flags) + '</div>' : '') +
+      '</div>';
+  }
+
   function tileHtml(row) {
     const st = row.state || 'idle';
+    const cls = wsTileClass(row);
+    const session = row.session;
     const run = row.run;
     let body = '';
     if (run) {
@@ -2418,10 +2476,15 @@
       ? [row.recorder_model, row.recorder_station_name || (row.recorder.station_id ? '' : '可跨工位'),
          row.recorder_name].filter(Boolean).join(' · ')
       : '这台工位还没有登记录制手机';
-    return '<button class="tile ' + esc(st) + '" data-station="' + row.station_id + '">' +
+    const stateLabel = session
+      ? (session.state_text || '') +
+        (session.state === 'UNVERIFIED' ? ' · 未绑采集端' : '')
+      : (row.locked ? '维修锁定' : '空闲');
+    return '<button class="tile ' + esc(cls) + '" data-station="' + row.station_id + '">' +
       '<div class="tile-head"><span class="tile-name">' + esc(row.name || '未命名工位') + '</span>' +
-      '<span class="tile-state">' + esc(row.state_text || '') + '</span></div>' +
-      '<div class="tile-device">' + esc(row.device || '未记录设备') + '</div>' + body +
+      '<span class="tile-state">' + esc(stateLabel) + '</span></div>' +
+      '<div class="tile-device">' + esc(row.device || '未记录设备') + '</div>' +
+      sessionTileHtml(row) + body +
       '<div class="tile-lamps">' +
       homeLamp('agent', row.agent, boxText, row.agent.online
         ? (row.device || '未记录设备') + ' · 在线'
@@ -2457,8 +2520,15 @@
       cards.push({ key: 'duplicate', label: '重复', value: today.duplicate,
         unit: '条', sub: '单列，不计失败 →' });
     }
+    const ws = data.workstation || {};
+    const wsPending = (ws.pending_requests || 0) + (ws.stale || 0) + (ws.unbound || 0);
+    cards.push({ key: 'ws_pending', label: '工位待处理', value: wsPending,
+      unit: '条', sub: (ws.pending_requests || 0) + ' 条申请 · ' +
+        (ws.stale || 0) + ' 个异常 · ' + (ws.unbound || 0) + ' 个待补绑' });
     $('home-ledger').innerHTML = cards.map((c) =>
-      '<button class="ledger-card ' + c.key + (state.homeFilter === c.key ? ' on' : '') +
+      '<button class="ledger-card ' + c.key +
+      (c.key === 'ws_pending' ? (state.wsFilter === 'pending' ? ' on' : '')
+        : (state.homeFilter === c.key ? ' on' : '')) +
       '" data-ledger="' + c.key + '"><div class="ledger-k">' + c.label + '</div>' +
       '<div class="ledger-v">' + (c.value == null ? '—' : c.value) +
       '<small>' + c.unit + '</small></div>' +
@@ -2468,25 +2538,34 @@
     const all = (data.stations || []).slice().sort((a, b) =>
       ((HOME_ORDER[a.state] == null ? 9 : HOME_ORDER[a.state]) -
        (HOME_ORDER[b.state] == null ? 9 : HOME_ORDER[b.state])) || (a.station_id - b.station_id));
-    const rows = state.homeFilter === 'running'
+    let rows = state.homeFilter === 'running'
       ? all.filter((s) => s.state === 'running' || s.state === 'recording') : all;
+    if (state.wsFilter) rows = rows.filter((s) => wsFilterMatch(s, state.wsFilter));
     $('home-grid').innerHTML = rows.length
       ? rows.map((s) => tileHtml(Object.assign(
         { now: data.now, online_devices: data.online_devices || [] }, s))).join('')
       : '<div class="map-empty">没有符合条件的工位</div>';
-    $('home-clear-filter').hidden = !state.homeFilter;
+    $('home-clear-filter').hidden = !(state.homeFilter || state.wsFilter);
+    $('home-ws-filter').value = state.wsFilter || '';
 
     const running = all.filter((s) => s.state === 'running').length;
     const bad = all.filter((s) => s.state === 'error').length;
-    const down = all.filter((s) => s.state === 'offline').length;
-    $('home-hint').textContent = '共 ' + all.length + ' 台工位 · 正在跑 ' + running +
-      ' 台 · 状态异常 ' + bad + ' 台 · 掉线 ' + down + ' 台 · 每 5 秒自动刷新 · 更新于 ' +
+    const down = all.filter((s) => !(s.agent || {}).online).length;
+    const occupied = all.filter((s) => s.session).length;
+    $('home-hint').textContent = '共 ' + all.length + ' 台工位 · 会话占用 ' + occupied +
+      ' 台 · 正在跑 ' + running + ' 台 · 状态异常 ' + bad + ' 台 · 掉线 ' + down +
+      ' 台 · 每 5 秒自动刷新 · 更新于 ' +
       new Date(data.now * 1000).toLocaleTimeString('zh-CN', { hour12: false });
 
     const r = data.rules || {};
     $('home-legend').innerHTML =
-      '<span class="rule"><b>方块颜色：</b>灰 = 空闲（采集端在线、没在跑）；蓝 = 正在跑；' +
-      '橙 = 在录但没在采集（录制端在、采集端不在）；红 = 采集端掉线，或最近一次跑成异常。</span>' +
+      '<span class="rule"><b>工位会话：</b>绿 = 占用中（执行端在线、采集端已绑定）；' +
+      '黄 = 临占（采集端未绑定）；橙 = 离线占用（执行端心跳中断 60 秒，宽限 10 分钟）；' +
+      '紫 = 异常残留（超宽限未结束，可回收）；灰蓝 = 维修锁定。左上角红点数字 = 待处理申请 + ' +
+      '异常工位 + 待补绑。</span>' +
+      '<span class="rule"><b>方块颜色：</b>灰 = 空闲（没有会话占用，采集端是否在线看下面的灯）；' +
+      '蓝 = 正在跑；橙 = 在录但没在采集，或会话离线占用；' +
+      '红 = 采集端掉线，或最近一次跑成异常。</span>' +
       '<span class="rule"><b>三盏灯：</b>采集盒子按 WebSocket 连接判断，执行 App 按 ' +
       esc(r.app_online_seconds || 60) + ' 秒内有没有工位心跳判断，录制手机按 WebSocket 连接判断。' +
       '盒子显示设备名（长设备号取尾号），执行 App 显示当前测试员（未选时写「未选人员」），' +
@@ -2497,6 +2576,20 @@
       '没有正在跑的工位不会显示假进度。</span>';
   }
 
+  function wsFilterMatch(row, filter) {
+    const s = row.session;
+    if (filter === 'pending') {
+      return !!row.request || (s && (s.state === 'UNVERIFIED' || s.state === 'STALE'));
+    }
+    if (filter === 'occupied') return !!s;
+    if (filter === 'unbound') return !!s && s.state === 'UNVERIFIED';
+    if (filter === 'offline') return !!s && s.state === 'OFFLINE';
+    if (filter === 'stale') return !!s && s.state === 'STALE';
+    if (filter === 'locked') return !!row.locked;
+    if (filter === 'free') return !s && !row.locked;
+    return true;
+  }
+
   async function loadHome() {
     state.home = await api('/api/test/home');
     renderHome();
@@ -2505,6 +2598,81 @@
 
   function stationById(sid) {
     return ((state.home || {}).stations || []).find((s) => s.station_id === sid) || null;
+  }
+
+  // 抽屉里的「使用会话」：六状态、宽限、交接申请，以及按角色给出的操作入口。
+  // 强制类操作前端只是入口，服务端仍按管理员权限再校验一次。
+  function wsSectionHtml(row, data) {
+    const s = row.session;
+    const me = (state.me && state.me.person) || {};
+    const myId = Number(me.id || 0);
+    const isAdmin = state.role === 'admin';
+    const btn = (act, label, cls) => '<button class="btn' + (cls ? ' ' + cls : '') +
+      '" data-ws-action="' + act + '" data-station="' + row.station_id + '">' +
+      esc(label) + '</button>';
+    let inner = '';
+    let actions = '';
+    if (!s) {
+      inner = '<div class="drawer-row"><span>会话</span><span>' +
+        (row.locked ? '维修锁定，期间任何人无法占用' : '该工位当前没有会话') +
+        '</span></div>';
+    } else {
+      const used = fmtDur(Math.max(0, (data.now || 0) - (s.started_at || data.now || 0)));
+      inner = '<div class="drawer-row"><span>使用者</span><span>' +
+        esc(s.user_name || '未知使用者（历史数据）') + ' · ' + esc(s.code) + '</span></div>' +
+        '<div class="drawer-row"><span>状态</span><span>' + esc(s.state_text || '') +
+        (s.agent_bound ? ' · 采集端已绑定' : ' · 采集端未绑定') + '</span></div>' +
+        '<div class="drawer-row"><span>已用</span><span>' + used + '（' +
+        fmtTime(s.started_at) + ' 开始）</span></div>' +
+        '<div class="drawer-row"><span>采集端</span><span>' +
+        (s.agent_bound ? esc(s.agent_device_id) + (s.agent_online ? ' · 在线' : ' · 掉线')
+          : '未绑定') + '</span></div>' +
+        '<div class="drawer-row"><span>任务</span><span>' +
+        (s.task_running ? '有任务在跑' : '没有在跑的任务') + '</span></div>' +
+        (s.state === 'OFFLINE'
+          ? '<div class="drawer-row"><span>宽限</span><span class="ws-warn">剩余 ' +
+            clockText(s.grace_left) + '，到期转异常残留</span></div>' : '') +
+        (s.state === 'STALE'
+          ? '<div class="drawer-row"><span>处理</span><span>未正常结束 / 待回收</span></div>'
+          : '');
+      if (s.user_id === myId && s.state !== 'STALE') {
+        actions += btn('bind-code', '生成采集端绑定码');
+        actions += btn('logout', '结束我的会话');
+      } else if (s.user_id === myId && s.state === 'STALE') {
+        actions += btn('reclaim', '结束它并占用', 'primary');
+      }
+      if (row.request) {
+        const left = Math.max(0, Math.round((row.request.expires_at || 0) - (data.now || 0)));
+        inner += '<div class="drawer-row"><span>交接申请</span><span>' +
+          (row.request.to_user_id === myId ? '我已申请' : '有人申请接手') +
+          ' · ' + (left > 0 ? '剩 ' + clockText(left) : '已超时，可接管') +
+          '</span></div>';
+        if (s.user_id === myId) {
+          actions += btn('accept', '同意交接', 'primary');
+          actions += btn('reject', '拒绝交接');
+        } else if (row.request.to_user_id === myId) {
+          actions += btn('revoke', '撤回申请');
+          if (left <= 0 && !s.task_running) actions += btn('takeover', '现在接管', 'primary');
+        }
+      } else if (!isAdmin && s.user_id !== myId && s.state !== 'STALE') {
+        actions += btn('request', '申请使用');
+      }
+    }
+    if (isAdmin) {
+      if (s) {
+        actions += btn('release', '强制释放');
+        actions += btn('takeover', '强制接管');
+      }
+      actions += btn(row.locked ? 'unlock' : 'lock',
+                     row.locked ? '解除维修' : '设为维修');
+    }
+    const code = state.wsCode && s && state.wsCode.sid === s.id ? state.wsCode : null;
+    if (code) {
+      inner += '<div class="ws-code">绑定码 <b>' + esc(code.code) + '</b><br>' +
+        '在采集端输入这个码，一码一次，' + fmtTime(code.expires_at) + ' 前有效。</div>';
+    }
+    return '<div class="drawer-sec"><h3>使用会话</h3>' + inner +
+      (actions ? '<div class="drawer-actions">' + actions + '</div>' : '') + '</div>';
   }
 
   function openStationDrawer(sid, keepScroll) {
@@ -2524,7 +2692,9 @@
 
     let html = '<div class="drawer-sub">' + esc(row.state_text || '') +
       ' · 更新于 ' + new Date(data.now * 1000).toLocaleTimeString('zh-CN', { hour12: false }) +
-      '</div><div class="drawer-sec"><h3>三路连接</h3>' +
+      '</div>';
+    html += wsSectionHtml(row, data);
+    html += '<div class="drawer-sec"><h3>三路连接</h3>' +
       '<div class="drawer-row"><span>设备地址</span><span>' + esc(row.device || '未记录') +
       '</span></div>' +
       '<div class="drawer-row"><span>采集盒子</span><span>' +
@@ -2602,12 +2772,166 @@
     document.querySelector('.tab[data-tab="results"]').click();
   }
 
+  // ---- 工位会话操作（V1） -----------------------------------------------
+  async function wsAct(act, sid) {
+    const row = stationById(sid);
+    if (!row) return;
+    const s = row.session || {};
+    const req = row.request || {};
+    try {
+      if (act === 'bind-code') {
+        const data = await api('/api/test/workstation/bind-code',
+                               { method: 'POST', body: '{}' });
+        state.wsCode = { sid: s.id, code: data.code, expires_at: data.expires_at };
+        toast('绑定码 ' + data.code + '，10 分钟内有效');
+        openStationDrawer(sid, true);
+        return;
+      }
+      if (act === 'logout') {
+        if (!confirm('结束这次工位使用？结束后工位变为空闲，需要重新登录才能再用。')) return;
+        await api('/api/test/workstation/logout',
+                  { method: 'POST', body: JSON.stringify({ session_id: s.id }) });
+        state.wsCode = null;
+        toast('已结束本次使用');
+        await loadHome();
+        return;
+      }
+      if (act === 'reclaim') {
+        if (!confirm('结束这条未正常结束的会话并占用？已采集的数据仍归属你之前那次使用。')) return;
+        await api('/api/test/workstation/session/' + s.id + '/reclaim',
+                  { method: 'POST', body: JSON.stringify({ confirmed: true }) });
+        await api('/api/test/workstation/login',
+                  { method: 'POST', body: JSON.stringify({ station_id: sid }) });
+        toast('已回收残留并建立新会话');
+        await loadHome();
+        return;
+      }
+      if (act === 'request') {
+        await api('/api/test/workstation/' + sid + '/request',
+                  { method: 'POST', body: '{}' });
+        toast('申请已发出，等' + (s.user_name || '对方') + '响应');
+        await loadHome();
+        return;
+      }
+      if (act === 'accept' || act === 'reject' || act === 'revoke') {
+        await api('/api/test/workstation/handover/' + req.id + '/' + act,
+                  { method: 'POST', body: '{}' });
+        toast(act === 'accept' ? '已交接给申请人' : act === 'reject'
+          ? '已拒绝这次申请' : '已撤回申请');
+        await loadHome();
+        return;
+      }
+      if (act === 'takeover') {
+        if (!confirm('现在接管这个工位？旧会话会关闭，新会话从接管时间点开始，历史数据仍归原使用者。')) return;
+        await api('/api/test/workstation/' + sid + '/takeover-after-timeout',
+                  { method: 'POST', body: '{}' });
+        toast('已接管，登录后绑定采集端即可');
+        await loadHome();
+        return;
+      }
+      openWsModal(act, sid);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function openWsModal(kind, sid) {
+    const data = state.home || {};
+    const row = stationById(sid);
+    if (!row) return;
+    const s = row.session;
+    state.wsAction = kind;
+    state.wsSid = sid;
+    const used = s ? fmtDur(Math.max(0, (data.now || 0) - (s.started_at || data.now || 0))) : '';
+    const box = $('ws-modal-body');
+    $('ws-modal-title').textContent = {
+      release: '释放工位', takeover: '接管工位', lock: '设为维修', unlock: '解除维修',
+    }[kind] || '工位会话';
+    if (kind === 'release') {
+      box.innerHTML = '<div>当前使用者 <b>' + esc(s ? s.user_name : '（无）') + '</b>' +
+        (s ? '，已用 <b>' + used + '</b>' : '') +
+        '。释放后会话立即关闭，工位变为空闲，' +
+        (s ? esc(s.user_name) + ' 需要重新登录才能再用。' : '') + '</div>' +
+        (s && s.task_running
+          ? '<span class="warn">注意：该工位有任务在跑。释放会中断任务，采集数据不会丢失，但归属到此为止。</span>'
+          : '<span class="warn" style="color:#64748b">该工位当前没有正在跑的采集任务。</span>');
+    } else if (kind === 'takeover') {
+      box.innerHTML = '<div>旧会话会关闭，新会话从接管时间点开始，历史数据仍归原使用者。</div>' +
+        '<div>当前使用者 <b>' + esc(s ? s.user_name : '（无）') + '</b>' +
+        (s ? '，已用 ' + used : '') +
+        (s && s.task_running ? '，<span class="warn" style="display:inline">有任务在跑</span>' : '') +
+        '。接管后对方需要重新登录。</div>';
+    } else if (kind === 'lock') {
+      box.innerHTML = '<div>设为维修保留后，期间任何人无法占用这个工位，看板显示灰蓝色。</div>';
+    } else {
+      box.innerHTML = '<div>解除维修后，执行端可以重新登录占用这个工位。</div>';
+    }
+    const reasons = (data.release_reasons || []);
+    $('ws-reason').innerHTML = reasons.map((r) =>
+      '<option value="' + esc(r.value) + '">' + esc(r.label) + '</option>').join('');
+    const people = (data.candidates || []);
+    $('ws-person').innerHTML = people.map((p) =>
+      '<option value="' + p.id + '"' + (p.occupied ? ' disabled' : '') + '>' +
+      esc(p.name) + (p.occupied ? '（已在 ' + esc(p.workstation_name || '其他工位') + ' 使用中）' : '') +
+      '</option>').join('');
+    $('ws-reason-field').hidden = kind === 'unlock' || kind === 'lock';
+    $('ws-person-field').hidden = kind !== 'takeover';
+    $('ws-note-field').hidden = kind === 'unlock';
+    $('ws-note').placeholder = kind === 'lock' ? '维修说明，例如：触控失灵返修' : '会写进操作日志';
+    $('ws-note').value = '';
+    $('ws-confirm').checked = false;
+    $('ws-confirm-field').hidden = kind === 'unlock';
+    $('ws-modal').hidden = false;
+  }
+
+  async function submitWsModal() {
+    const kind = state.wsAction;
+    const sid = state.wsSid;
+    if (!kind || !sid) return;
+    const body = { confirmed: $('ws-confirm').checked };
+    if (kind !== 'unlock' && !body.confirmed) {
+      toast('请先勾选确认，操作会留下记录', true);
+      return;
+    }
+    if (kind === 'release') {
+      body.reason = $('ws-reason').value;
+      body.note = $('ws-note').value.trim();
+    } else if (kind === 'takeover') {
+      const opt = $('ws-person').selectedOptions[0];
+      if (!opt || opt.disabled) {
+        toast('所选人员已在其他工位使用中，请先释放原工位', true);
+        return;
+      }
+      body.to_user_id = Number($('ws-person').value || 0);
+      if (!body.to_user_id) {
+        toast('请选择接管人', true);
+        return;
+      }
+      body.note = $('ws-note').value.trim();
+    } else if (kind === 'lock') {
+      body.locked = true;
+      body.lock_note = $('ws-note').value.trim();
+    } else if (kind === 'unlock') {
+      body.locked = false;
+    }
+    const url = '/api/test/workstation/' + sid + '/' +
+      (kind === 'lock' || kind === 'unlock' ? 'lock' : kind);
+    await api(url, { method: 'POST', body: JSON.stringify(body) });
+    $('ws-modal').hidden = true;
+    toast(kind === 'release' ? '工位已释放，已记录操作日志'
+      : kind === 'takeover' ? '已接管，等待对方登录并绑定采集端'
+        : kind === 'lock' ? '已设为维修保留，期间任何人无法占用'
+          : '已解除维修');
+    await loadHome();
+  }
+
   function bindHome() {
     $('home-refresh').addEventListener('click', () => {
       loadHome().catch((err) => toast(err.message, true));
     });
     $('home-clear-filter').addEventListener('click', () => {
       state.homeFilter = '';
+      state.wsFilter = '';
       renderHome();
     });
     $('home-ledger').addEventListener('click', (event) => {
@@ -2619,8 +2943,28 @@
         renderHome();
         return;
       }
+      if (key === 'ws_pending') {
+        state.wsFilter = state.wsFilter === 'pending' ? '' : 'pending';
+        renderHome();
+        return;
+      }
       gotoResults(key === 'pass' ? 'pass' : key === 'error' ? 'error'
         : key === 'deferred' ? 'skip' : key === 'duplicate' ? 'duplicate' : '');
+    });
+    $('home-ws-filter').addEventListener('change', (event) => {
+      state.wsFilter = event.target.value || '';
+      renderHome();
+    });
+    $('drawer-body').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-ws-action]');
+      if (btn) wsAct(btn.dataset.wsAction, Number(btn.dataset.station));
+    });
+    $('ws-cancel').addEventListener('click', () => { $('ws-modal').hidden = true; });
+    $('ws-submit').addEventListener('click', () => {
+      submitWsModal().catch((err) => toast(err.message, true));
+    });
+    $('ws-modal').addEventListener('click', (event) => {
+      if (event.target === $('ws-modal')) $('ws-modal').hidden = true;
     });
     $('home-grid').addEventListener('click', (event) => {
       const tile = event.target.closest('[data-station]');

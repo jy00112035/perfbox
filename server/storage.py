@@ -118,7 +118,9 @@ CREATE TABLE IF NOT EXISTS stations (
     agent_id TEXT,
     created_at REAL,
     app_seen REAL DEFAULT 0,
-    app_person_id INTEGER DEFAULT 0
+    app_person_id INTEGER DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'NORMAL',
+    lock_note TEXT DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_stations_device ON stations(device);
 
@@ -194,6 +196,100 @@ CREATE TABLE IF NOT EXISTS device_accounts (
 );
 CREATE INDEX IF NOT EXISTS idx_device_accounts_station ON device_accounts(station_id);
 
+-- ---- 工位使用会话（V1） ----------------------------------------------------
+-- 「登录」与「占工位」拆开：工位归属只认这张表里未结束的那一条。open_flag
+-- 进行中为 1、结束置 NULL，配合两个唯一索引由数据库兜底：
+--   一个工位同时最多一条未结束会话 / 一个账号同时只能占一个工位。
+CREATE TABLE IF NOT EXISTS workstation_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    station_id INTEGER NOT NULL DEFAULT 0,
+    station_name TEXT NOT NULL DEFAULT '',
+    user_id INTEGER NOT NULL DEFAULT 0,
+    user_name TEXT NOT NULL DEFAULT '',
+    team_name TEXT NOT NULL DEFAULT '',
+    exec_device_id TEXT NOT NULL DEFAULT '',
+    agent_device_id TEXT NOT NULL DEFAULT '',
+    agent_bound_at REAL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'UNVERIFIED',
+    open_flag INTEGER,
+    agent_online INTEGER NOT NULL DEFAULT 0,
+    task_running INTEGER NOT NULL DEFAULT 0,
+    started_at REAL NOT NULL DEFAULT 0,
+    exec_heartbeat_at REAL DEFAULT 0,
+    agent_heartbeat_at REAL DEFAULT 0,
+    offline_since REAL DEFAULT 0,
+    closed_at REAL DEFAULT 0,
+    close_reason TEXT DEFAULT '',
+    handover_to INTEGER DEFAULT 0,
+    operator_id INTEGER DEFAULT 0,
+    operator_note TEXT DEFAULT '',
+    data_quality TEXT DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 0,
+    created_at REAL DEFAULT 0,
+    updated_at REAL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ws_state_beat
+    ON workstation_sessions(state, exec_heartbeat_at);
+CREATE INDEX IF NOT EXISTS idx_ws_station_closed
+    ON workstation_sessions(station_id, closed_at);
+
+-- 会话事件：建立 / 绑定 / 解绑 / 离线 / 回收 / 强制释放等，看板详情直接读。
+CREATE TABLE IF NOT EXISTS workstation_session_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    station_id INTEGER NOT NULL DEFAULT 0,
+    at REAL NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT '',
+    actor_id INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ws_events_session
+    ON workstation_session_events(session_id, at);
+
+-- 采集端绑定码：执行端出 6 位码，采集端输码挂到当前会话。一码一次、10 分钟。
+CREATE TABLE IF NOT EXISTS agent_bind_codes (
+    code TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    station_id INTEGER NOT NULL DEFAULT 0,
+    session_id INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    used_at REAL DEFAULT 0,
+    used_by_agent TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'VALID'
+);
+CREATE INDEX IF NOT EXISTS idx_bind_code_user ON agent_bind_codes(user_id, status);
+
+-- 交接申请：同一工位同时最多一条 PENDING（重复申请幂等返回原记录）。
+CREATE TABLE IF NOT EXISTS handover_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL DEFAULT 0,
+    station_id INTEGER NOT NULL DEFAULT 0,
+    from_user_id INTEGER NOT NULL DEFAULT 0,
+    to_user_id INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    created_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    responded_at REAL DEFAULT 0,
+    result_session_id INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_handover_station ON handover_requests(station_id, status);
+
+-- 通知（V1 极简版）：执行端每 5 秒轮询未读；看板红点也读这里。
+CREATE TABLE IF NOT EXISTS notify_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_type TEXT NOT NULL DEFAULT 'EXEC',
+    target_id TEXT NOT NULL DEFAULT '',
+    type TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    related_id TEXT NOT NULL DEFAULT '',
+    read_at REAL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_notify_target
+    ON notify_messages(target_type, target_id, read_at);
+
 CREATE TABLE IF NOT EXISTS cases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     suite TEXT DEFAULT '',
@@ -251,6 +347,7 @@ CREATE TABLE IF NOT EXISTS runs (
     video_state TEXT DEFAULT 'none',
     uploaded_bytes INTEGER DEFAULT 0,
     video_started_at REAL DEFAULT 0,
+    video_stopped_at REAL DEFAULT 0,
     rec_state TEXT DEFAULT '',
     rec_reason TEXT DEFAULT '',
     rec_updated_at REAL DEFAULT 0,
@@ -438,6 +535,15 @@ CREATE INDEX IF NOT EXISTS idx_assignments_kind
     ON assignments(kind, bug_id, state);
 """
 
+# 工位会话的两个唯一约束（V1 §3.3）。open_flag 结束置 NULL，NULL 不参与唯一，
+# 所以既能限制"进行中最多一条"，又保留全部历史。必须在迁移清理之后创建。
+WORKSTATION_UNIQUE_INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_open_station
+    ON workstation_sessions(station_id, open_flag);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_open_user
+    ON workstation_sessions(user_id, open_flag);
+"""
+
 BASELINE_KIND = "baseline"
 DEFAULT_PROJECT = "体感游戏 A"
 DEFAULT_BASELINE = "基线"
@@ -601,6 +707,11 @@ class Store:
             self._ensure_column("runs", "dup_bug_no", "TEXT DEFAULT ''")
             self._ensure_column("bug_events", "event_type", "TEXT NOT NULL DEFAULT 'state'")
             self._ensure_column("bug_events", "run_id", "TEXT DEFAULT ''")
+            # 工位会话（V1）：工位维修状态 + 录制停止时间（可选增强）。
+            self._ensure_column("stations", "status", "TEXT NOT NULL DEFAULT 'NORMAL'")
+            self._ensure_column("stations", "lock_note", "TEXT DEFAULT ''")
+            self._ensure_column("runs", "video_stopped_at", "REAL DEFAULT 0")
+            self._migrate_workstation_sessions()
             self.db.executescript(POST_MIGRATION_INDEXES)
             self._seed_station_heartbeats()
             self.db.commit()
@@ -617,6 +728,26 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}
         if column not in cols:
             self.db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
+
+    def _migrate_workstation_sessions(self):
+        """建唯一索引前先清理历史重复占用（E29）：同一账号 / 同一工位只保留
+        心跳最近的一条未结束会话，其余置 CLOSED(abnormal)，绝不静默丢数据。"""
+        now = time.time()
+        for key in ("user_id", "station_id"):
+            rows = self.db.execute(
+                "SELECT id, %s AS k FROM workstation_sessions WHERE open_flag=1 "
+                "ORDER BY COALESCE(exec_heartbeat_at, started_at) DESC, id DESC"
+                % key).fetchall()
+            seen = set()
+            for row in rows:
+                if row["k"] not in seen:
+                    seen.add(row["k"])
+                    continue
+                self.db.execute(
+                    "UPDATE workstation_sessions SET state='CLOSED', open_flag=NULL, "
+                    "closed_at=?, close_reason='abnormal', operator_note='数据迁移', "
+                    "updated_at=? WHERE id=?", (now, now, int(row["id"])))
+        self.db.executescript(WORKSTATION_UNIQUE_INDEXES)
 
     # ---- global meta / skip cutoff (scheme B) ------------------------------
     def meta_get(self, key, default=None):
@@ -2020,7 +2151,13 @@ class Store:
             return cur.lastrowid
 
     def update_station(self, sid, fields):
-        return self._update("stations", sid, fields, {"name", "device", "agent_id"})
+        return self._update("stations", sid, fields,
+                            {"name", "device", "agent_id", "status", "lock_note"})
+
+    def set_station_status(self, sid, status, note=""):
+        """维修保留：LOCKED 时禁止建会话，看板灰蓝显示。"""
+        return self.update_station(sid, {"status": str(status or "NORMAL")[:16],
+                                         "lock_note": str(note or "")[:200]})
 
     def fill_station_device(self, sid, device):
         """Auto-bind the reported adb serial when the station still carries the
@@ -2116,6 +2253,403 @@ class Store:
                     "VALUES(?,?,?,1,?,?,?,?)",
                     (sid, ts, ts, source, device, pid, ts))
             self.db.commit()
+
+    # ---- 工位会话 (V1 §4) ---------------------------------------------------
+    # 归属唯一依据：workstation_sessions 里 open_flag=1 的那条。状态枚举
+    # ACTIVE/UNVERIFIED/OFFLINE/STALE/CLOSED；CLOSED 是终态，open_flag 置 NULL
+    # 让两个唯一索引放行下一条。
+    WS_STATES = ("ACTIVE", "UNVERIFIED", "OFFLINE", "STALE", "CLOSED")
+    WS_OPEN_STATES = ("ACTIVE", "UNVERIFIED", "OFFLINE")
+    WS_UPDATE_FIELDS = {"station_name", "user_name", "team_name", "exec_device_id",
+                        "agent_device_id", "agent_bound_at", "state", "agent_online",
+                        "task_running", "exec_heartbeat_at", "agent_heartbeat_at",
+                        "offline_since", "data_quality", "version"}
+
+    def create_workstation_session(self, station_id, station_name, user_id,
+                                   user_name, exec_device_id="",
+                                   state="UNVERIFIED", now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO workstation_sessions(station_id,station_name,user_id,"
+                "user_name,exec_device_id,state,open_flag,started_at,"
+                "exec_heartbeat_at,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,1,?,?,?,?)",
+                (int(station_id), str(station_name or "")[:60], int(user_id),
+                 str(user_name or "")[:60], str(exec_device_id or "")[:120],
+                 state, now, now, now, now))
+            self.db.commit()
+            sid = int(cur.lastrowid or 0)
+        self.add_ws_event(sid, station_id, "建立会话", user_id, "", now)
+        return sid
+
+    def get_workstation_session(self, session_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM workstation_sessions WHERE id=?",
+                                  (int(session_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def open_workstation_session(self, station_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM workstation_sessions WHERE station_id=? AND open_flag=1",
+                (int(station_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def open_workstation_session_for_user(self, user_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM workstation_sessions WHERE user_id=? AND open_flag=1 "
+                "ORDER BY id DESC", (int(user_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def open_workstation_sessions(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM workstation_sessions WHERE open_flag=1 "
+                "ORDER BY station_id").fetchall()
+        return [dict(r) for r in rows]
+
+    def open_sessions_by_station(self):
+        return {int(r["station_id"]): r for r in self.open_workstation_sessions()}
+
+    def user_sessions(self, user_id, limit=20):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM workstation_sessions WHERE user_id=? "
+                "ORDER BY id DESC LIMIT ?", (int(user_id), int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def station_sessions(self, station_id, limit=20):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM workstation_sessions WHERE station_id=? "
+                "ORDER BY id DESC LIMIT ?", (int(station_id), int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_workstation_session(self, session_id, fields):
+        cols = {k: v for k, v in (fields or {}).items()
+                if k in self.WS_UPDATE_FIELDS}
+        if not cols:
+            return False
+        cols["updated_at"] = time.time()
+        cols["version"] = int(cols.get("version") or 0)
+        sets = ", ".join("%s=?" % k for k in cols)
+        args = list(cols.values()) + [int(session_id)]
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE workstation_sessions SET %s WHERE id=?" % sets, args)
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def touch_ws_exec_heartbeat(self, session_id, now=None, task_running=None,
+                                state=None, clear_offline=False):
+        """执行端心跳：时间只前进（乱序到达取较大值）。"""
+        now = time.time() if now is None else float(now)
+        sets = ["exec_heartbeat_at=MAX(exec_heartbeat_at,?)", "updated_at=?",
+                "version=version+1"]
+        args = [now, now]
+        if task_running is not None:
+            sets.append("task_running=?")
+            args.append(1 if task_running else 0)
+        if state:
+            sets.append("state=?")
+            args.append(state)
+        if clear_offline:
+            sets.append("offline_since=0")
+        args.append(int(session_id))
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE workstation_sessions SET %s WHERE id=? AND open_flag=1"
+                % ", ".join(sets), args)
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def touch_ws_agent_heartbeat(self, session_id, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "UPDATE workstation_sessions SET agent_heartbeat_at=MAX("
+                "agent_heartbeat_at,?), agent_online=1, updated_at=? "
+                "WHERE id=? AND open_flag=1", (now, now, int(session_id)))
+            self.db.commit()
+
+    def bind_agent_to_session(self, session_id, agent_device_id, now=None):
+        """采集端绑到会话：写设备标识、转 ACTIVE、刷新在线标记。"""
+        now = time.time() if now is None else float(now)
+        sess = self.get_workstation_session(session_id)
+        if not sess or not sess.get("open_flag"):
+            return False
+        state = sess.get("state") or ""
+        with self.lock:
+            self.db.execute(
+                "UPDATE workstation_sessions SET agent_device_id=?, agent_bound_at=?, "
+                "agent_online=1, agent_heartbeat_at=?, state=?, updated_at=?, "
+                "version=version+1 WHERE id=? AND open_flag=1",
+                (str(agent_device_id or "")[:120], now, now,
+                 state if state in ("ACTIVE", "STALE", "OFFLINE") else "ACTIVE",
+                 now, int(session_id)))
+            self.db.commit()
+        self.add_ws_event(session_id, int(sess["station_id"]), "采集端绑定成功",
+                          int(sess.get("user_id") or 0), agent_device_id, now)
+        return True
+
+    def unbind_agent_from_session(self, session_id, now=None, actor_id=0,
+                                  note=""):
+        now = time.time() if now is None else float(now)
+        sess = self.get_workstation_session(session_id)
+        if not sess or not sess.get("open_flag"):
+            return False
+        state = "UNVERIFIED" if sess.get("state") == "ACTIVE" \
+            else sess.get("state")
+        with self.lock:
+            self.db.execute(
+                "UPDATE workstation_sessions SET agent_device_id='', agent_online=0, "
+                "agent_heartbeat_at=0, state=?, updated_at=?, version=version+1 "
+                "WHERE id=? AND open_flag=1", (state, now, int(session_id)))
+            self.db.commit()
+        self.add_ws_event(session_id, int(sess["station_id"]), "采集端解绑",
+                          actor_id, note or (sess.get("agent_device_id") or ""), now)
+        return True
+
+    def close_workstation_session(self, session_id, reason, operator_id=0,
+                                  note="", handover_to=0, now=None):
+        """条件关闭：只有仍进行中的会话会被关掉，并发下后到者返回 False。"""
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE workstation_sessions SET state='CLOSED', open_flag=NULL, "
+                "closed_at=?, close_reason=?, operator_id=?, operator_note=?, "
+                "handover_to=?, agent_online=0, updated_at=?, version=version+1 "
+                "WHERE id=? AND open_flag=1",
+                (now, str(reason or "")[:32], int(operator_id or 0),
+                 str(note or "")[:255], int(handover_to or 0), now,
+                 int(session_id)))
+            self.db.commit()
+            closed = cur.rowcount > 0
+        if closed:
+            sess = self.get_workstation_session(session_id)
+            self.add_ws_event(session_id, int(sess.get("station_id") or 0),
+                              "结束会话：%s" % (reason or ""), operator_id,
+                              note, now)
+        return closed
+
+    def add_ws_event(self, session_id, station_id, kind, actor_id=0, note="",
+                     now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO workstation_session_events(session_id,station_id,at,"
+                "kind,actor_id,note) VALUES(?,?,?,?,?,?)",
+                (int(session_id), int(station_id or 0), now, str(kind or "")[:80],
+                 int(actor_id or 0), str(note or "")[:255]))
+            self.db.commit()
+
+    def ws_events(self, session_id, limit=100):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM workstation_session_events WHERE session_id=? "
+                "ORDER BY id DESC LIMIT ?", (int(session_id), int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def ws_session_at(self, station_id, ts):
+        """单点匹配：started_at <= ts < closed_at 的那条会话（V1 §3.4）。
+
+        工位同一时刻最多一条未结束会话，所以命中必然唯一；找不到返回 {}，
+        调用方标「未知使用者」，绝不往上一个人头上猜。
+        """
+        if not station_id or not ts:
+            return {}
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM workstation_sessions WHERE station_id=? AND "
+                "started_at<=? AND (closed_at=0 OR closed_at>?) "
+                "ORDER BY started_at DESC LIMIT 1",
+                (int(station_id), float(ts), float(ts))).fetchone()
+        return dict(row) if row else {}
+
+    def ws_sessions_overlapping(self, station_id, start, end):
+        """录制区间内出现过的会话数：>1 说明这条录制跨了换人。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT COUNT(*) FROM workstation_sessions WHERE station_id=? AND "
+                "started_at<? AND (closed_at=0 OR closed_at>?)",
+                (int(station_id), float(end or time.time()), float(start))).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    # ---- 采集端绑定码 (V1 §4.3) --------------------------------------------
+    def create_agent_bind_code(self, code, user_id, station_id, session_id,
+                               ttl=600, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute(
+                "UPDATE agent_bind_codes SET status='REVOKED' WHERE user_id=? AND "
+                "status='VALID'", (int(user_id),))
+            self.db.execute(
+                "INSERT INTO agent_bind_codes(code,user_id,station_id,session_id,"
+                "created_at,expires_at,status) VALUES(?,?,?,?,?,?, 'VALID')",
+                (str(code), int(user_id), int(station_id), int(session_id), now,
+                 now + float(ttl)))
+            self.db.commit()
+
+    def agent_bind_code(self, code):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM agent_bind_codes WHERE code=?",
+                                  (str(code),)).fetchone()
+        return dict(row) if row else {}
+
+    def bind_code_exists(self, code):
+        with self.lock:
+            row = self.db.execute("SELECT 1 FROM agent_bind_codes WHERE code=?",
+                                  (str(code),)).fetchone()
+        return bool(row)
+
+    def use_agent_bind_code(self, code, agent_device_id, now=None):
+        """条件占用：两个采集端同时提交，只有一个能成功。"""
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE agent_bind_codes SET status='USED', used_at=?, "
+                "used_by_agent=? WHERE code=? AND status='VALID' AND used_at=0",
+                (now, str(agent_device_id or "")[:120], str(code)))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def expire_bind_codes(self, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE agent_bind_codes SET status='EXPIRED' WHERE status='VALID' "
+                "AND expires_at<?", (now,))
+            self.db.commit()
+            return cur.rowcount
+
+    def purge_bind_codes(self, before):
+        with self.lock:
+            cur = self.db.execute(
+                "DELETE FROM agent_bind_codes WHERE expires_at<? AND status<>'VALID'",
+                (float(before),))
+            self.db.commit()
+            return cur.rowcount
+
+    # ---- 交接申请 (V1 §4.4) -------------------------------------------------
+    def create_handover_request(self, session_id, station_id, from_user_id,
+                                to_user_id, ttl=180, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO handover_requests(session_id,station_id,from_user_id,"
+                "to_user_id,status,created_at,expires_at) "
+                "VALUES(?,?,?,?, 'PENDING',?,?)",
+                (int(session_id), int(station_id), int(from_user_id),
+                 int(to_user_id), now, now + float(ttl)))
+            self.db.commit()
+            return int(cur.lastrowid or 0)
+
+    def handover_request(self, request_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM handover_requests WHERE id=?",
+                                  (int(request_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def pending_handover_for_station(self, station_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM handover_requests WHERE station_id=? AND "
+                "status='PENDING' ORDER BY id DESC", (int(station_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def pending_handovers_for_user(self, user_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM handover_requests WHERE from_user_id=? AND "
+                "status='PENDING' ORDER BY id DESC", (int(user_id),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_handover_request(self, request_id, fields):
+        allowed = {"status", "responded_at", "result_session_id"}
+        cols = {k: v for k, v in (fields or {}).items() if k in allowed}
+        if not cols:
+            return False
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE handover_requests SET %s WHERE id=?" % ", ".join(
+                    "%s=?" % k for k in cols),
+                list(cols.values()) + [int(request_id)])
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def expire_handover_requests(self, now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id FROM handover_requests WHERE status='PENDING' AND "
+                "expires_at<?", (now,)).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            for rid in ids:
+                self.db.execute(
+                    "UPDATE handover_requests SET status='EXPIRED' WHERE id=?",
+                    (rid,))
+            self.db.commit()
+        return ids
+
+    def clear_pending_handovers(self, station_id, status="AUTO_CLEARED"):
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE handover_requests SET status=? WHERE station_id=? AND "
+                "status='PENDING'", (status, int(station_id)))
+            self.db.commit()
+            return cur.rowcount
+
+    # ---- 通知 (V1 §4.6) -----------------------------------------------------
+    def add_notify(self, target_type, target_id, kind, title, body="",
+                   related_id="", now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO notify_messages(target_type,target_id,type,title,body,"
+                "related_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                (str(target_type)[:8], str(target_id)[:64], str(kind)[:32],
+                 str(title)[:120], str(body)[:500], str(related_id)[:64], now))
+            self.db.commit()
+            return int(cur.lastrowid or 0)
+
+    def unread_notifications(self, target_type, target_id, limit=50):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM notify_messages WHERE target_type=? AND target_id=? "
+                "AND read_at=0 ORDER BY id LIMIT ?",
+                (str(target_type), str(target_id), int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_notify(self, target_type, kind, related_id):
+        """同一条数据只告警一次（例如录制工位与注册表不符）。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT 1 FROM notify_messages WHERE target_type=? AND type=? "
+                "AND related_id=? LIMIT 1",
+                (str(target_type), str(kind), str(related_id))).fetchone()
+        return bool(row)
+
+    def mark_notifications_read(self, ids, now=None):
+        ids = [int(i) for i in (ids or []) if int(i or 0) > 0]
+        if not ids:
+            return 0
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE notify_messages SET read_at=? WHERE id IN (%s)"
+                % ",".join("?" * len(ids)), [now] + ids)
+            self.db.commit()
+            return cur.rowcount
+
+    def purge_notifications(self, before):
+        with self.lock:
+            cur = self.db.execute(
+                "DELETE FROM notify_messages WHERE read_at>0 AND read_at<?",
+                (float(before),))
+            self.db.commit()
+            return cur.rowcount
 
     # ---- test platform: recorders ------------------------------------------
     def upsert_recorder(self, uid, name="", model="", station_id=0,
@@ -3437,7 +3971,14 @@ class Store:
                 self.db.execute(
                     "UPDATE runs SET rec_state=?, rec_reason=?, rec_updated_at=?, "
                     "video_started_at=CASE WHEN video_started_at>0 "
-                    "THEN video_started_at ELSE ? END WHERE id=?",
+                    "THEN video_started_at ELSE ? END, video_stopped_at=0 WHERE id=?",
+                    (state, reason, now, now, rid))
+            elif state == "stopped":
+                # V1 §4.7 可选增强：录制端发了 stopped 就记服务器时间；
+                # 没发就留空，报告用 rec_updated_at 估算，绝不反推上传时间。
+                self.db.execute(
+                    "UPDATE runs SET rec_state=?, rec_reason=?, rec_updated_at=?, "
+                    "video_stopped_at=? WHERE id=?",
                     (state, reason, now, now, rid))
             else:
                 self.db.execute(

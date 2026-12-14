@@ -247,6 +247,42 @@
   .tile.running { border-top-color: #2563eb; background: #f5f9ff; }
   .tile.recording { border-top-color: #ea580c; background: #fff8f1; }
   .tile.offline, .tile.error { border-top-color: #dc2626; background: #fff7f7; }
+  /* 工位会话六状态（V1）：占用中 / 临占（未绑采集端）/ 离线 / 残留 / 维修 */
+  .tile.ws-offline { border-top-color: #ea580c; background: #fff7ed; }
+  .tile.ws-offline .tile-state { background: #ffedd5; color: #c2410c; }
+  .tile.active { border-top-color: #15803d; background: #f4fcf7; }
+  .tile.unverified { border-top-color: #d97706; background: #fffaf0; }
+  .tile.stale { border-top-color: #7c3aed; background: #f8f5ff; }
+  .tile.locked { border-top-color: #64748b; background: #f1f5f9; }
+  .tile.unverified .tile-state { background: #fef3c7; color: #b45309; }
+  .tile.active .tile-state { background: #dcfce7; color: #15803d; }
+  .tile.stale .tile-state { background: #ede9fe; color: #6d28d9; }
+  .tile.locked .tile-state { background: #e2e8f0; color: #475569; }
+  .tile-session { display: grid; gap: 4px; padding: 9px 10px; border-radius: 8px;
+    background: rgba(255,255,255,.72); border: 1px dashed #cbd5e1; }
+  .tile-session-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    font-size: 14px; font-weight: 650; color: #0f172a; }
+  .tile-session-head .ws-tag { font-size: 11px; font-weight: 500; color: #475569; }
+  .tile-session-meta { font-size: 12px; color: #64748b; display: flex; gap: 10px;
+    flex-wrap: wrap; }
+  .tile-session-flags { font-size: 12px; color: #b91c1c; }
+  .tile-session-flags.ok { color: #64748b; }
+  .map-filter { height: 30px; border: 1px solid #cbd5e1; border-radius: 7px;
+    padding: 0 8px; background: #fff; font-size: 12px; color: #334155; }
+  .ws-modal-body { font-size: 12.5px; color: #475569; line-height: 1.7;
+    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 9px;
+    padding: 10px 12px; margin-bottom: 12px; }
+  .ws-modal-body b { color: #0f172a; }
+  .ws-modal-body .warn { color: #b91c1c; display: block; margin-top: 6px; }
+  .ws-confirm span { display: flex; align-items: center; gap: 7px; color: #334155;
+    font-size: 12.5px; }
+  .ws-confirm input { width: auto; }
+  .ws-code { margin-top: 8px; padding: 10px 12px; border-radius: 9px;
+    background: #eff6ff; border: 1px solid #bfdbfe; color: #1d4ed8;
+    font-size: 13px; line-height: 1.6; }
+  .ws-code b { font-size: 22px; letter-spacing: 3px; font-variant-numeric: tabular-nums; }
+  .drawer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
+  .drawer-row .ws-warn { color: #b91c1c; }
   .tile-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
   .tile-name { font-size: 16.5px; font-weight: 700; color: #0f172a; }
   .tile-state { font-size: 12px; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
@@ -434,6 +470,15 @@
     <div class="map-bar">
       <span class="map-hint" id="home-hint">—</span>
       <span class="map-actions">
+        <select id="home-ws-filter" class="map-filter" title="按工位会话状态筛选">
+          <option value="">全部会话状态</option>
+          <option value="occupied">占用中</option>
+          <option value="unbound">采集端未绑定</option>
+          <option value="offline">离线占用</option>
+          <option value="stale">异常残留</option>
+          <option value="locked">维修锁定</option>
+          <option value="free">空闲</option>
+        </select>
         <button class="btn" id="home-clear-filter" hidden>显示全部工位</button>
         <button class="btn" id="home-refresh">立即刷新</button>
       </span>
@@ -1246,7 +1291,30 @@
   </div>
 </div>
 
+<!-- 工位会话操作（V1）：强制释放 / 接管 / 维修锁定 -->
+<div class="modal-backdrop" id="ws-modal" hidden>
+  <div class="modal">
+    <h2 id="ws-modal-title">工位会话</h2>
+    <div class="ws-modal-body" id="ws-modal-body"></div>
+    <div class="form-grid" id="ws-modal-form">
+      <label class="field" id="ws-reason-field"><span>原因</span>
+        <select id="ws-reason"></select></label>
+      <label class="field" id="ws-person-field" hidden><span>接管给</span>
+        <select id="ws-person"></select></label>
+      <label class="field full" id="ws-note-field"><span>备注（可选）</span>
+        <input id="ws-note" maxlength="200" placeholder="会写进操作日志"></label>
+      <label class="field full ws-confirm" id="ws-confirm-field">
+        <span><input type="checkbox" id="ws-confirm">
+          我确认已了解会中断任务，并同意留下操作记录</span></label>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="ws-cancel">取消</button>
+      <button class="btn primary" id="ws-submit">确定</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261208-04"></script>
+<script src="/test.js?v=20261214-01"></script>
 </body>
 </html>

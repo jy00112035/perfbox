@@ -112,6 +112,31 @@ APP_STATION_HEADER = "X-PerfBox-Station"
 APP_DEVICE_HEADER = "X-PerfBox-Device"
 APP_PERSON_HEADER = "X-PerfBox-Person"
 
+# ---- 工位会话 (V1) ---------------------------------------------------------
+# 「登录」和「占工位」拆开：归属只认 workstation_sessions 里进行中的那条。
+WS_HEARTBEAT_SECONDS = 20        # 执行端/采集端上报间隔（文案用）
+WS_OFFLINE_SECONDS = 60          # 连丢 3 次判离线
+WS_STALE_SECONDS = 600           # 离线宽限 10 分钟后转残留
+WS_BIND_TTL = 600                # 绑定码 10 分钟
+WS_HANDOVER_TTL = 180            # 交接申请 3 分钟
+WS_BIND_FAIL_LIMIT = 10          # 同 IP 1 分钟内允许的错误次数
+WS_BIND_FAIL_WINDOW = 60
+WS_STATE_LABELS = {"ACTIVE": "占用中", "UNVERIFIED": "临占", "OFFLINE": "离线占用",
+                   "STALE": "异常残留", "CLOSED": "已结束", "IDLE": "空闲",
+                   "LOCKED": "维修"}
+WS_CLOSE_LABELS = {
+    "user_logout": "本人结束", "heartbeat_timeout": "心跳超时释放",
+    "force_release": "管理员强制释放", "handover": "交接",
+    "admin_takeover": "管理员接管", "takeover_after_timeout": "申请超时后接管",
+    "abnormal": "残留回收",
+}
+WS_RELEASE_REASONS = {
+    "handover_user": "更换使用者", "device_issue": "设备异常",
+    "maintenance": "工位维护", "session_stuck": "会话卡死", "other": "其他",
+}
+_BIND_FAIL_LOCK = threading.Lock()
+_BIND_FAILS = {}                 # client ip -> [失败时间戳]
+
 # ---- accounts / sessions (M1) ---------------------------------------------
 # Simple bearer tokens, no cookies (design §4.3): the web page keeps the token
 # in sessionStorage, the App in SharedPreferences. Only the SHA-256 of a token
@@ -2226,12 +2251,30 @@ def _home(handler, hub):
     day_start, day_end = _day_range(time.strftime("%Y-%m-%d"))
     running = {r["station_id"]: r for r in hub.store.running_runs()}
     latest = {r["station_id"]: r for r in hub.store.latest_runs_by_station()}
+    open_sessions = hub.store.open_sessions_by_station()
+    ws_summary = {"pending_requests": 0, "stale": 0, "unbound": 0, "locked": 0,
+                  "occupied": 0, "offline": 0}
     rows = []
     for st in hub.store.list_stations():
         sid = st["id"]
         links = _station_links(hub, now, st)
         run = running.get(sid)
         last = latest.get(sid)
+        sess = open_sessions.get(sid)
+        pending = hub.store.pending_handover_for_station(sid) if sess else {}
+        locked = (st.get("status") or "NORMAL") == "LOCKED"
+        if locked:
+            ws_summary["locked"] += 1
+        if sess:
+            ws_summary["occupied"] += 1
+            if sess.get("state") == "STALE":
+                ws_summary["stale"] += 1
+            elif sess.get("state") == "UNVERIFIED":
+                ws_summary["unbound"] += 1
+            elif sess.get("state") == "OFFLINE":
+                ws_summary["offline"] += 1
+        if pending:
+            ws_summary["pending_requests"] += 1
         if run:
             # 在跑：采集端在=蓝；只剩录制端在=橙（录到了但没数据）；都不在=红
             if links["agent"]["online"]:
@@ -2248,6 +2291,8 @@ def _home(handler, hub):
             state = "idle"
         seen = [p["last_seen"] or 0 for p in links.values()]
         rec = links["recorder"]
+        ws_state = "locked" if locked and not sess else (
+            (sess.get("state") or "idle").lower() if sess else "idle")
         rows.append({
             "station_id": sid,
             "name": st.get("name") or "",
@@ -2263,9 +2308,23 @@ def _home(handler, hub):
             "run": _home_run(run) if run else None,
             "latest": _home_latest(last) if last else None,
             "last_activity": max(seen) or None,
+            "locked": locked,
+            "lock_note": st.get("lock_note") or "",
+            "ws_state": ws_state,
+            "ws_state_text": WS_STATE_LABELS.get(
+                "LOCKED" if ws_state == "locked" else ws_state.upper(), ws_state),
+            "session": _ws_out(hub, sess, now, st) if sess else None,
+            "request": ({"id": int(pending["id"]),
+                         "to_user_id": int(pending.get("to_user_id") or 0),
+                         "expires_at": float(pending.get("expires_at") or 0)}
+                        if pending else None),
         })
     handler._json({"now": now, "today": hub.store.today_counts(day_start, day_end),
                    "rules": _connection_rules(), "stations": rows,
+                   "workstation": ws_summary,
+                   "release_reasons": [{"value": k, "label": v}
+                                       for k, v in WS_RELEASE_REASONS.items()],
+                   "candidates": _ws_candidates(hub),
                    "online_devices": _online_devices(hub)})
 
 
@@ -2337,14 +2396,900 @@ def _station_heartbeat(handler, hub, query):
     device = str(handler.headers.get(APP_DEVICE_HEADER) or "").strip()[:120]
     # The beat carries no data; swallow the body so keep-alive stays in sync.
     _drop_body(handler)
-    hub.note_app_seen(sid, person_id=_person_id_from_request(handler, hub, query),
-                      device=device, source="app")
+    person_id = _person_id_from_request(handler, hub, query)
+    principal = handler._perfbox_principal or {}
+    if person_id and not principal.get("legacy") and \
+            int(principal.get("person_id") or 0) != int(person_id):
+        person_id = int(principal.get("person_id") or 0)
+    hub.note_app_seen(sid, person_id=person_id, device=device, source="app")
+    # V1：心跳就是执行端的「在线证明」，顺手把会话续上；别人的会话绝不覆盖。
+    session = _ws_attach_from_exec(hub, sid, person_id, device)
     beat = hub.station_heartbeat(sid)
     handler._json({"ok": True, "station_id": sid,
                    "last_beat": beat.get("last_beat"),
                    "source": beat.get("source") or "",
                    "beat_count": int(beat.get("beat_count") or 0),
-                   "online_seconds": APP_ONLINE_SECONDS})
+                   "online_seconds": APP_ONLINE_SECONDS,
+                   "workstation": session})
+
+
+# ---- 工位会话 (V1) ---------------------------------------------------------
+def _ws_person_id(principal):
+    pid = int((principal or {}).get("person_id") or 0)
+    if pid <= 0:
+        raise ApiError(403, "person_required", "该操作需要人员账号，请联系管理员")
+    return pid
+
+
+def _ws_station_arg(handler, hub, body=None, query=None):
+    """工位参数：body.station_id 优先，其次请求头/query，与现有 App 一致。"""
+    raw = (body or {}).get("station_id")
+    if raw is None:
+        raw = _q(query or {}, "station_id", "")
+    if raw in (None, ""):
+        raw = handler.headers.get(APP_STATION_HEADER) or ""
+    try:
+        sid = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ApiError(400, "station_required", "缺少工位编号")
+    if sid <= 0:
+        raise ApiError(400, "station_required", "缺少工位编号")
+    station = hub.store.get_station(sid)
+    if not station:
+        raise ApiError(404, "station_not_found", "工位不存在")
+    return sid, station
+
+
+def _ws_reason_text(reason):
+    return WS_CLOSE_LABELS.get(str(reason or ""), str(reason or ""))
+
+
+def _ws_out(hub, row, now=None, station=None):
+    """会话对外视图。agent_online 以「这台工位的采集端 WS 连接」为准。"""
+    if not row:
+        return None
+    now = time.time() if now is None else float(now)
+    station_id = int(row.get("station_id") or 0)
+    if station is None:
+        station = hub.store.get_station(station_id) or {}
+    state = row.get("state") or "CLOSED"
+    agent_bound = bool(row.get("agent_device_id"))
+    agent_online = bool(row.get("agent_online"))
+    if agent_bound:
+        try:
+            st = hub.device_state(str(station.get("device") or ""))
+            if st is not None:
+                agent_online = bool(st.online)
+        except Exception:  # noqa: BLE001 - 展示字段，绝不因连接状态报错
+            pass
+    started = float(row.get("started_at") or 0)
+    closed = float(row.get("closed_at") or 0)
+    grace = 0
+    if state == "OFFLINE":
+        since = float(row.get("offline_since") or 0) or now
+        grace = max(0, int(WS_STALE_SECONDS - (now - since)))
+    return {
+        "id": int(row.get("id") or 0),
+        "code": "S-%d" % int(row.get("id") or 0),
+        "station_id": station_id,
+        "station_name": row.get("station_name") or station.get("name") or "",
+        "user_id": int(row.get("user_id") or 0),
+        "user_name": row.get("user_name") or "",
+        "team_name": row.get("team_name") or "",
+        "state": state,
+        "state_text": WS_STATE_LABELS.get(state, state),
+        "is_open": bool(row.get("open_flag")),
+        "agent_bound": agent_bound,
+        "agent_online": agent_online,
+        "agent_device_id": row.get("agent_device_id") or "",
+        "task_running": bool(row.get("task_running")),
+        "exec_device_id": row.get("exec_device_id") or "",
+        "started_at": started,
+        "used_seconds": max(0, int((closed or now) - started)) if started else 0,
+        "exec_heartbeat_at": float(row.get("exec_heartbeat_at") or 0),
+        "agent_heartbeat_at": float(row.get("agent_heartbeat_at") or 0),
+        "offline_since": float(row.get("offline_since") or 0),
+        "grace_left": grace,
+        "closed_at": closed,
+        "close_reason": row.get("close_reason") or "",
+        "close_reason_text": _ws_reason_text(row.get("close_reason")),
+        "handover_to": int(row.get("handover_to") or 0),
+        "operator_id": int(row.get("operator_id") or 0),
+        "operator_note": row.get("operator_note") or "",
+        "data_quality": row.get("data_quality") or "",
+        "station_locked": (station.get("status") or "NORMAL") == "LOCKED",
+        "lock_note": station.get("lock_note") or "",
+    }
+
+
+def _ws_notify(hub, target_type, target_id, kind, title, body="", related=""):
+    try:
+        hub.store.add_notify(target_type, str(target_id), kind, title, body,
+                             related)
+    except Exception:  # noqa: BLE001 - 通知失败不影响主流程
+        pass
+
+
+def _ws_clear_side_effects(hub, session_id, station_id, status="AUTO_CLEARED"):
+    """会话结束后清理：未用的绑定码作废、PENDING 申请结清。"""
+    try:
+        hub.store.clear_pending_handovers(station_id, status)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ws_attach_from_exec(hub, station_id, person_id, device="", now=None):
+    """执行端心跳顺带续会话：没会话且工位空闲就建；别人的会话只返回不覆盖。
+
+    这就是现有 App（不改代码）也能享受到「不再覆盖占用」的接入点：同一个工位
+    谁的心跳先到谁占住，后来者的心跳不会改写归属。
+    """
+    now = time.time() if now is None else float(now)
+    store = hub.store
+    station = store.get_station(int(station_id)) or {}
+    if not station:
+        return None
+    sess = store.open_workstation_session(int(station_id))
+    if sess:
+        if person_id and int(sess.get("user_id") or 0) and \
+                int(sess["user_id"]) != int(person_id):
+            return {"conflict": True, "session": _ws_out(hub, sess, now, station)}
+        state = None
+        if sess.get("state") == "OFFLINE":
+            state = "ACTIVE" if sess.get("agent_device_id") else "UNVERIFIED"
+        store.touch_ws_exec_heartbeat(int(sess["id"]), now, state=state,
+                                      clear_offline=bool(state))
+        fresh = store.get_workstation_session(int(sess["id"]))
+        return {"conflict": False, "session": _ws_out(hub, fresh, now, station)}
+    if not person_id:
+        return None
+    if (station.get("status") or "NORMAL") == "LOCKED":
+        return {"locked": True, "station_id": int(station_id)}
+    other = store.open_workstation_session_for_user(int(person_id))
+    if other:
+        return {"occupied_elsewhere": _ws_out(hub, other, now)}
+    person = store.get_person(int(person_id)) or {}
+    try:
+        sid = store.create_workstation_session(
+            int(station_id), station.get("name") or "", int(person_id),
+            person.get("name") or "", device, "UNVERIFIED", now)
+    except sqlite3.IntegrityError:
+        return None
+    fresh = store.get_workstation_session(sid)
+    return {"conflict": False, "created": True,
+            "session": _ws_out(hub, fresh, now, station)}
+
+
+def _ws_login(handler, hub):
+    """执行端登录：人不合格返回 ALREADY_OCCUPIED / RESIDUAL_ELSEWHERE，
+    工位不合格返回 CONFLICT / STALE。校验顺序按 V1 §5.2 ①，不能换。"""
+    principal = handler._perfbox_principal or {}
+    pid = _ws_person_id(principal)
+    body = _json_body(handler)
+    station_id, station = _ws_station_arg(handler, hub, body)
+    device = _text(body.get("device_id") or
+                   handler.headers.get(APP_DEVICE_HEADER), 120)
+    now = time.time()
+    store = hub.store
+    if (station.get("status") or "NORMAL") == "LOCKED":
+        raise ApiError(423, "42301", "该工位正在维修，暂不可用，请联系管理员")
+    # ② 这个账号在别的工位有效占用 → 拦掉，原工位一个字节都不动
+    mine = store.open_workstation_session_for_user(pid)
+    if mine and int(mine.get("station_id") or 0) != station_id:
+        if mine.get("state") in store.WS_OPEN_STATES:
+            return handler._json({
+                "result": "ALREADY_OCCUPIED", "code": "40906",
+                "occupied": {"workstation_id": int(mine["station_id"]),
+                             "workstation_name": mine.get("station_name") or "",
+                             "used_seconds": int(now - float(
+                                 mine.get("started_at") or now)),
+                             "state": mine.get("state"),
+                             "session_id": int(mine["id"])}})
+        # ③ 只剩残留 → 让用户先确认回收
+        if mine.get("state") == "STALE":
+            since = float(mine.get("offline_since") or 0) or \
+                float(mine.get("exec_heartbeat_at") or 0) or \
+                float(mine.get("started_at") or now)
+            return handler._json({
+                "result": "RESIDUAL_ELSEWHERE",
+                "residual": {"workstation_id": int(mine["station_id"]),
+                             "workstation_name": mine.get("station_name") or "",
+                             "session_id": int(mine["id"]),
+                             "disconnected_minutes": int((now - since) / 60)}})
+    # ④ 本工位进行中会话
+    sess = store.open_workstation_session(station_id)
+    if sess:
+        if int(sess.get("user_id") or 0) == pid:
+            # 换机器不换工位：同一条会话迁移设备，不新建
+            store.update_workstation_session(int(sess["id"]), {
+                "exec_device_id": device,
+                "exec_heartbeat_at": now,
+                "state": "ACTIVE" if sess.get("agent_device_id") else "UNVERIFIED",
+                "offline_since": 0})
+            store.add_ws_event(int(sess["id"]), station_id, "设备切换", pid,
+                               device, now)
+            fresh = store.get_workstation_session(int(sess["id"]))
+            return handler._json({"result": "OK",
+                                  "session": _ws_out(hub, fresh, now, station)})
+        if sess.get("state") == "STALE":
+            since = float(sess.get("offline_since") or 0) or \
+                float(sess.get("exec_heartbeat_at") or 0) or \
+                float(sess.get("started_at") or now)
+            return handler._json({
+                "result": "STALE",
+                "residual": {"user_name": sess.get("user_name") or "",
+                             "disconnected_minutes": int((now - since) / 60),
+                             "session_id": int(sess["id"]),
+                             "user_id": int(sess.get("user_id") or 0),
+                             "can_reclaim": int(sess.get("user_id") or 0) == pid}})
+        pending = store.pending_handover_for_station(station_id)
+        return handler._json({
+            "result": "CONFLICT", "code": "40901",
+            "occupant": {"user_name": sess.get("user_name") or "",
+                         "user_id": int(sess.get("user_id") or 0),
+                         "used_seconds": int(now - float(
+                             sess.get("started_at") or now)),
+                         "state": sess.get("state"),
+                         "task_running": bool(sess.get("task_running")),
+                         "can_request": True},
+            "request_id": int(pending["id"]) if pending else None,
+            "session_id": int(sess["id"])})
+    # ⑤ 建会话；唯一索引再兜一次
+    person = hub.store.get_person(pid) or {}
+    try:
+        sid = store.create_workstation_session(
+            station_id, station.get("name") or "", pid,
+            person.get("name") or principal.get("name") or "", device,
+            "UNVERIFIED", now)
+    except sqlite3.IntegrityError:
+        raise ApiError(409, "40906", "你已经在其他工位使用中，请先结束那边的使用")
+    fresh = store.get_workstation_session(sid)
+    return handler._json({"result": "OK",
+                          "session": _ws_out(hub, fresh, now, station)})
+
+
+def _ws_heartbeat(handler, hub):
+    principal = handler._perfbox_principal or {}
+    pid = _ws_person_id(principal)
+    body = _json_body(handler)
+    session_id = _int_field(body.get("session_id") or 0, "session_id", 1)
+    now = time.time()
+    sess = hub.store.get_workstation_session(session_id)
+    if not sess or not sess.get("open_flag"):
+        raise ApiError(404, "40401", "会话已结束，请重新登录")
+    if int(sess.get("user_id") or 0) != pid and principal.get("role") != "admin":
+        raise ApiError(403, "40301", "不能给别人的会话发心跳")
+    state = None
+    if sess.get("state") == "OFFLINE":
+        state = "ACTIVE" if sess.get("agent_device_id") else "UNVERIFIED"
+    task = body.get("task_running")
+    hub.store.touch_ws_exec_heartbeat(
+        session_id, now, task_running=task, state=state,
+        clear_offline=bool(state))
+    fresh = hub.store.get_workstation_session(session_id)
+    hub.note_app_seen(int(sess.get("station_id") or 0), now, person_id=pid,
+                      source="app")
+    handler._json({"ok": True, "server_time": now,
+                   "state": fresh.get("state"),
+                   "agent_bound": bool(fresh.get("agent_device_id")),
+                   "notice": "" if fresh.get("agent_device_id") else "40902",
+                   "session": _ws_out(hub, fresh, now)})
+
+
+def _ws_logout(handler, hub):
+    principal = handler._perfbox_principal or {}
+    pid = _ws_person_id(principal)
+    body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
+    now = time.time()
+    sess = {}
+    if body.get("session_id"):
+        sess = hub.store.get_workstation_session(
+            _int_field(body.get("session_id"), "session_id", 1))
+        if sess and int(sess.get("user_id") or 0) != pid:
+            raise ApiError(403, "40301", "不能结束别人的会话")
+    if not sess or not sess.get("open_flag"):
+        sess = hub.store.open_workstation_session_for_user(pid)
+    if not sess or not sess.get("open_flag"):
+        return handler._json({"ok": True, "closed": False})
+    closed = hub.store.close_workstation_session(
+        int(sess["id"]), "user_logout", operator_id=pid, note="本人退出", now=now)
+    if closed:
+        _ws_clear_side_effects(hub, int(sess["id"]),
+                               int(sess.get("station_id") or 0))
+        _ws_notify(hub, "ADMIN", "", "SESSION_CLOSED", "工位会话结束",
+                   "%s 在 %s 结束了使用" % (sess.get("user_name") or "",
+                                          sess.get("station_name") or ""),
+                   str(sess["id"]))
+    handler._json({"ok": True, "closed": closed})
+
+
+def _ws_reclaim(handler, hub, session_id):
+    principal = handler._perfbox_principal or {}
+    pid = _ws_person_id(principal)
+    body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
+    if body.get("confirmed") is not True:
+        raise ApiError(400, "confirm_required", "请先确认回收残留会话")
+    now = time.time()
+    sess = hub.store.get_workstation_session(session_id)
+    if not sess:
+        raise ApiError(404, "40401", "会话不存在或已结束")
+    if int(sess.get("user_id") or 0) != pid:
+        raise ApiError(403, "40301", "只能回收自己的残留会话")
+    if sess.get("state") != "STALE":
+        raise ApiError(409, "40904", "会话状态已变化，请刷新后重试")
+    if not hub.store.close_workstation_session(
+            session_id, "abnormal", operator_id=pid, note="本人回收残留", now=now):
+        raise ApiError(409, "40904", "会话状态已变化，请刷新后重试")
+    _ws_clear_side_effects(hub, session_id, int(sess.get("station_id") or 0))
+    _ws_notify(hub, "ADMIN", "", "SESSION_RECLAIMED", "残留会话已回收",
+               "%s 回收了 %s 的残留会话" % (sess.get("user_name") or "",
+                                        sess.get("station_name") or ""),
+               str(session_id))
+    handler._json({"ok": True, "session_id": session_id})
+
+
+def _ws_bind_code(handler, hub):
+    principal = handler._perfbox_principal or {}
+    pid = _ws_person_id(principal)
+    now = time.time()
+    sess = hub.store.open_workstation_session_for_user(pid)
+    if not sess:
+        raise ApiError(404, "40401", "会话已结束，请重新登录")
+    code = ""
+    for _ in range(20):
+        candidate = "%06d" % secrets.randbelow(1000000)
+        if not hub.store.bind_code_exists(candidate):
+            code = candidate
+            break
+    if not code:
+        raise ApiError(500, "code_exhausted", "绑定码生成失败，请重试")
+    hub.store.create_agent_bind_code(
+        code, pid, int(sess.get("station_id") or 0), int(sess["id"]),
+        WS_BIND_TTL, now)
+    handler._json({"ok": True, "code": code,
+                   "expires_at": now + WS_BIND_TTL,
+                   "ttl": WS_BIND_TTL,
+                   "session_id": int(sess["id"]),
+                   "station_name": sess.get("station_name") or ""})
+
+
+def _bind_failed(ip, now):
+    with _BIND_FAIL_LOCK:
+        arr = [t for t in _BIND_FAILS.get(ip, []) if now - t < WS_BIND_FAIL_WINDOW]
+        arr.append(now)
+        _BIND_FAILS[ip] = arr
+
+
+def _bind_limited(ip, now):
+    with _BIND_FAIL_LOCK:
+        arr = [t for t in _BIND_FAILS.get(ip, []) if now - t < WS_BIND_FAIL_WINDOW]
+        _BIND_FAILS[ip] = arr
+        return len(arr) >= WS_BIND_FAIL_LIMIT
+
+
+def _ws_agent_bind(handler, hub):
+    """采集端提交 6 位码。设备 token 也能调（设备认证，不是人员认证）。"""
+    ip = _client_ip(handler)
+    now = time.time()
+    if _bind_limited(ip, now):
+        raise ApiError(429, "42901", "操作太频繁，请稍后再试")
+    try:
+        body = _json_body(handler)
+        code = _text(body.get("code"), 12)
+        agent_device = _text(body.get("agent_device_id") or
+                             body.get("device_id"), 120)
+        if not code:
+            raise ApiError(400, "code_required", "请输入 6 位绑定码")
+        row = hub.store.agent_bind_code(code)
+        if not row or row.get("status") == "EXPIRED" or \
+                float(row.get("expires_at") or 0) <= now:
+            raise ApiError(400, "41001", "绑定码已过期，请在执行端重新生成")
+        if row.get("status") == "USED" or float(row.get("used_at") or 0) > 0:
+            raise ApiError(409, "41002", "该绑定码已被使用")
+        if row.get("status") != "VALID":
+            raise ApiError(400, "41001", "绑定码已失效，请在执行端重新生成")
+        session_id = int(row.get("session_id") or 0)
+        sess = hub.store.get_workstation_session(session_id)
+        if not sess or not sess.get("open_flag"):
+            raise ApiError(404, "40401", "会话已结束，请重新登录")
+        if not agent_device:
+            agent_device = "agent-%d" % int(sess.get("station_id") or 0)
+        # 这台采集端当前挂在别人的会话上 → 先解绑
+        for open_sess in hub.store.open_workstation_sessions():
+            if open_sess.get("agent_device_id") == agent_device and \
+                    int(open_sess["id"]) != session_id:
+                raise ApiError(409, "40905",
+                               "该采集端当前属于 %s，需先解绑"
+                               % (open_sess.get("user_name") or "他人"))
+        if not hub.store.use_agent_bind_code(code, agent_device, now):
+            raise ApiError(409, "41002", "该绑定码已被使用")
+        hub.store.bind_agent_to_session(session_id, agent_device, now)
+        _ws_notify(hub, "EXEC", str(sess.get("user_id") or 0), "SESSION_BOUND",
+                   "采集端绑定成功",
+                   "已绑定 %s · 工位 %s · 会话 S-%d" % (
+                       sess.get("user_name") or "", sess.get("station_name") or "",
+                       session_id), str(session_id))
+        fresh = hub.store.get_workstation_session(session_id)
+        handler._json({"ok": True, "session": _ws_out(hub, fresh, now)})
+    except ApiError:
+        _bind_failed(ip, now)
+        raise
+
+
+def _ws_agent_heartbeat(handler, hub):
+    body = _json_body(handler)
+    now = time.time()
+    session_id = 0
+    if body.get("session_id"):
+        session_id = _int_field(body.get("session_id"), "session_id", 1)
+    else:
+        agent_device = _text(body.get("agent_device_id") or
+                             body.get("device_id"), 120)
+        for sess in hub.store.open_workstation_sessions():
+            if agent_device and sess.get("agent_device_id") == agent_device:
+                session_id = int(sess["id"])
+                break
+    if not session_id:
+        raise ApiError(404, "40401", "该采集端还没有绑定会话")
+    sess = hub.store.get_workstation_session(session_id)
+    if not sess or not sess.get("open_flag"):
+        raise ApiError(404, "40401", "会话已结束，数据不再归属")
+    hub.store.touch_ws_agent_heartbeat(session_id, now)
+    handler._json({"ok": True, "server_time": now, "session_id": session_id,
+                   "state": sess.get("state"),
+                   "station_id": int(sess.get("station_id") or 0)})
+
+
+def _ws_agent_unbind(handler, hub):
+    body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
+    now = time.time()
+    principal = handler._perfbox_principal or {}
+    session_id = 0
+    if body.get("session_id"):
+        session_id = _int_field(body.get("session_id"), "session_id", 1)
+    agent_device = _text(body.get("agent_device_id") or
+                         body.get("device_id") or principal.get("name"), 120)
+    if not session_id:
+        for sess in hub.store.open_workstation_sessions():
+            if agent_device and sess.get("agent_device_id") == agent_device:
+                session_id = int(sess["id"])
+                break
+        if not session_id and principal.get("person_id"):
+            own = hub.store.open_workstation_session_for_user(
+                int(principal["person_id"]))
+            session_id = int(own.get("id") or 0) if own else 0
+    if not session_id:
+        raise ApiError(404, "40401", "没有可解绑的会话")
+    sess = hub.store.get_workstation_session(session_id)
+    if not sess or not sess.get("open_flag"):
+        raise ApiError(404, "40401", "会话已结束")
+    is_admin = principal.get("role") == "admin"
+    is_owner = principal.get("person_id") and \
+        int(principal["person_id"]) == int(sess.get("user_id") or 0)
+    is_agent = agent_device and agent_device == (sess.get("agent_device_id") or "")
+    if not (is_admin or is_owner or is_agent):
+        raise ApiError(403, "40301", "没有权限解绑这台采集端")
+    hub.store.unbind_agent_from_session(session_id, now,
+                                        actor_id=int(principal.get("person_id") or 0),
+                                        note=agent_device)
+    handler._json({"ok": True, "session": _ws_out(
+        hub, hub.store.get_workstation_session(session_id), now)})
+
+
+def _ws_request(handler, hub, station_id):
+    principal = handler._perfbox_principal or {}
+    pid = _ws_person_id(principal)
+    now = time.time()
+    station = hub.store.get_station(station_id)
+    if not station:
+        raise ApiError(404, "station_not_found", "工位不存在")
+    sess = hub.store.open_workstation_session(station_id)
+    if not sess:
+        raise ApiError(409, "40904", "该工位当前没有会话，直接登录即可")
+    if int(sess.get("user_id") or 0) == pid:
+        raise ApiError(409, "already_yours", "这个工位本来就是你在用")
+    if sess.get("state") == "STALE":
+        raise ApiError(409, "40904", "该工位是异常残留，请联系管理员释放")
+    mine = hub.store.open_workstation_session_for_user(pid)
+    if mine and int(mine.get("station_id") or 0) != station_id:
+        raise ApiError(409, "40906", "你已在「%s」使用中，请先结束那边的使用"
+                       % (mine.get("station_name") or "其他工位"))
+    pending = hub.store.pending_handover_for_station(station_id)
+    if pending:
+        return handler._json({"ok": True, "request_id": int(pending["id"]),
+                              "expires_at": float(pending.get("expires_at") or 0),
+                              "idempotent": True})
+    rid = hub.store.create_handover_request(
+        int(sess["id"]), station_id, int(sess.get("user_id") or 0), pid,
+        WS_HANDOVER_TTL, now)
+    person = hub.store.get_person(pid) or {}
+    _ws_notify(hub, "EXEC", str(sess.get("user_id") or 0), "HANDOVER_REQUEST",
+               "有人想接手你的工位",
+               "%s 申请使用 %s，请在执行端同意或拒绝（3 分钟内有效）" % (
+                   person.get("name") or principal.get("name") or "",
+                   station.get("name") or ""), str(rid))
+    handler._json({"ok": True, "request_id": rid,
+                   "expires_at": now + WS_HANDOVER_TTL,
+                   "ttl": WS_HANDOVER_TTL})
+
+
+def _ws_handover(handler, hub, request_id, action):
+    principal = handler._perfbox_principal or {}
+    pid = _ws_person_id(principal)
+    now = time.time()
+    req = hub.store.handover_request(request_id)
+    if not req:
+        raise ApiError(404, "40401", "申请不存在")
+    if req.get("status") != "PENDING":
+        raise ApiError(409, "40904", "申请状态已变化，请刷新后重试")
+    if _ws_request_expired(now, req):
+        hub.store.update_handover_request(request_id, {"status": "EXPIRED"})
+        raise ApiError(409, "40904", "申请已超时，可以让对方直接接管")
+    if action == "revoke":
+        if int(req.get("to_user_id") or 0) != pid:
+            raise ApiError(403, "40301", "只能撤回自己提的申请")
+        hub.store.update_handover_request(request_id, {"status": "REVOKED"})
+        return handler._json({"ok": True, "status": "REVOKED"})
+    if int(req.get("from_user_id") or 0) != pid and \
+            principal.get("role") != "admin":
+        raise ApiError(403, "40301", "只有被申请的人可以处理这条申请")
+    if action == "reject":
+        hub.store.update_handover_request(
+            request_id, {"status": "REJECTED", "responded_at": now})
+        _ws_notify(hub, "EXEC", str(req.get("to_user_id") or 0),
+                   "HANDOVER_RESULT", "交接被拒绝",
+                   "%s 拒绝了这次申请，你可以稍后再试或换工位"
+                   % (principal.get("name") or ""), str(request_id))
+        return handler._json({"ok": True, "status": "REJECTED"})
+    # 同意：先校验申请人此刻是否已在别的工位用着（V1 §6.3 第 3 步）
+    sess = hub.store.get_workstation_session(int(req.get("session_id") or 0))
+    if not sess or not sess.get("open_flag"):
+        hub.store.update_handover_request(request_id, {"status": "EXPIRED"})
+        raise ApiError(409, "40904", "工位状态已变化，请刷新后重试")
+    to_user = int(req.get("to_user_id") or 0)
+    applicant = hub.store.open_workstation_session_for_user(to_user)
+    if applicant and int(applicant.get("station_id") or 0) != int(req["station_id"]):
+        hub.store.update_handover_request(
+            request_id, {"status": "REJECTED", "responded_at": now})
+        _ws_notify(hub, "EXEC", str(to_user), "HANDOVER_RESULT", "交接未完成",
+                   "交接未完成：你已在其他工位使用中", str(request_id))
+        _ws_notify(hub, "EXEC", str(req.get("from_user_id") or 0),
+                   "HANDOVER_RESULT", "交接未完成",
+                   "交接未完成：对方已在其他工位使用中", str(request_id))
+        raise ApiError(409, "40906", "交接未完成：对方已在其他工位使用中")
+    station = hub.store.get_station(int(req["station_id"])) or {}
+    if not hub.store.close_workstation_session(
+            int(sess["id"]), "handover", operator_id=pid,
+            note="交接给 %s" % to_user, handover_to=to_user, now=now):
+        raise ApiError(409, "40904", "工位状态已变化，请刷新后重试")
+    person = hub.store.get_person(to_user) or {}
+    new_id = hub.store.create_workstation_session(
+        int(req["station_id"]), station.get("name") or "", to_user,
+        person.get("name") or "", "", "UNVERIFIED", now)
+    hub.store.update_handover_request(
+        request_id, {"status": "ACCEPTED", "responded_at": now,
+                     "result_session_id": new_id})
+    hub.store.clear_pending_handovers(int(req["station_id"]), "AUTO_CLEARED")
+    _ws_notify(hub, "EXEC", str(to_user), "HANDOVER_RESULT", "工位已到手",
+               "%s 已同意把 %s 交接给你，登录后绑定采集端即可" % (
+                   principal.get("name") or "",
+                   station.get("name") or ""), str(new_id))
+    _ws_notify(hub, "EXEC", str(req.get("from_user_id") or 0),
+               "HANDOVER_RESULT", "已完成交接",
+               "%s 已接手 %s，你的旧会话已结束" % (
+                   person.get("name") or "", station.get("name") or ""),
+               str(new_id))
+    handler._json({"ok": True, "status": "ACCEPTED", "session_id": new_id,
+                   "session": _ws_out(hub, hub.store.get_workstation_session(new_id),
+                                      now, station)})
+
+
+def _ws_request_expired(now, req):
+    return float(req.get("expires_at") or 0) <= now
+
+
+def _ws_takeover_after_timeout(handler, hub, station_id):
+    principal = handler._perfbox_principal or {}
+    pid = _ws_person_id(principal)
+    now = time.time()
+    req = hub.store.pending_handover_for_station(station_id)
+    if not req:
+        raise ApiError(404, "40401", "没有可用的交接申请")
+    if int(req.get("to_user_id") or 0) != pid:
+        raise ApiError(403, "40301", "只能接管自己申请的工位")
+    if not _ws_request_expired(now, req):
+        raise ApiError(409, "40904", "对方还在响应时间内，请稍等")
+    sess = hub.store.open_workstation_session(station_id)
+    if not sess:
+        hub.store.update_handover_request(int(req["id"]), {"status": "AUTO_CLEARED"})
+        raise ApiError(409, "40904", "工位已空出，请直接登录")
+    if sess.get("task_running"):
+        raise ApiError(409, "40903", "该工位有任务在跑，需等完成或联系管理员")
+    mine = hub.store.open_workstation_session_for_user(pid)
+    if mine and int(mine.get("station_id") or 0) != station_id:
+        raise ApiError(409, "40906", "你已在「%s」使用中，请先结束那边的使用"
+                       % (mine.get("station_name") or "其他工位"))
+    station = hub.store.get_station(station_id) or {}
+    if not hub.store.close_workstation_session(
+            int(sess["id"]), "takeover_after_timeout", operator_id=pid,
+            note="申请超时后接管", handover_to=pid, now=now):
+        raise ApiError(409, "40904", "工位状态已变化，请刷新后重试")
+    person = hub.store.get_person(pid) or {}
+    new_id = hub.store.create_workstation_session(
+        station_id, station.get("name") or "", pid,
+        person.get("name") or principal.get("name") or "", "", "UNVERIFIED", now)
+    hub.store.update_handover_request(
+        int(req["id"]), {"status": "EXPIRED", "responded_at": now,
+                         "result_session_id": new_id})
+    hub.store.clear_pending_handovers(station_id, "AUTO_CLEARED")
+    _ws_notify(hub, "EXEC", str(sess.get("user_id") or 0), "SESSION_CLOSED",
+               "工位已被接管",
+               "%s 在申请超时后接管了 %s" % (
+                   person.get("name") or "", station.get("name") or ""),
+               str(sess["id"]))
+    handler._json({"ok": True, "session_id": new_id,
+                   "session": _ws_out(hub, hub.store.get_workstation_session(new_id),
+                                      now, station)})
+
+
+def _ws_require_admin(handler):
+    principal = handler._perfbox_principal or {}
+    if principal.get("legacy") or principal.get("role") != "admin":
+        raise ApiError(403, "forbidden", "只有管理员可以执行该操作")
+    return principal
+
+
+def _ws_admin_release(handler, hub, station_id):
+    principal = _ws_require_admin(handler)
+    body = _json_body(handler)
+    if body.get("confirmed") is not True:
+        raise ApiError(400, "confirm_required", "请先勾选确认")
+    reason = _text(body.get("reason"), 32) or "other"
+    note = _text(body.get("note"), 200)
+    now = time.time()
+    sess = hub.store.open_workstation_session(station_id)
+    if not sess:
+        raise ApiError(409, "40904", "会话已经结束，请刷新")
+    if not hub.store.close_workstation_session(
+            int(sess["id"]), "force_release", operator_id=int(principal["person_id"]),
+            note="%s %s" % (WS_RELEASE_REASONS.get(reason, reason), note), now=now):
+        raise ApiError(409, "40904", "会话已经结束，请刷新")
+    hub.store.clear_pending_handovers(station_id, "AUTO_CLEARED")
+    _ws_notify(hub, "EXEC", str(sess.get("user_id") or 0), "SESSION_CLOSED",
+               "工位已被管理员释放",
+               "该工位已被管理员释放，当前采集结果不再归属到你",
+               str(sess["id"]))
+    handler._json({"ok": True, "session_id": int(sess["id"])})
+
+
+def _ws_admin_takeover(handler, hub, station_id):
+    principal = _ws_require_admin(handler)
+    body = _json_body(handler)
+    if body.get("confirmed") is not True:
+        raise ApiError(400, "confirm_required", "请先勾选确认")
+    to_user = _int_field(body.get("to_user_id") or 0, "to_user_id", 1)
+    person = hub.store.get_person(to_user)
+    if not person or not int(person.get("active") or 0):
+        raise ApiError(404, "person_not_found", "接管人不存在或已停用")
+    now = time.time()
+    other = hub.store.open_workstation_session_for_user(to_user)
+    if other and int(other.get("station_id") or 0) != station_id:
+        raise ApiError(409, "40906", "%s 已在「%s」使用中，需先释放"
+                       % (person.get("name") or "", other.get("station_name") or ""))
+    sess = hub.store.open_workstation_session(station_id)
+    if not sess:
+        raise ApiError(409, "40904", "会话已经结束，请刷新")
+    station = hub.store.get_station(station_id) or {}
+    if not hub.store.close_workstation_session(
+            int(sess["id"]), "admin_takeover",
+            operator_id=int(principal["person_id"]),
+            note=_text(body.get("note"), 200) or "管理员接管",
+            handover_to=to_user, now=now):
+        raise ApiError(409, "40904", "会话已经结束，请刷新")
+    new_id = hub.store.create_workstation_session(
+        station_id, station.get("name") or "", to_user,
+        person.get("name") or "", "", "UNVERIFIED", now)
+    hub.store.clear_pending_handovers(station_id, "AUTO_CLEARED")
+    _ws_notify(hub, "EXEC", str(sess.get("user_id") or 0), "SESSION_CLOSED",
+               "工位已被接管",
+               "%s 被管理员接管给了 %s" % (station.get("name") or "",
+                                       person.get("name") or ""),
+               str(sess["id"]))
+    _ws_notify(hub, "EXEC", str(to_user), "SESSION_CLOSED", "你被指派了工位",
+               "%s 已接管给你，登录后绑定采集端即可" % (station.get("name") or ""),
+               str(new_id))
+    handler._json({"ok": True, "session_id": new_id,
+                   "session": _ws_out(hub, hub.store.get_workstation_session(new_id),
+                                      now, station)})
+
+
+def _ws_admin_lock(handler, hub, station_id):
+    principal = _ws_require_admin(handler)
+    body = _json_body(handler)
+    locked = bool(body.get("locked", True))
+    note = _text(body.get("lock_note") or body.get("note"), 200)
+    now = time.time()
+    if locked:
+        sess = hub.store.open_workstation_session(station_id)
+        if sess:
+            raise ApiError(409, "40904", "工位还有进行中的会话，请先释放再设维修")
+    hub.store.set_station_status(station_id, "LOCKED" if locked else "NORMAL",
+                                 note if locked else "")
+    station = hub.store.get_station(station_id) or {}
+    handler._json({"ok": True, "station": station})
+    if locked:
+        hub.broadcast({"type": "station_locked", "station_id": station_id,
+                       "operator_id": int(principal["person_id"])})
+
+
+def _ws_candidates(hub):
+    """接管人选：已被占用的提前标灰，别等提交才报错（V1 §5.2 ⑤）。"""
+    out = []
+    for person in hub.store.list_persons(True):
+        mine = hub.store.open_workstation_session_for_user(int(person["id"]))
+        out.append({
+            "id": int(person["id"]), "name": person.get("name") or "",
+            "occupied": bool(mine and mine.get("state") in hub.store.WS_OPEN_STATES),
+            "workstation_name": (mine or {}).get("station_name") or "",
+            "state": (mine or {}).get("state") or ""})
+    return out
+
+
+def _ws_board(handler, hub):
+    """看板数据：六状态 + 待处理摘要 + 接管人选（已被占用的标灰）。"""
+    now = time.time()
+    open_map = hub.store.open_sessions_by_station()
+    rows = []
+    summary = {"pending_requests": 0, "stale": 0, "unbound": 0, "locked": 0,
+               "occupied": 0, "offline": 0}
+    for station in hub.store.list_stations():
+        sid = int(station["id"])
+        sess = open_map.get(sid)
+        pending = hub.store.pending_handover_for_station(sid) if sess else {}
+        locked = (station.get("status") or "NORMAL") == "LOCKED"
+        ws_state = "LOCKED" if locked and not sess else (
+            (sess.get("state") or "").lower() if sess else "idle")
+        item = {"station_id": sid, "name": station.get("name") or "",
+                "device": station.get("device") or "",
+                "locked": locked, "lock_note": station.get("lock_note") or "",
+                "state": ws_state,
+                "state_text": WS_STATE_LABELS.get(ws_state.upper(), ws_state),
+                "session": _ws_out(hub, sess, now, station) if sess else None,
+                "request": ({"id": int(pending["id"]),
+                             "to_user_id": int(pending.get("to_user_id") or 0),
+                             "expires_at": float(pending.get("expires_at") or 0)}
+                            if pending else None)}
+        rows.append(item)
+        if locked:
+            summary["locked"] += 1
+        if sess:
+            summary["occupied"] += 1
+            if sess.get("state") == "STALE":
+                summary["stale"] += 1
+            elif sess.get("state") == "UNVERIFIED":
+                summary["unbound"] += 1
+            elif sess.get("state") == "OFFLINE":
+                summary["offline"] += 1
+        if pending:
+            summary["pending_requests"] += 1
+    candidates = _ws_candidates(hub)
+    principal = handler._perfbox_principal or {}
+    if principal.get("role") not in ("admin", "lead") and \
+            not principal.get("legacy"):
+        # 普通用户只读摘要（V1 §5.1 #16）：不给全员工位占用与候选名单。
+        rows = [{"station_id": r["station_id"], "name": r["name"],
+                 "state": r["state"], "state_text": r["state_text"],
+                 "locked": r["locked"]} for r in rows]
+        handler._json({"now": now, "stations": rows, "summary": summary,
+                       "rules": {"offline_seconds": WS_OFFLINE_SECONDS,
+                                 "stale_seconds": WS_STALE_SECONDS,
+                                 "bind_ttl": WS_BIND_TTL,
+                                 "handover_ttl": WS_HANDOVER_TTL}})
+        return
+    handler._json({"now": now, "stations": rows, "summary": summary,
+                   "candidates": candidates,
+                   "release_reasons": [{"value": k, "label": v}
+                                       for k, v in WS_RELEASE_REASONS.items()],
+                   "rules": {"offline_seconds": WS_OFFLINE_SECONDS,
+                             "stale_seconds": WS_STALE_SECONDS,
+                             "bind_ttl": WS_BIND_TTL,
+                             "handover_ttl": WS_HANDOVER_TTL}})
+
+
+def _ws_current(handler, hub):
+    """执行端启动/恢复时问一句：我现在占着哪个工位？"""
+    pid = _ws_person_id(handler._perfbox_principal or {})
+    sess = hub.store.open_workstation_session_for_user(pid)
+    now = time.time()
+    handler._json({"server_time": now,
+                   "session": _ws_out(hub, sess, now) if sess else None})
+
+
+def _ws_session_detail(handler, hub, session_id):
+    principal = handler._perfbox_principal or {}
+    sess = hub.store.get_workstation_session(session_id)
+    if not sess:
+        raise ApiError(404, "40401", "会话不存在")
+    pid = int(principal.get("person_id") or 0)
+    if principal.get("role") not in ("admin", "lead") and \
+            pid != int(sess.get("user_id") or 0):
+        raise ApiError(403, "40301", "只能查看自己的会话")
+    now = time.time()
+    station = hub.store.get_station(int(sess.get("station_id") or 0)) or {}
+    return handler._json({
+        "now": now, "session": _ws_out(hub, sess, now, station),
+        "events": hub.store.ws_events(session_id),
+        "station": {"id": int(station.get("id") or 0),
+                    "name": station.get("name") or "",
+                    "device": station.get("device") or "",
+                    "status": station.get("status") or "NORMAL"},
+        "pending_request": hub.store.pending_handover_for_station(
+            int(sess.get("station_id") or 0)) if sess.get("open_flag") else {},
+    })
+
+
+def _ws_notify_poll(handler, hub):
+    principal = handler._perfbox_principal or {}
+    pid = int(principal.get("person_id") or 0)
+    if pid <= 0:
+        return handler._json({"messages": [], "server_time": time.time()})
+    rows = hub.store.unread_notifications("EXEC", str(pid))
+    hub.store.mark_notifications_read([int(r["id"]) for r in rows])
+    handler._json({"messages": [{"id": int(r["id"]), "type": r["type"],
+                                 "title": r["title"], "body": r["body"],
+                                 "related_id": r["related_id"],
+                                 "created_at": r["created_at"]} for r in rows],
+                   "server_time": time.time()})
+
+
+def patrol_workstation_sessions(store, now=None, batch=200):
+    """后台巡检（幂等）：离线 → 残留 → 无任务释放；申请超时；码过期。
+
+    由 app.py 的守护线程每 10 秒调用一次；单次批量上限 200 条，避免长锁表。
+    """
+    now = time.time() if now is None else float(now)
+    closed = []
+    try:
+        rows = store.open_workstation_sessions()[:batch]
+    except Exception:  # noqa: BLE001
+        rows = []
+    for sess in rows:
+        state = sess.get("state")
+        last_beat = float(sess.get("exec_heartbeat_at") or 0)
+        sid = int(sess["id"])
+        if state in ("ACTIVE", "UNVERIFIED"):
+            if last_beat and now - last_beat > WS_OFFLINE_SECONDS:
+                store.update_workstation_session(sid, {
+                    "state": "OFFLINE", "offline_since": now})
+                store.add_ws_event(sid, int(sess.get("station_id") or 0),
+                                   "心跳超时，转离线", 0, "", now)
+            continue
+        if state == "OFFLINE":
+            since = float(sess.get("offline_since") or 0) or last_beat or now
+            if now - since <= WS_STALE_SECONDS:
+                continue
+            if sess.get("task_running"):
+                store.update_workstation_session(sid, {"state": "STALE"})
+                store.add_ws_event(sid, int(sess.get("station_id") or 0),
+                                   "宽限到期，转异常残留", 0, "", now)
+                store.add_notify("ADMIN", "", "SESSION_STALE", "工位异常待处理",
+                                 "%s 超时未结束且有任务在跑，需要人工处理" %
+                                 (sess.get("station_name") or ""), str(sid), now)
+            else:
+                if store.close_workstation_session(sid, "heartbeat_timeout",
+                                                   note="心跳超时自动释放", now=now):
+                    closed.append(sid)
+                    store.clear_pending_handovers(
+                        int(sess.get("station_id") or 0), "AUTO_CLEARED")
+    try:
+        store.expire_handover_requests(now)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        store.expire_bind_codes(now)
+    except Exception:  # noqa: BLE001
+        pass
+    return closed
 
 
 # ---- handlers: cases ------------------------------------------------------
@@ -3417,6 +4362,34 @@ def _attach_match(rows, q):
     return rows
 
 
+def _recording_owner(hub, row):
+    """录制归属（V1 §3.4）：只用 station_id + video_started_at 单点匹配。
+
+    结束时间不可靠，所以不用时间窗。命中为「哪次会话」，找不到就归未知，
+    不往回猜。跨会话靠区间内会话数判断，不依赖精确停止时间。
+    """
+    started = float(row.get("video_started_at") or 0)
+    if not started:
+        return None
+    station_id = int(row.get("station_id") or 0)
+    sess = hub.store.ws_session_at(station_id, started) if station_id else {}
+    end = (float(row.get("video_stopped_at") or 0)
+           or float(row.get("rec_updated_at") or 0) or started)
+    cross = bool(station_id and
+                 hub.store.ws_sessions_overlapping(station_id, started, end) > 1)
+    if sess:
+        return {"session_id": int(sess["id"]),
+                "code": "S-%d" % int(sess["id"]),
+                "user_id": int(sess.get("user_id") or 0),
+                "user_name": sess.get("user_name") or "",
+                "unknown": False, "cross_session": cross,
+                "approx_seconds": int(max(0, end - started))}
+    return {"session_id": 0, "code": "", "user_id": 0,
+            "user_name": "未知使用者（无人使用时段）", "unknown": True,
+            "cross_session": False,
+            "approx_seconds": int(max(0, end - started))}
+
+
 def _result_row(hub, row, stats=None):
     stat = (stats or {}).get(row["id"]) or {}
     duration = None
@@ -3470,6 +4443,9 @@ def _result_row(hub, row, stats=None):
     rec = _recorder_part(hub, row)
     if rec is not None:
         out["recorder"] = rec
+    recording = _recording_owner(hub, row)
+    if recording is not None:
+        out["recording"] = recording
     out["rec_reason"] = row.get("rec_reason") or ""
     out["logs"] = _log_part(hub, row)
     return out
@@ -3771,6 +4747,9 @@ def _completed_row(hub, row, stats):
     rec = _recorder_part(hub, row)
     if rec is not None:
         out["recorder"] = rec
+    recording = _recording_owner(hub, row)
+    if recording is not None:
+        out["recording"] = recording
     out["rec_reason"] = row.get("rec_reason") or ""
     out["logs"] = _log_part(hub, row)
     return out
@@ -5424,19 +6403,29 @@ _TESTER_GET = ("bootstrap", "cases", "cases/tree", "cases/types", "cases/ids",
                "projects", "versions", "tasks", "results", "results/history",
                "results/export",
                "persons", "stations", "app/version", "bugs/mine",
-               "bugs/export", "regressions")
+               "bugs/export", "regressions", "workstation/board",
+               "workstation/session/current",
+               "workstation/notify/poll", "exec/notify/poll")
 _TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
-                "app/report", "bugs")
+                "app/report", "bugs",
+                "workstation/login", "workstation/heartbeat",
+                "workstation/logout", "workstation/bind-code",
+                "workstation/agent/bind", "workstation/agent/heartbeat",
+                "workstation/agent/unbind")
 _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
                   r"runs/[^/]+/duplicate-bugs",
                   r"history/[0-9A-Za-z._-]+", r"app/download/.+",
                   r"video/.+", r"log/.+", r"bugs(/\d+)?",
                   r"bugs/\d+/package/download",
                   r"bugs/\d+/package/parts/\d+/download",
-                  r"bugs/\d+/regression", r"recorders")
+                  r"bugs/\d+/regression", r"recorders",
+                  r"workstation/session/\d+")
 _TESTER_POST_RE = (r"runs/[^/]+/(result|cancel|rec)",
                    r"bugs/\d+/package",
-                   r"bugs/\d+/regression/result")
+                   r"bugs/\d+/regression/result",
+                   r"workstation/\d+/(request|takeover-after-timeout)",
+                   r"workstation/handover/\d+/(accept|reject|revoke)",
+                   r"workstation/session/\d+/reclaim")
 
 
 def _permission_problem(principal, method, route):
@@ -5632,6 +6621,15 @@ def handle(handler, method, path, query):
                 return _list_persons(handler, hub, query)
             if route == "stations":
                 return _list_stations(handler, hub)
+            if route == "workstation/board":
+                return _ws_board(handler, hub)
+            if route == "workstation/session/current":
+                return _ws_current(handler, hub)
+            if route in ("workstation/notify/poll", "exec/notify/poll"):
+                return _ws_notify_poll(handler, hub)
+            m = re.fullmatch(r"workstation/session/(\d+)", route)
+            if m:
+                return _ws_session_detail(handler, hub, int(m.group(1)))
             if route == "connections":
                 return _connections(handler, hub)
             if route == "recorders":
@@ -5720,6 +6718,43 @@ def handle(handler, method, path, query):
                 return _create_station(handler, hub)
             if route == "stations/heartbeat":
                 return _station_heartbeat(handler, hub, query)
+            # ---- 工位会话 (V1) ------------------------------------------------
+            if route == "workstation/login":
+                return _ws_login(handler, hub)
+            if route == "workstation/heartbeat":
+                return _ws_heartbeat(handler, hub)
+            if route == "workstation/logout":
+                return _ws_logout(handler, hub)
+            if route == "workstation/bind-code":
+                return _ws_bind_code(handler, hub)
+            if route == "workstation/agent/bind":
+                return _ws_agent_bind(handler, hub)
+            if route == "workstation/agent/heartbeat":
+                return _ws_agent_heartbeat(handler, hub)
+            if route == "workstation/agent/unbind":
+                return _ws_agent_unbind(handler, hub)
+            m = re.fullmatch(r"workstation/(\d+)/request", route)
+            if m:
+                return _ws_request(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"workstation/handover/(\d+)/(accept|reject|revoke)",
+                             route)
+            if m:
+                return _ws_handover(handler, hub, int(m.group(1)), m.group(2))
+            m = re.fullmatch(r"workstation/(\d+)/takeover-after-timeout", route)
+            if m:
+                return _ws_takeover_after_timeout(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"workstation/session/(\d+)/reclaim", route)
+            if m:
+                return _ws_reclaim(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"workstation/(\d+)/release", route)
+            if m:
+                return _ws_admin_release(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"workstation/(\d+)/takeover", route)
+            if m:
+                return _ws_admin_takeover(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"workstation/(\d+)/lock", route)
+            if m:
+                return _ws_admin_lock(handler, hub, int(m.group(1)))
             if route == "upload":
                 return _upload(handler, hub, query)
             if route == "log/upload":
