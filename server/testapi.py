@@ -90,6 +90,8 @@ MAX_UPLOAD = 500 * 1024 * 1024      # single-file cap, --artifact-max-mb
 PART_TTL = 24 * 3600                # leftover *.part is a failed upload
 VIDEO_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}(?:-[0-9]{2})?\.mp4$")
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
+# 帮助中心：只认 help/ 下一层的 html 与 json，避免 ../ 穿越到别的静态文件。
+HELP_FILE_RE = re.compile(r"^help/[A-Za-z0-9][A-Za-z0-9._-]*\.(html|json)$")
 RESULT_STATUSES = ("pass", "fail", "skip", "blocked", "duplicate")
 # 重复 bug 弹框：默认两段各列 10 条；搜索最多返回 50 条。
 DUP_CANDIDATE_LIMIT = 10
@@ -1690,13 +1692,27 @@ def _stats_summary(handler, hub, query):
     handler._json(summary)
 
 
+def _serve_help_file(handler, name):
+    """帮助中心的指导书与清单：只放行 help/ 下的 html、json，挡掉路径穿越。"""
+    if not HELP_FILE_RE.match(name):
+        return _error(handler, 404, "not_found")
+    ctype = ("application/json; charset=utf-8" if name.endswith(".json")
+             else "text/html; charset=utf-8")
+    try:
+        handler._send((STATIC / name).read_bytes(), ctype)
+    except OSError:
+        _error(handler, 404, "missing_static_file")
+
+
 def _serve_static(handler, path):
     name = path.lstrip("/")
     if name in ("", "download"):
         name = "download.html"
+    if name.startswith("help/"):
+        return _serve_help_file(handler, name)
     if name not in ("test.html", "test.js", "login.html", "login.js",
                     "download.html", "download.js", "pair.html", "pair.js",
-                    "sidebar.css", "sidebar.js"):
+                    "help.html", "help.js", "sidebar.css", "sidebar.js"):
         return _error(handler, 404, "not_found")
     ctype = ("text/html; charset=utf-8" if name.endswith(".html")
              else "text/css; charset=utf-8" if name.endswith(".css")
@@ -6578,7 +6594,9 @@ def handle(handler, method, path, query):
     try:
         if path in ("/test.html", "/test.js", "/login.html", "/login.js",
                     "/download", "/download.html", "/download.js",
-                    "/pair.html", "/pair.js", "/sidebar.css", "/sidebar.js"):
+                    "/pair.html", "/pair.js", "/help.html", "/help.js",
+                    "/sidebar.css", "/sidebar.js") \
+                or path.startswith("/help/"):
             return _serve_static(handler, path)
         # Public (no login, no token): download catalogue + install packages.
         if method in ("GET", "HEAD") and path == "/api/public/packages":

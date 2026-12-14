@@ -1197,8 +1197,9 @@ class Handler(BaseHTTPRequestHandler):
                 or path.startswith("/api/public/") \
                 or path in ("/test.html", "/test.js", "/login.html", "/login.js",
                             "/download", "/download.html", "/download.js",
-                            "/pair.html", "/pair.js",
-                            "/sidebar.css", "/sidebar.js"):
+                            "/pair.html", "/pair.js", "/help.html", "/help.js",
+                            "/sidebar.css", "/sidebar.js") \
+                or path.startswith("/help/"):
             testapi.handle(self, method, path, query)
             return True
         return False
