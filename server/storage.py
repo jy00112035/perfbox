@@ -513,6 +513,85 @@ CREATE TABLE IF NOT EXISTS bug_events (
     run_id TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_bug_events_bug ON bug_events(bug_id, created_at);
+
+-- ---- 存储保留二期 ---------------------------------------------------------
+-- 策略入库：key 一条，source 记录这条值来自界面(ui)还是启动参数(arg)。
+-- 启动参数只在首次建库时写默认值，之后以这里为准（5 分钟热生效）。
+CREATE TABLE IF NOT EXISTS retention_policy (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'arg',
+    updated_at REAL DEFAULT 0,
+    updated_by TEXT DEFAULT ''
+);
+-- 审计：每次改策略、手动清理、恢复、导出都留一条。
+CREATE TABLE IF NOT EXISTS retention_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL DEFAULT 0,
+    actor_id INTEGER DEFAULT 0,
+    actor_name TEXT DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    target TEXT DEFAULT '',
+    detail TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_retention_audit_at
+    ON retention_audit(at);
+-- 回收站：只收手动清理的文件；自动清理直接删，不入回收站。
+CREATE TABLE IF NOT EXISTS recycle_bin (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'video',
+    file TEXT NOT NULL DEFAULT '',
+    size INTEGER DEFAULT 0,
+    deleted_at REAL DEFAULT 0,
+    expires_at REAL DEFAULT 0,
+    actor_id INTEGER DEFAULT 0,
+    actor_name TEXT DEFAULT '',
+    restored_at REAL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_recycle_batch ON recycle_bin(batch, restored_at);
+CREATE INDEX IF NOT EXISTS idx_recycle_expires ON recycle_bin(expires_at);
+-- 导出任务：zip 落在 server/exports，链接 7 天后失效并删除。
+CREATE TABLE IF NOT EXISTS export_jobs (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'pending',
+    project_id INTEGER DEFAULT 0,
+    version_id INTEGER DEFAULT 0,
+    date_from REAL DEFAULT 0,
+    date_to REAL DEFAULT 0,
+    path TEXT DEFAULT '',
+    bytes INTEGER DEFAULT 0,
+    runs INTEGER DEFAULT 0,
+    files INTEGER DEFAULT 0,
+    error TEXT DEFAULT '',
+    created_at REAL DEFAULT 0,
+    finished_at REAL DEFAULT 0,
+    expires_at REAL DEFAULT 0,
+    created_by INTEGER DEFAULT 0,
+    created_by_name TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_export_expires ON export_jobs(expires_at);
+-- 运行时标记（紧急模式状态等），服务重启后仍能显示最后一次判定。
+CREATE TABLE IF NOT EXISTS storage_flags (
+    key TEXT PRIMARY KEY,
+    value TEXT DEFAULT '',
+    updated_at REAL DEFAULT 0
+);
+-- 性能打点 1 分钟聚合：原始 3 s 采样按保留天数归档到分钟桶，桶留 180 天。
+CREATE TABLE IF NOT EXISTS samples_minute (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    device TEXT NOT NULL DEFAULT '',
+    pkg TEXT NOT NULL DEFAULT '',
+    bucket REAL NOT NULL,
+    n INTEGER NOT NULL DEFAULT 0,
+    metrics TEXT NOT NULL DEFAULT '{}',
+    created_at REAL DEFAULT 0,
+    UNIQUE(session_id, device, pkg, bucket)
+);
+CREATE INDEX IF NOT EXISTS idx_samples_minute_bucket
+    ON samples_minute(bucket);
 """
 
 # Indexes on columns that older DBs only get through _ensure_column, so they
@@ -675,6 +754,8 @@ class Store:
             self._ensure_column("runs", "recorder_uid", "TEXT DEFAULT ''")
             self._ensure_column("runs", "recorder_name", "TEXT DEFAULT ''")
             self._ensure_column("runs", "rerun_of", "TEXT DEFAULT ''")
+            # 证据标记：置 1 后该次执行的打点/日志/录像永久保留，清理跳过。
+            self._ensure_column("runs", "evidence_pin", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "log_state", "TEXT DEFAULT 'none'")
             self._ensure_column("runs", "log_segments", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "log_bytes", "INTEGER DEFAULT 0")
@@ -1620,6 +1701,286 @@ class Store:
         inside a transaction)."""
         with self.lock:
             self.db.execute("VACUUM")
+
+    # ---- retention policy / audit / recycle / exports (phase 2) ------------
+    def policy_rows(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM retention_policy ORDER BY key").fetchall()
+        return {r["key"]: dict(r) for r in rows}
+
+    def policy_seed(self, defaults, source="arg", now=None):
+        """首次建库把启动参数写成默认值；已有的 key 绝不覆盖。"""
+        now = time.time() if now is None else now
+        added = []
+        with self.lock:
+            for key, value in (defaults or {}).items():
+                cur = self.db.execute(
+                    "INSERT OR IGNORE INTO retention_policy"
+                    "(key,value,source,updated_at,updated_by) VALUES(?,?,?,?,?)",
+                    (key, str(value), source, now, "startup"))
+                if cur.rowcount:
+                    added.append(key)
+            self.db.commit()
+        return added
+
+    def policy_set(self, values, source="ui", actor_id=0, actor_name="",
+                   now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            for key, value in (values or {}).items():
+                self.db.execute(
+                    "INSERT INTO retention_policy(key,value,source,updated_at,"
+                    "updated_by) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                    "source=excluded.source, updated_at=excluded.updated_at, "
+                    "updated_by=excluded.updated_by",
+                    (key, str(value), source, now, str(actor_name or "")))
+            self.db.commit()
+
+    def audit_add(self, action, target="", detail="", actor_id=0,
+                  actor_name="", now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO retention_audit(at,actor_id,actor_name,action,"
+                "target,detail) VALUES(?,?,?,?,?,?)",
+                (now, int(actor_id or 0), str(actor_name or "")[:80],
+                 str(action or "")[:40], str(target or "")[:200],
+                 str(detail or "")[:4000]))
+            self.db.commit()
+            return cur.lastrowid
+
+    def audit_list(self, limit=100):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM retention_audit ORDER BY at DESC, id DESC LIMIT ?",
+                (max(1, int(limit)),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def flag_get(self, key, default=""):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT value FROM storage_flags WHERE key=?", (key,)).fetchone()
+        return default if row is None else row["value"]
+
+    def flag_set(self, key, value, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO storage_flags(key,value,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                "updated_at=excluded.updated_at",
+                (key, str(value), now))
+            self.db.commit()
+
+    def recycle_add(self, batch, run_id, kind, file, size, expires_at,
+                    actor_id=0, actor_name="", now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO recycle_bin(batch,run_id,kind,file,size,deleted_at,"
+                "expires_at,actor_id,actor_name) VALUES(?,?,?,?,?,?,?,?,?)",
+                (batch, run_id, kind, file, int(size or 0), now,
+                 float(expires_at or 0), int(actor_id or 0),
+                 str(actor_name or "")[:80]))
+            self.db.commit()
+            return cur.lastrowid
+
+    def recycle_list(self, limit=200):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM recycle_bin WHERE restored_at=0 "
+                "ORDER BY deleted_at DESC, id DESC LIMIT ?",
+                (max(1, int(limit)),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def recycle_batch(self, batch):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM recycle_bin WHERE batch=? AND restored_at=0 "
+                "ORDER BY id", (batch,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def recycle_mark_restored(self, ids, now=None):
+        now = time.time() if now is None else now
+        ids = [int(i) for i in (ids or []) if int(i or 0) > 0]
+        if not ids:
+            return 0
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE recycle_bin SET restored_at=? WHERE id IN (%s)"
+                % ",".join("?" for _ in ids), [now] + ids)
+            self.db.commit()
+            return cur.rowcount
+
+    def recycle_expired(self, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM recycle_bin WHERE restored_at=0 AND expires_at>0 "
+                "AND expires_at<?", (now,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def recycle_drop(self, ids):
+        ids = [int(i) for i in (ids or []) if int(i or 0) > 0]
+        if not ids:
+            return 0
+        with self.lock:
+            cur = self.db.execute(
+                "DELETE FROM recycle_bin WHERE id IN (%s)"
+                % ",".join("?" for _ in ids), ids)
+            self.db.commit()
+            return cur.rowcount
+
+    def export_add(self, job):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO export_jobs(id,status,project_id,version_id,"
+                "date_from,date_to,path,bytes,runs,files,error,created_at,"
+                "finished_at,expires_at,created_by,created_by_name) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (job["id"], job.get("status", "pending"),
+                 int(job.get("project_id") or 0), int(job.get("version_id") or 0),
+                 float(job.get("date_from") or 0), float(job.get("date_to") or 0),
+                 str(job.get("path") or ""), int(job.get("bytes") or 0),
+                 int(job.get("runs") or 0), int(job.get("files") or 0),
+                 str(job.get("error") or ""), float(job.get("created_at") or 0),
+                 float(job.get("finished_at") or 0),
+                 float(job.get("expires_at") or 0),
+                 int(job.get("created_by") or 0),
+                 str(job.get("created_by_name") or "")))
+            self.db.commit()
+
+    def export_update(self, job_id, fields):
+        if not fields:
+            return
+        keys = list(fields)
+        with self.lock:
+            self.db.execute(
+                "UPDATE export_jobs SET " + ",".join("%s=?" % k for k in keys)
+                + " WHERE id=?", [fields[k] for k in keys] + [job_id])
+            self.db.commit()
+
+    def export_get(self, job_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM export_jobs WHERE id=?",
+                                  (job_id,)).fetchone()
+        return dict(row) if row else {}
+
+    def export_list(self, limit=50):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM export_jobs ORDER BY created_at DESC LIMIT ?",
+                (max(1, int(limit)),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def export_expired(self, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM export_jobs WHERE expires_at>0 AND expires_at<?",
+                (now,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def export_drop(self, job_id):
+        with self.lock:
+            self.db.execute("DELETE FROM export_jobs WHERE id=?", (job_id,))
+            self.db.commit()
+
+    def set_run_evidence(self, rid, pin):
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE runs SET evidence_pin=? WHERE id=?",
+                (1 if pin else 0, rid))
+            self.db.commit()
+            return cur.rowcount
+
+    def _protected_sessions_sql(self):
+        """未结单（running）和证据标记的 run 对应会话：清理时整段不碰。"""
+        pinned = ("SELECT id FROM runs WHERE status='running' OR evidence_pin=1")
+        return ("(session_id IN (SELECT session_id FROM runs WHERE session_id<>'' "
+                "AND id IN (%s)) OR session_id IN (SELECT id FROM sessions "
+                "WHERE case_run_id IN (%s)))" % (pinned, pinned))
+
+    def aggregate_samples(self, cutoff, bucket_seconds=60, now=None):
+        """把 cutoff 之前的原始 3 s 采样压成 1 分钟桶，再删原始行。
+
+        未结单 / 证据标记的会话不参与归档；返回 (写入桶数, 删除原始行数)。
+        """
+        now = time.time() if now is None else now
+        bucket_seconds = max(1, int(bucket_seconds or 60))
+        protect = self._protected_sessions_sql()
+        sums = ",".join("AVG(%s) AS f%d" % (f, i) for i, f in enumerate(FIELDS))
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT session_id, device, pkg, "
+                "CAST(ts / ? AS INTEGER) * ? AS bucket, COUNT(*) AS n, " + sums +
+                " FROM samples WHERE ts<? AND NOT " + protect +
+                " GROUP BY session_id, device, pkg, bucket",
+                [bucket_seconds, bucket_seconds, cutoff]).fetchall()
+            added = 0
+            for row in rows:
+                metrics = {}
+                for i, field in enumerate(FIELDS):
+                    value = row["f%d" % i]
+                    if value is not None:
+                        metrics[field] = round(float(value), 3)
+                cur = self.db.execute(
+                    "INSERT OR REPLACE INTO samples_minute(session_id,device,pkg,"
+                    "bucket,n,metrics,created_at) VALUES(?,?,?,?,?,?,?)",
+                    (row["session_id"], row["device"] or "", row["pkg"] or "",
+                     float(row["bucket"]), int(row["n"] or 0),
+                     json.dumps(metrics, ensure_ascii=False), now))
+                added += 1 if cur.rowcount else 0
+            cur = self.db.execute(
+                "DELETE FROM samples WHERE ts<? AND NOT " + protect, (cutoff,))
+            deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            self.db.commit()
+        return added, deleted
+
+    def purge_points(self, cutoff, now=None):
+        """按保留天数删原始打点；未结单、证据标记、单条证据错误不动。"""
+        protect = self._protected_sessions_sql()
+        deleted = 0
+        with self.lock:
+            for table in ("samples", "events", "errors"):
+                extra = " AND IFNULL(evidence,'')=''" if table == "errors" else ""
+                cur = self.db.execute(
+                    "DELETE FROM %s WHERE ts<? AND NOT %s%s" % (table, protect, extra),
+                    (cutoff,))
+                if cur.rowcount and cur.rowcount > 0:
+                    deleted += cur.rowcount
+            self.db.commit()
+        return deleted
+
+    def purge_minute_samples(self, cutoff):
+        with self.lock:
+            cur = self.db.execute(
+                "DELETE FROM samples_minute WHERE bucket<?", (cutoff,))
+            self.db.commit()
+            return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    def pinned_run_ids(self):
+        """证据标记 + 未结单：任何自动清理都不得动这些 run 的文件。"""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id FROM runs WHERE status='running' "
+                "OR IFNULL(evidence_pin,0)=1").fetchall()
+        return {r["id"] for r in rows}
+
+    def retention_runs(self, status="fail"):
+        """清理候选：按执行时间倒序，带上项目/用例/文件状态；跳过证据标记。"""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT r.id, r.case_id, r.status, r.started_at, r.ended_at, "
+                "r.video, r.video_state, r.log_state, r.log_segments, "
+                "r.log_bytes, r.evidence_pin, c.project_id "
+                "FROM runs r LEFT JOIN cases c ON c.id=r.case_id "
+                "WHERE r.status=? AND IFNULL(r.evidence_pin,0)=0 "
+                "ORDER BY r.started_at DESC", (status,)).fetchall()
+        return [dict(r) for r in rows]
+
 
     # ---- logcat error rows -------------------------------------------------
     def insert_errors(self, session_id, device, agent, rec_seq, items):
@@ -4030,6 +4391,14 @@ class Store:
             self.db.commit()
             return cur.rowcount
 
+    def restore_video_group(self, run_id, filename):
+        """回收站恢复：文件已搬回，恢复结果页链接（段名沿用原文件名）。"""
+        with self.lock:
+            self.db.execute(
+                "UPDATE runs SET video=?, video_state='uploaded' WHERE id=?",
+                (filename or "", run_id))
+            self.db.commit()
+
     def discard_video_group(self, run_id):
         """非 fail 结单：录像按口径不保留，文件已由调用方删除。"""
         with self.lock:
@@ -4153,6 +4522,25 @@ class Store:
     def discard_log_group(self, run_id):
         """pass 按口径不留日志：结单即删，状态固定为 discarded。"""
         self._drop_log_segments(run_id, "discarded")
+
+    def restore_log_group(self, run_id, segments):
+        """回收站恢复：按文件名重建分段索引，日志状态回到 uploaded。"""
+        now = time.time()
+        segments = segments or []
+        with self.lock:
+            self.db.execute("DELETE FROM run_log_segments WHERE run_id=?", (run_id,))
+            total = 0
+            for seg, name, size in segments:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO run_log_segments(run_id,seg,pkg,bytes,"
+                    "lines,started_at,ended_at,uploaded_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (run_id, int(seg), "", int(size), 0, "", "", iso(now)))
+                total += int(size)
+            self.db.execute(
+                "UPDATE runs SET log_state='uploaded', log_segments=?, "
+                "log_bytes=?, log_error='' WHERE id=?",
+                (len(segments), total, run_id))
+            self.db.commit()
 
     def stale_pending_logs(self, hours=24):
         """Runs still waiting for log segments long after they ended."""

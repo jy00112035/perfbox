@@ -31,6 +31,7 @@ from common.version import code_hash  # noqa: E402
 from common.ws import WSConnection, accept_key  # noqa: E402
 from storage import FIELDS, Store  # noqa: E402
 import testapi  # noqa: E402  (test-platform domain; app.py only dispatches)
+import retention  # noqa: E402  (storage retention phase 2)
 
 STATIC = ROOT / "static"
 
@@ -180,12 +181,13 @@ class Hub:
         self.warn_video_bytes = 300 * 1024 ** 3
         self.warn_log_bytes = 30 * 1024 ** 3
         self.warn_free_bytes = 10 * 1024 ** 3
-        # 存储页展示用的实际清理参数（--keep-days 等），main() 启动时注入。
+        # 存储页展示用的实际清理参数（--keep-days 等），启动时从策略库注入。
         self.keep_days = 0
         self.artifact_days = 0
         self.artifact_gb = 0
         self.log_days = 0
         self.log_gb = 0
+        self.policy = {}
         self.labels_path = ROOT / "labels.json"
         self.labels = {}
         if self.labels_path.exists():
@@ -1398,52 +1400,39 @@ class Server(ThreadingHTTPServer):
         self.hub = Hub(store, token)
 
 
-def _retention_policy(days, gb):
-    """Print-friendly summary of the flags actually in effect (0 = disabled)."""
-    bits = []
-    if days and float(days) > 0:
-        bits.append("keep %g days" % float(days))
-    if gb and float(gb) > 0:
-        bits.append("cap %g GB" % float(gb))
-    return ", ".join(bits) if bits else "OFF"
+def _retention_loop(hub, every=retention.CLEANUP_EVERY_SECONDS):
+    """每 6 小时一轮清理，单轮最多释放 5GB（口径固定，不做可配）。
 
-
-def _retention_loop(store, days, artifact_days=0, artifact_gb=0,
-                    log_days=0, log_gb=0, every=6 * 3600):
-    """Strip rows past the retention window on a long-running server.
-
-    VACUUM is left to startup only: freed pages go straight to SQLite's
-    freelist and are reused by new samples, so the file plateaus instead of
-    growing forever. Running a full VACUUM while agents are writing would
-    stall their inserts.
-
-    Artifacts (test videos) get their own double cap: age first, then total
-    size oldest-first; the DB row keeps its history and marks video expired.
+    策略来自数据库（界面可改，5 分钟内热生效）；VACUUM 仍只在启动时跑：
+    清理线程活跃时做全量 VACUUM 会卡住采集端的写入。
     """
     while True:
         time.sleep(every)
         try:
-            n = store.purge_older_than(days)
-            if n:
-                print("[retention] purged %d rows older than %d days" % (n, days))
+            report = retention.run_cleanup(hub, trigger="auto")
+            if report.get("points_removed") or report.get("freed_bytes") \
+                    or report.get("videos_removed") or report.get("logs_removed"):
+                print("[retention] round: %d points, %d videos, %d logs, "
+                      "%d recycle, %.1f MB freed%s"
+                      % (report.get("points_removed", 0),
+                         report.get("videos_removed", 0),
+                         report.get("logs_removed", 0),
+                         report.get("recycle_removed", 0),
+                         report.get("freed_bytes", 0) / 1048576.0,
+                         " (5GB budget hit)" if report.get("budget_hit") else ""))
         except Exception as exc:  # noqa: BLE001 - retention must never kill the server
             print("[retention] failed: %s" % exc)
+
+
+def _policy_loop(hub, every=60.0):
+    """5 分钟热生效：每 60 秒把库里的策略刷回 Hub，并刷新紧急模式标记。"""
+    while True:
         try:
-            gone = testapi.purge_artifacts(store, artifact_days, artifact_gb)
-            if gone["removed"] or gone["parts_removed"]:
-                print("[retention] artifacts: %d videos, %d .part leftovers, "
-                      "%.1f MB freed" % (len(gone["removed"]), gone["parts_removed"],
-                                         gone["freed_bytes"] / 1048576.0))
+            retention.refresh_hub_policy(hub)
+            retention.emergency_state(hub.store)
         except Exception as exc:  # noqa: BLE001
-            print("[retention] artifact cleanup failed: %s" % exc)
-        try:
-            gone = testapi.purge_logs(store, log_days, log_gb)
-            if gone["removed"] or gone["parts_removed"]:
-                print("[retention] logs: %d segments, %d .part leftovers, "
-                      "%.1f MB freed" % (len(gone["removed"]), gone["parts_removed"],
-                                         gone["freed_bytes"] / 1048576.0))
-        except Exception as exc:  # noqa: BLE001
-            print("[retention] log cleanup failed: %s" % exc)
+            print("[retention] policy reload failed: %s" % exc)
+        time.sleep(every)
 
 
 def _workstation_patrol_loop(store, every=10.0):
@@ -1544,40 +1533,44 @@ def main():
     testapi.LOG_MAX_UPLOAD = max(1, args.log_max_mb) * 1024 * 1024
     log_devices = {d.strip() for d in args.run_logcat_devices.split(",") if d.strip()}
     store.keep_days = args.keep_days
-    purged = store.purge_older_than(args.keep_days)
-    if purged:
-        store.vacuum()  # startup only: nothing else is writing yet
-    gone = testapi.purge_artifacts(store, args.artifact_days, args.artifact_gb)
-    if gone["removed"] or gone["parts_removed"]:
-        print("[retention] startup artifacts: %d videos, %d .part leftovers"
-              % (len(gone["removed"]), gone["parts_removed"]))
+    # 策略入库：启动参数只作首次默认值；之后以库里（界面可改）为准。
+    retention.seed(store, {
+        "keep_days": args.keep_days,
+        "video_days": args.artifact_days,
+        "video_gb": args.artifact_gb,
+        "log_days": args.log_days,
+        "log_gb": args.log_gb,
+        "log_keep": 50,
+        "video_keep": 3,
+    })
     for rid in store.stale_pending_logs(24):
         store.set_run_log_state(rid, "failed", "upload_lost")
-    if args.keep_days > 0 or args.artifact_days > 0 or args.artifact_gb > 0 \
-            or args.log_days > 0 or args.log_gb > 0:
-        threading.Thread(target=_retention_loop,
-                         args=(store, args.keep_days, args.artifact_days,
-                               args.artifact_gb, args.log_days, args.log_gb),
-                         daemon=True).start()
     srv = Server((args.host, args.port), Handler, store, args.token)
     threading.Thread(target=_workstation_patrol_loop, args=(store,),
                      daemon=True).start()
+    retention.refresh_hub_policy(srv.hub)
+    # 启动一轮清理；单轮 5GB 上限同样生效，剩下的交给 6 小时循环。
+    startup_cleanup = retention.run_cleanup(srv.hub, trigger="startup")
+    if startup_cleanup.get("points_removed"):
+        store.vacuum()  # startup only: nothing else is writing yet
+    threading.Thread(target=_retention_loop, args=(srv.hub,),
+                     daemon=True).start()
+    threading.Thread(target=_policy_loop, args=(srv.hub,), daemon=True).start()
     srv.hub.log_devices = log_devices
     srv.hub.log_full = bool(args.log_full)
     srv.hub.log_max_total_bytes = max(0, int(args.log_max_total_mb)) * 1024 * 1024
     srv.hub.warn_video_bytes = max(0.0, args.warn_video_gb) * 1024 ** 3
     srv.hub.warn_log_bytes = max(0.0, args.warn_log_gb) * 1024 ** 3
     srv.hub.warn_free_bytes = max(0.0, args.warn_disk_free_gb) * 1024 ** 3
-    # 存储页要按实际参数显示清理状态，别再把「自动清理关闭」写死。
-    srv.hub.keep_days = max(0, int(args.keep_days))
-    srv.hub.artifact_days = max(0.0, float(args.artifact_days))
-    srv.hub.artifact_gb = max(0.0, float(args.artifact_gb))
-    srv.hub.log_days = max(0.0, float(args.log_days))
-    srv.hub.log_gb = max(0.0, float(args.log_gb))
-    print("[retention] effective: points %s; videos %s; run logs %s"
-          % (_retention_policy(args.keep_days, 0),
-             _retention_policy(args.artifact_days, args.artifact_gb),
-             _retention_policy(args.log_days, args.log_gb)))
+    policy_summary = retention.summary(store)
+    print("[retention] effective: points %s; videos %s; run logs %s; "
+          "minute aggregates %d days"
+          % (policy_summary["points"], policy_summary["videos"],
+             policy_summary["logs"], policy_summary["minute_days"]))
+    print("[retention] sources: %s; fixed: 6h/round, 5GB/round, recycle 7d, "
+          "export link 7d"
+          % ", ".join("%s=%s" % (k, v)
+                      for k, v in sorted(policy_summary["sources"].items())))
     ip = lan_ip()
     print("PerfBox server listening on %s:%d" % (args.host, args.port))
     # The banner is pasted into chats and tickets, so it shows <token> as a
@@ -1590,25 +1583,20 @@ def main():
     print("  token     : the --token value (or the one in agent/config.json)")
     print("  agent code: %s (executors auto-update against this hash)" % agent_hash())
     print("  database  : %s" % args.db)
-    print("  retention : %s" % (
-        "keep %d days (startup purge removed %d rows)" % (args.keep_days, purged)
-        if args.keep_days > 0 else "auto-delete OFF (samples kept forever)"))
-    print("  artifacts : %s (auto-delete %s, %d MB per upload)" % (
-        testapi.ARTIFACTS,
-        ("days %.0f, cap %.0f GB" % (args.artifact_days, args.artifact_gb))
-        if args.artifact_days > 0 or args.artifact_gb > 0 else "OFF",
+    print("  retention : %s" % policy_summary["points"])
+    print("  artifacts : %s (%s, %d MB per upload)" % (
+        testapi.ARTIFACTS, policy_summary["videos"],
         testapi.MAX_UPLOAD // (1024 * 1024)))
     print("  warn at   : videos %.0f GB, run logs %.0f GB, disk free %.0f GB "
           "(warning only)" % (args.warn_video_gb, args.warn_log_gb,
                               args.warn_disk_free_gb))
     print("  apks      : %s (app auto-update, no retention)" % testapi.APK_DIR)
     print("  run logs  : %s" % (
-        ("on for %s -> %s (%s, auto-delete %s, %d MB per segment)"
+        ("on for %s -> %s (%s, %s, %d MB per segment)"
          % (", ".join(sorted(log_devices)), testapi.LOG_DIR,
             ("FULL all-process/all-level, local cap %d MB" % args.log_max_total_mb)
             if args.log_full else "filtered (target app + system I+)",
-            ("days %.0f, cap %.0f GB" % (args.log_days, args.log_gb))
-            if args.log_days > 0 or args.log_gb > 0 else "OFF",
+            policy_summary["logs"],
             testapi.LOG_MAX_UPLOAD // (1024 * 1024)))
         if log_devices else "disabled (--run-logcat-devices is empty)"))
     print("  firewall  : allow inbound TCP %d on this PC" % args.port)

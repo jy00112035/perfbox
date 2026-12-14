@@ -28,6 +28,7 @@ import traceback
 import uuid
 import zipfile
 import caseimport
+import retention
 import xlsxout
 from datetime import datetime
 from pathlib import Path
@@ -3958,7 +3959,15 @@ def _start_run(hub, case, person, station, assignment_id, version_id, pkg,
         hub.store.set_run_session(rid, session_id, pkg)
     run = hub.store.get_run(rid)
     # 只有真的选到录制机才发命令；"本次不录" 不能回退到工位上的任意录制机。
-    recorder_online = recorder_command(hub, run, "start") if recorder_uid else False
+    # 紧急模式（磁盘 ≥95% 或剩余 <10GB）只停新录像，日志与打点照常。
+    recorder_online = False
+    if recorder_uid:
+        try:
+            retention.guard_new_recording(hub.store)
+            recorder_online = recorder_command(hub, run, "start")
+        except retention.EmergencyPause:
+            hub.store.set_run_rec(rid, "blocked", "emergency_paused")
+            rec_reason = "emergency_paused"
     # Stage 5: optional log capture. Empty --run-logcat-devices means this is a
     # no-op and exactly zero log_* frames are sent.
     log_state = maybe_start_log(hub, hub.store.get_run(rid) or run)
@@ -4428,6 +4437,13 @@ def _run_rec(handler, hub, run_id):
         return
     if run["status"] == "cancelled":
         raise ApiError(409, "run_cancelled", "run was cancelled")
+    if action == "start":
+        try:
+            retention.guard_new_recording(hub.store)
+        except retention.EmergencyPause:
+            raise ApiError(409, "emergency_recording_paused",
+                           "磁盘空间不足（≥95% 或剩余 <10GB），已暂停新录像；"
+                           "日志和性能打点继续采集")
     online = recorder_command(hub, run, action,
                               keep=keep if action == "stop" else None)
     handler._json({"ok": True, "run_id": run_id, "action": action,
@@ -4528,6 +4544,7 @@ def _result_row(hub, row, stats=None):
         "video": ("/api/test/video/" + row["video"]) if row.get("video") else "",
         "video_state": row.get("video_state") or "none",
         "uploaded_bytes": int(row.get("uploaded_bytes") or 0),
+        "evidence_pin": int(row.get("evidence_pin") or 0),
         "perf": hub.store.session_perf_summary(row.get("session_id")),
         "rec_state": row.get("rec_state") or "",
         "replay": (("/?token=%s#session=%s" % (hub.token, row["session_id"]))
@@ -5263,7 +5280,7 @@ def _captured_at(store, run_id, fallback):
     return ts or fallback
 
 
-def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None):
+def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None, budget=None):
     """Log files follow the video rules: age first, then total size, and a
     run's segments are always removed as one group.
 
@@ -5301,11 +5318,17 @@ def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None):
         return result
     newest = {k: _captured_at(store, k, max(st.st_mtime for _, st in v))
               for k, v in groups.items()}
+    pinned = store.pinned_run_ids()
     total = sum(st.st_size for v in groups.values() for _, st in v)
     order = sorted(groups, key=lambda k: newest[k])
     for run_id in order:
+        if budget is not None and budget.exhausted():
+            break
+        if run_id in pinned:
+            continue
         if days and now - newest[run_id] > float(days) * 86400:
-            result["freed_bytes"] += sum(st.st_size for _, st in groups[run_id])
+            size = sum(st.st_size for _, st in groups[run_id])
+            result["freed_bytes"] += size
             for p, _ in groups[run_id]:
                 try:
                     p.unlink()
@@ -5313,6 +5336,8 @@ def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None):
                 except OSError:
                     pass
             store.expire_log_group(run_id)
+            if budget is not None:
+                budget.spend(size)
             result["groups_removed"] += 1
             groups[run_id] = []
     total -= result["freed_bytes"]
@@ -5320,7 +5345,9 @@ def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None):
     for run_id in order:
         if not limit or total <= limit:
             break
-        if not groups[run_id]:
+        if budget is not None and budget.exhausted():
+            break
+        if not groups[run_id] or run_id in pinned:
             continue
         size = sum(st.st_size for _, st in groups[run_id])
         for p, _ in groups[run_id]:
@@ -5332,13 +5359,16 @@ def purge_logs(store, days=0, limit_gb=0, logs_dir=None, now=None):
         store.expire_log_group(run_id)
         total -= size
         result["freed_bytes"] += size
+        if budget is not None:
+            budget.spend(size)
         result["groups_removed"] += 1
     result["remaining_bytes"] = max(0, total)
     return result
 
 
 # ---- artifact retention ---------------------------------------------------
-def purge_artifacts(store, days=0, limit_gb=0, artifacts=None, now=None):
+def purge_artifacts(store, days=0, limit_gb=0, artifacts=None, now=None,
+                    budget=None):
     """Double cap: delete by age first, then oldest-first until under the size.
 
     Videos of one run are one group: a group is removed whole, never leaving
@@ -5377,6 +5407,7 @@ def purge_artifacts(store, days=0, limit_gb=0, artifacts=None, now=None):
         return result
     newest = {rid: _captured_at(store, rid, max(st.st_mtime for _, st in items))
               for rid, items in groups.items()}
+    pinned = store.pinned_run_ids()
     total = sum(st.st_size for items in groups.values() for _, st in items)
 
     def drop_group(run_id):
@@ -5390,12 +5421,18 @@ def purge_artifacts(store, days=0, limit_gb=0, artifacts=None, now=None):
             result["removed"].append(path.name)
         store.expire_video_group(run_id)
         result["freed_bytes"] += freed
+        if budget is not None:
+            budget.spend(freed)
         result["groups_removed"] += 1
         return freed
 
     if days and float(days) > 0:
         cutoff = now - float(days) * 86400
         for run_id in [r for r, stamp in newest.items() if stamp < cutoff]:
+            if budget is not None and budget.exhausted():
+                break
+            if run_id in pinned:
+                continue
             total -= drop_group(run_id)
             groups.pop(run_id, None)
             newest.pop(run_id, None)
@@ -5404,6 +5441,10 @@ def purge_artifacts(store, days=0, limit_gb=0, artifacts=None, now=None):
         for run_id in sorted(newest, key=lambda r: newest[r]):
             if total <= limit:
                 break
+            if budget is not None and budget.exhausted():
+                break
+            if run_id in pinned:
+                continue
             total -= drop_group(run_id)
     result["remaining_bytes"] = max(0, total)
     return result
@@ -5506,11 +5547,11 @@ def _storage_warn_line(explicit, cap):
 def storage_report(hub, now=None):
     """Read-only sizes plus the warning state; nothing here deletes a file.
 
-    The retention summary mirrors the real startup flags (--keep-days /
-    --artifact-days / --artifact-gb / --log-days / --log-gb) instead of a
-    hardcoded "off". Crossing a warning line still only tells the operator to
-    export by hand.
+    Phase 2: retention numbers come from the stored policy (界面配置 / 启动参数),
+    and the emergency state is reported alongside so the page can show a banner
+    before the next 6-hour cleanup runs.
     """
+    now = time.time() if now is None else now
     videos = _dir_bytes(ARTIFACTS, "*.mp4")
     logs = _dir_bytes(LOG_DIR, "*.log.gz")
     db_path = Path(getattr(hub.store, "path", "") or "")
@@ -5527,11 +5568,21 @@ def storage_report(hub, now=None):
     video_warn = float(getattr(hub, "warn_video_bytes", 0) or 0)
     log_warn = float(getattr(hub, "warn_log_bytes", 0) or 0)
     free_warn = float(getattr(hub, "warn_free_bytes", 0) or 0)
-    keep_days = float(getattr(hub, "keep_days", 0) or 0)
-    video_days = float(getattr(hub, "artifact_days", 0) or 0)
-    video_gb = float(getattr(hub, "artifact_gb", 0) or 0)
-    log_days = float(getattr(hub, "log_days", 0) or 0)
-    log_gb = float(getattr(hub, "log_gb", 0) or 0)
+    policy = retention.effective(hub.store)
+    sources = retention.policy_sources(hub.store)
+    keep_days = float(policy.get("keep_days") or 0)
+    video_days = float(policy.get("video_days") or 0)
+    video_gb = float(policy.get("video_gb") or 0)
+    log_days = float(policy.get("log_days") or 0)
+    log_gb = float(policy.get("log_gb") or 0)
+    log_keep = int(policy.get("log_keep") or 0)
+    video_keep = int(policy.get("video_keep") or 0)
+
+    def source_text(*keys):
+        labels = {retention.SOURCE_LABELS.get(sources.get(k, ""), "默认值")
+                  for k in keys}
+        return " / ".join(sorted(labels)) if labels else "默认值"
+
     video_cap = int(video_gb * 1024 ** 3) if video_gb > 0 else 0
     log_cap = int(log_gb * 1024 ** 3) if log_gb > 0 else 0
     video_level = _storage_level(videos, video_cap)
@@ -5543,25 +5594,27 @@ def storage_report(hub, now=None):
         disk_level = "notice"
     else:
         disk_level = ""
-    retention = {
+    retention_rows = {
         "points": {"enabled": bool(keep_days > 0), "days": keep_days, "gb": 0,
                    "label": "性能打点 / 错误 / 事件",
-                   "source": "启动参数 --keep-days"},
+                   "source": source_text("keep_days")},
         "videos": {"enabled": bool(video_days > 0 or video_gb > 0),
                    "days": video_days, "gb": video_gb,
                    "label": "失败用例录像",
-                   "source": "启动参数 --artifact-days / --artifact-gb"},
+                   "keep": video_keep,
+                   "source": source_text("video_days", "video_gb")},
         "logs": {"enabled": bool(log_days > 0 or log_gb > 0),
                  "days": log_days, "gb": log_gb,
                  "label": "运行日志",
-                 "source": "启动参数 --log-days / --log-gb"},
+                 "keep": log_keep,
+                 "source": source_text("log_days", "log_gb")},
     }
-    auto_delete = any(cfg["enabled"] for cfg in retention.values())
+    auto_delete = any(cfg["enabled"] for cfg in retention_rows.values())
     hint = ("；".join([
         _retention_brief("性能打点", keep_days, 0),
         _retention_brief("录像", video_days, video_gb),
         _retention_brief("日志", log_days, log_gb),
-    ]) + "。启动时执行一次，之后每 6 小时检查。")
+    ]) + "。每 6 小时检查一轮，单轮最多释放 5 GB；未结单与证据标记永不删除。")
     cards = [
         {"key": "database", "label": "数据库", "bytes": db_bytes,
          "cap_bytes": 0, "level": "", "estimated": False,
@@ -5586,11 +5639,11 @@ def storage_report(hub, now=None):
         {"key": "videos", "label": "测试视频", "bytes": videos,
          "warn_bytes": video_line,
          "warn": bool(video_line and videos >= video_line),
-         "action": "在「结果」页逐条下载视频，导出后手动删除"},
+         "action": "在「结果」页逐条下载视频，或在下方清理与导出里预览后清理"},
         {"key": "logs", "label": "性能日志", "bytes": logs,
          "warn_bytes": log_line,
          "warn": bool(log_line and logs >= log_line),
-         "action": "在「结果」页打开日志弹层下载，导出后整组删除"},
+         "action": "在「结果」页打开日志弹层下载，或在下方预览后整组清理"},
         {"key": "disk_free", "label": "磁盘剩余", "bytes": disk_free,
          "warn_bytes": free_warn, "lower_better": True,
          "warn": bool(disk_total and (
@@ -5611,12 +5664,204 @@ def storage_report(hub, now=None):
         "paths": {"videos": str(ARTIFACTS), "logs": str(LOG_DIR),
                   "database": str(db_path)},
         "auto_delete": auto_delete,
-        "retention": retention,
+        "retention": retention_rows,
+        "policy": retention.policy_view(hub.store),
+        "emergency": retention.emergency_state(hub.store, now=now),
+        "last_cleanup": retention.last_cleanup(hub.store),
+        "archive": retention.archive_status(hub.store),
+        "recycle": {"batches": retention.recycle_batches(hub.store),
+                    "keep_days": retention.RECYCLE_KEEP_DAYS},
         "thresholds": {"levels": list(STORAGE_LEVELS),
                        "disk_free_notice_gb": DISK_FREE_NOTICE_GB,
                        "disk_free_danger_gb": DISK_FREE_DANGER_GB},
         "hint": hint,
     }
+
+
+# ---- storage phase 2 handlers ---------------------------------------------
+def _actor(principal):
+    p = principal or {}
+    return {"person_id": int(p.get("person_id") or 0),
+            "name": p.get("name") or p.get("username") or ""}
+
+
+def _epoch(value):
+    """Query/body 里既接受 2026-12-01 也接受 epoch 秒；空返回 0。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw, fmt).timestamp()
+        except ValueError:
+            continue
+    raise ApiError(400, "date_invalid", "时间格式应为 YYYY-MM-DD")
+
+
+def _purge_criteria(query, body=None):
+    source = body if isinstance(body, dict) else {}
+
+    def pick(key):
+        if key in source and source.get(key) not in (None, ""):
+            return source.get(key)
+        return _q(query, key, "")
+
+    kind = str(pick("kind") or "all")
+    if kind not in ("all", "video", "log"):
+        raise ApiError(400, "kind_invalid", "kind must be all/video/log")
+    return {"project_id": int(_epoch(pick("project_id")) or 0),
+            "version_id": int(_epoch(pick("version_id")) or 0),
+            "before": _epoch(pick("before")),
+            "kind": kind}
+
+
+def _storage_policy(handler, hub, method):
+    if method == "GET":
+        handler._json(retention.policy_view(hub.store))
+        return
+    body = _json_body(handler)
+    actor = _actor(handler._perfbox_principal)
+    try:
+        result = retention.save_policy(hub.store, body, actor)
+    except ValueError as exc:
+        raise ApiError(400, str(exc))
+    retention.refresh_hub_policy(hub)
+    handler._json(result)
+
+
+def _storage_policy_preview(handler, hub, query):
+    values = {key: _q(query, key, "") for key in retention.POLICY_SPEC
+              if _q(query, key, "") != ""}
+    handler._json(retention.preview_policy(hub.store, values))
+
+
+def _storage_purge_preview(handler, hub, query):
+    handler._json(retention.manual_preview(hub.store, _purge_criteria(query)))
+
+
+def _storage_purge(handler, hub):
+    body = _json_body(handler)
+    if str(body.get("confirm") or "") != "清理":
+        raise ApiError(400, "confirm_required", "请输入「清理」两个字再确认")
+    token = str(body.get("token") or "")
+    criteria = _purge_criteria({}, body)
+    try:
+        result = retention.manual_execute(
+            hub.store, token, criteria, _actor(handler._perfbox_principal))
+    except ValueError as exc:
+        raise ApiError(409, str(exc))
+    handler._json(result)
+
+
+def _storage_recycle(handler, hub):
+    handler._json({"ok": True, "batches": retention.recycle_batches(hub.store),
+                   "keep_days": retention.RECYCLE_KEEP_DAYS})
+
+
+def _storage_restore(handler, hub, batch):
+    try:
+        result = retention.restore_batch(
+            hub.store, batch, _actor(handler._perfbox_principal))
+    except ValueError as exc:
+        raise ApiError(404, str(exc))
+    handler._json(result)
+
+
+def _storage_exports(handler, hub, method):
+    if method == "GET":
+        handler._json({"ok": True, "jobs": hub.store.export_list(),
+                       "max_bytes": retention.EXPORT_MAX_BYTES,
+                       "keep_days": retention.EXPORT_KEEP_DAYS,
+                       "archive": retention.archive_status(hub.store)})
+        return
+    body = _json_body(handler)
+    date_to = _epoch(body.get("date_to"))
+    # 日期选择器给的是当天 00:00；包含结束当天，跨到次日 00:00。
+    if date_to and len(str(body.get("date_to") or "").strip()) == 10:
+        date_to += 86400
+    criteria = retention.export_criteria({
+        "project_id": body.get("project_id"),
+        "version_id": body.get("version_id"),
+        "date_from": _epoch(body.get("date_from")),
+        "date_to": date_to})
+    try:
+        job = retention.create_export(
+            hub, criteria, _actor(handler._perfbox_principal))
+    except ValueError as exc:
+        if str(exc) == "export_too_large":
+            raise ApiError(413, "export_too_large",
+                           "本次导出超过 20GB 上限，请缩小项目/版本或时间范围")
+        raise ApiError(400, str(exc))
+    handler._json({"ok": True, "job": job})
+
+
+def _serve_export(handler, path):
+    size = path.stat().st_size
+    rng = _parse_range(handler.headers.get("Range"), size)
+    if rng == "invalid":
+        handler.send_response(416)
+        handler.send_header("Content-Range", "bytes */%d" % size)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return
+    start, end = rng if rng else (0, size - 1)
+    length = max(0, end - start + 1)
+    handler.send_response(206 if rng else 200)
+    handler.send_header("Content-Type", "application/zip")
+    handler.send_header("Content-Length", str(length))
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Content-Disposition",
+                        'attachment; filename="%s"' % path.name)
+    if rng:
+        handler.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+    handler.end_headers()
+    if handler.command == "HEAD":
+        return
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            left = length
+            while left > 0:
+                chunk = fh.read(min(262144, left))
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                left -= len(chunk)
+    except OSError:
+        handler.close_connection = True
+
+
+def _storage_export_download(handler, hub, job_id):
+    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", job_id):
+        return _error(handler, 404, "export_not_found")
+    try:
+        job, path = retention.export_download(hub.store, job_id)
+    except ValueError as exc:
+        raise ApiError(404 if str(exc) == "export_not_found" else 409, str(exc))
+    _serve_export(handler, path)
+
+
+def _storage_audit(handler, hub, query):
+    limit = _int_field(_q(query, "limit", "100"), "limit", 100, 500)
+    handler._json({"ok": True, "items": hub.store.audit_list(limit)})
+
+
+def _run_evidence(handler, hub, run_id):
+    run = hub.store.get_run(run_id)
+    if not run:
+        raise ApiError(404, "run_not_found")
+    body = _json_body(handler)
+    pin = bool(body.get("pin"))
+    hub.store.set_run_evidence(run_id, pin)
+    hub.store.audit_add(
+        "evidence", run_id, "证据标记：%s" % ("永久保留" if pin else "取消"),
+        actor_id=int((handler._perfbox_principal or {}).get("person_id") or 0),
+        actor_name=(handler._perfbox_principal or {}).get("name") or "")
+    handler._json({"ok": True, "run_id": run_id, "evidence_pin": 1 if pin else 0})
 
 
 # ---- dispatch -------------------------------------------------------------
@@ -6684,6 +6929,9 @@ def _permission_problem(principal, method, route):
     role = principal["role"]
     if role == "admin":
         return ""
+    # 存储策略、手动清理、回收站恢复、导出都只允许管理员写；负责人只读。
+    if route.startswith("storage") and method != "GET":
+        return "forbidden"
     if role == "lead":
         # 配对码、设备与设备账号只允许管理员；负责人可以查看列表（GET 放行）。
         managed = ("persons", "stations", "projects", "versions", "pair",
@@ -6894,6 +7142,21 @@ def handle(handler, method, path, query):
                 return _home(handler, hub)
             if route == "storage":
                 return handler._json(storage_report(hub))
+            if route == "storage/policy":
+                return _storage_policy(handler, hub, "GET")
+            if route == "storage/policy/preview":
+                return _storage_policy_preview(handler, hub, query)
+            if route == "storage/purge/preview":
+                return _storage_purge_preview(handler, hub, query)
+            if route == "storage/recycle":
+                return _storage_recycle(handler, hub)
+            if route == "storage/exports":
+                return _storage_exports(handler, hub, "GET")
+            if route == "storage/audit":
+                return _storage_audit(handler, hub, query)
+            m = re.fullmatch(r"storage/exports/([^/]+)/download", route)
+            if m:
+                return _storage_export_download(handler, hub, m.group(1))
             if route == "app/version":
                 return _app_version(handler, query)
             m = re.fullmatch(r"app/download/([^/]+)/(.+)", route)
@@ -7009,6 +7272,13 @@ def handle(handler, method, path, query):
                 return _ws_admin_lock(handler, hub, int(m.group(1)))
             if route == "upload":
                 return _upload(handler, hub, query)
+            if route == "storage/purge":
+                return _storage_purge(handler, hub)
+            if route == "storage/exports":
+                return _storage_exports(handler, hub, "POST")
+            m = re.fullmatch(r"storage/recycle/([^/]+)/restore", route)
+            if m:
+                return _storage_restore(handler, hub, m.group(1))
             if route == "log/upload":
                 return _log_upload(handler, hub, query)
             m = re.fullmatch(r"runs/([^/]+)/result", route)
@@ -7029,6 +7299,11 @@ def handle(handler, method, path, query):
             return _error(handler, 404, "not_found")
 
         if method in ("PUT", "DELETE"):
+            if method == "PUT" and route == "storage/policy":
+                return _storage_policy(handler, hub, "PUT")
+            m = re.fullmatch(r"runs/([^/]+)/evidence", route)
+            if m and method == "PUT":
+                return _run_evidence(handler, hub, m.group(1))
             m = re.fullmatch(r"bugs/(\d+)", route)
             if m and method == "PUT":
                 return _update_bug(handler, hub, int(m.group(1)))

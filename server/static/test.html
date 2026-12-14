@@ -71,6 +71,27 @@
   .storage-thresholds { display: flex; flex-wrap: wrap; gap: 8px 22px;
     font-size: 12px; color: #334155; padding: 2px 0 6px; }
   .storage-thresholds b { color: #1e293b; }
+  /* 二期：三 tab + 策略抽屉 + 手动清理表单 */
+  .storage-tabs { display: flex; align-items: center; gap: 14px; margin: 4px 0 2px; }
+  .storage-tabs .tab-link { border: 0; background: none; padding: 6px 2px;
+    color: #475569; font: inherit; cursor: pointer; border-bottom: 2px solid transparent; }
+  .storage-tabs .tab-link.active { color: #1d4ed8; border-bottom-color: #1d4ed8;
+    font-weight: 600; }
+  .storage-form { display: flex; flex-wrap: wrap; align-items: flex-end;
+    gap: 10px 18px; margin: 6px 0 10px; }
+  .storage-form label { display: flex; flex-direction: column; gap: 4px;
+    font-size: 12px; color: #475569; }
+  .storage-form input, .storage-form select { padding: 5px 7px; border: 1px solid #d8e0ea;
+    border-radius: 6px; background: #fff; color: #1e293b; font-size: 12px; }
+  .storage-form.storage-policy-form { display: grid;
+    grid-template-columns: 1fr 1fr; gap: 12px; }
+  .policy-warn { display: flex; flex-direction: column; gap: 4px; margin: 6px 0;
+    font-size: 12px; color: #b91c1c; }
+  .policy-warn:empty { display: none; }
+  .storage-purge-list { max-height: 260px; overflow: auto; margin: 6px 0;
+    border: 1px solid #e2e8f0; border-radius: 8px; }
+  .storage-purge-list table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .storage-purge-list td { padding: 4px 8px; border-bottom: 1px dashed #e2e8f0; }
   .log-view { max-height: 46vh; overflow: auto; background: #0f172a; color: #e2e8f0;
     padding: 10px 12px; border-radius: 8px; font-size: 12px; line-height: 1.45;
     white-space: pre-wrap; word-break: break-all; margin: 10px 0 0; }
@@ -991,28 +1012,136 @@
       </div>
     </div>
   </section>
-  <!-- 存储与保留（一期只读） -->
+  <!-- 存储与保留（二期：策略可编辑 + 清理导出） -->
   <section class="sheet" id="sheet-storage">
-    <div class="kpis kpis-4" id="storage-cards"></div>
-    <div class="panel" style="margin-top:14px">
-      <div class="panel-head">
-        <h2>当前生效策略</h2>
-        <span class="err-meta" id="storage-meta">—</span>
-        <button class="btn" id="storage-page-refresh">刷新</button>
-      </div>
-      <div class="err-table-wrap">
-        <table class="err-table">
-          <thead><tr><th>数据</th><th>保留天数</th><th>容量上限</th><th>来源</th></tr></thead>
-          <tbody id="storage-policy-rows"></tbody>
-        </table>
-      </div>
-      <p class="hint" id="storage-hint">—</p>
+    <div class="storage-tabs" role="tablist">
+      <button class="tab-link active" data-storage-tab="policy" role="tab">保留策略</button>
+      <button class="tab-link" data-storage-tab="capacity" role="tab">容量与预警</button>
+      <button class="tab-link" data-storage-tab="cleanup" role="tab">清理与导出</button>
+      <span class="err-meta" id="storage-meta" style="margin-left:auto">—</span>
+      <button class="btn" id="storage-page-refresh">刷新</button>
     </div>
-    <div class="panel" style="margin-top:14px">
-      <div class="panel-head"><h2>预警阈值</h2></div>
-      <div class="storage-thresholds" id="storage-thresholds"></div>
+
+    <div class="storage-tab-panel" data-storage-panel="policy">
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head">
+          <h2>当前生效策略</h2>
+          <span class="hint" id="storage-policy-source">—</span>
+          <button class="btn" id="storage-policy-edit" hidden>修改策略</button>
+        </div>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr><th>数据</th><th>当前值</th><th>来源</th><th>更新时间</th></tr></thead>
+            <tbody id="storage-policy-rows"></tbody>
+          </table>
+        </div>
+        <div class="policy-warn" id="storage-policy-warn"></div>
+        <p class="hint" id="storage-hint">—</p>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>固定口径（不可配置）</h2></div>
+        <div class="storage-thresholds" id="storage-fixed-rules"></div>
+      </div>
+    </div>
+
+    <div class="storage-tab-panel" data-storage-panel="capacity" hidden>
+      <div class="kpis kpis-4" id="storage-cards"></div>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>预警阈值</h2></div>
+        <div class="storage-thresholds" id="storage-thresholds"></div>
+        <div class="storage-thresholds" id="storage-emergency">
+          <span>紧急模式：<b id="storage-emergency-text">—</b></span>
+        </div>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>最近一轮清理</h2></div>
+        <p class="hint" id="storage-last-cleanup">—</p>
+      </div>
+    </div>
+
+    <div class="storage-tab-panel" data-storage-panel="cleanup" hidden>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head">
+          <h2>手动清理（先预览再确认）</h2>
+          <span class="hint">文件进回收站，7 天内可整组恢复</span>
+        </div>
+        <div class="storage-form">
+          <label>项目<select id="storage-purge-project"><option value="">全部项目</option></select></label>
+          <label>版本<select id="storage-purge-version"><option value="">全部版本</option></select></label>
+          <label>早于<input type="date" id="storage-purge-before"></label>
+          <label>范围<select id="storage-purge-kind">
+            <option value="all">录像 + 日志</option>
+            <option value="video">只看录像</option>
+            <option value="log">只看日志</option>
+          </select></label>
+          <button class="btn" id="storage-purge-preview">预览影响</button>
+        </div>
+        <div id="storage-purge-result" class="hint">还没有预览。</div>
+        <div class="storage-form" id="storage-purge-confirm" hidden>
+          <label>确认清理请输入「清理」<input id="storage-purge-word" placeholder="清理"></label>
+          <button class="btn danger" id="storage-purge-run">确认清理</button>
+          <button class="btn" id="storage-purge-cancel">取消</button>
+        </div>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>回收站（7 天）</h2>
+          <button class="btn" id="storage-recycle-refresh">刷新</button>
+        </div>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr><th>批次</th><th>文件</th><th>大小</th><th>删除时间</th>
+              <th>到期</th><th>操作人</th><th>操作</th></tr></thead>
+            <tbody id="storage-recycle-rows"><tr><td colspan="7" class="dim">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head">
+          <h2>导出（zip + manifest）</h2>
+          <span class="hint">单次上限 20GB，链接保留 7 天</span>
+        </div>
+        <div class="storage-form">
+          <label>项目<select id="storage-export-project"><option value="">全部项目</option></select></label>
+          <label>版本<select id="storage-export-version"><option value="">全部版本</option></select></label>
+          <label>开始<input type="date" id="storage-export-from"></label>
+          <label>结束<input type="date" id="storage-export-to"></label>
+          <button class="btn" id="storage-export-create">创建导出</button>
+        </div>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr><th>任务</th><th>状态</th><th>范围</th><th>大小</th>
+              <th>文件</th><th>创建时间</th><th>到期</th><th>操作</th></tr></thead>
+            <tbody id="storage-export-rows"><tr><td colspan="8" class="dim">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>操作审计</h2></div>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>说明</th></tr></thead>
+            <tbody id="storage-audit-rows"><tr><td colspan="5" class="dim">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </section>
+
+  <!-- 策略编辑抽屉 -->
+  <div class="modal-backdrop" id="storage-policy-modal" hidden>
+    <div class="modal">
+      <h2>修改保留策略</h2>
+      <p class="hint">保存后 5 分钟内热生效；低于 7 天会红字警告，不会自动拦截。</p>
+      <div class="storage-form storage-policy-form" id="storage-policy-form"></div>
+      <div class="policy-warn" id="storage-policy-modal-warn"></div>
+      <div class="hint" id="storage-policy-preview">改完点「预览影响」，确认会删多少再保存。</div>
+      <div class="modal-actions">
+        <button class="btn" id="storage-policy-preview-btn">预览影响</button>
+        <button class="btn" id="storage-policy-cancel">取消</button>
+        <button class="btn primary" id="storage-policy-save">保存</button>
+      </div>
+    </div>
+  </div>
 </div>
 </main>
 </div>
@@ -1361,6 +1490,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261214-04"></script>
+<script src="/test.js?v=20261214-05"></script>
 </body>
 </html>

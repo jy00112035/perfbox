@@ -41,6 +41,7 @@ from logrun import RunLogCapture, RunLogManager, build_multipart, parse_line  # 
 from update import server_http_base  # noqa: E402
 import gui  # noqa: E402
 import testapi  # noqa: E402
+import retention  # noqa: E402
 import caseimport  # noqa: E402
 
 # Filled in by main(): a fixed port let two concurrent selftest runs bind the
@@ -288,6 +289,7 @@ def main():
             env=dict(os.environ, PERFBOX_ARTIFACTS=str(tmp / "artifacts"),
                      PERFBOX_APKS=str(tmp / "apks"),
                      PERFBOX_EXPORTS=str(tmp / "exports"),
+                     PERFBOX_RECYCLE=str(tmp / "recycle"),
                      PERFBOX_LOGS=str(tmp / "logs")))
         pump(proc, server_log)
         return proc
@@ -2035,6 +2037,9 @@ def main():
         old_run, new_run = "20260101-010101-aaaa", "20260202-020202-bbbb"
         for run_id in (old_run, new_run):
             pstore.create_run(run_id, 1, 1, 1, "DEV-P")
+        # 二期口径：未结单不清理；保留测试先结单。
+        pstore.db.execute("UPDATE runs SET status='fail' WHERE id IN (?,?)",
+                          (old_run, new_run))
         # 保留期按采集时间（run.started_at）计算，不能只靠文件 mtime。
         pstore.db.execute("UPDATE runs SET started_at=? WHERE id=?",
                           (now - 10 * 86400, old_run))
@@ -3508,6 +3513,9 @@ def main():
         rdb.create_run(old_id, ret_case, ret_person, 0)
         rdb.create_run(new_id, ret_case, ret_person, 0)
         stamp = time.time()
+        # 二期口径：未结单（running）永不清理，保留测试必须先把两条 run 结单。
+        rdb.db.execute("UPDATE runs SET status='fail' WHERE id IN (?,?)",
+                       (old_id, new_id))
         rdb.db.execute("UPDATE runs SET started_at=? WHERE id=?",
                        (stamp - 40 * 86400, old_id))
         rdb.db.execute("UPDATE runs SET started_at=? WHERE id=?",
@@ -3589,7 +3597,220 @@ def main():
                   keys, [c.get("key") for c in st.get("cards", [])],
                   st.get("auto_delete"), st.get("hint")))
 
-        # --- 回归任务 station_id=0（BUG-000005 线上情况）必须下发给本人 ------
+        # ---- 二期：策略入库 / 热生效 / 审计 / 权限 ------------------------
+        stp, _, rawp = api_auth("GET", "/api/test/storage/policy")
+        pol = json.loads(rawp) if stp == 200 else {}
+        pol_keys = {i.get("key") for i in pol.get("items") or []}
+        check("storage policy exposes editable + fixed rules",
+              stp == 200 and {"keep_days", "video_days", "log_keep",
+                              "video_keep"} <= pol_keys
+              and {"minute_days", "recycle_days", "round_budget"} <= pol_keys,
+              "status=%s keys=%s" % (stp, sorted(pol_keys)))
+        st_low, _, raw_low = api_auth("PUT", "/api/test/storage/policy",
+                                      {"keep_days": 5})
+        low = json.loads(raw_low) if st_low == 200 else {}
+        st_tput, _, _ = api(
+            "PUT", "/api/test/storage/policy", {"keep_days": 6},
+            headers={"Authorization": "Bearer " + ttok})
+        st_rep, _, raw_rep = api_auth("GET", "/api/test/storage")
+        rep = json.loads(raw_rep) if st_rep == 200 else {}
+        audit_body = json.loads(api_auth("GET", "/api/test/storage/audit")[2] or b"{}")
+        check("policy save audits, warns under 7 days, tester cannot write",
+              st_low == 200 and bool(low.get("warnings"))
+              and st_tput == 403
+              and (rep.get("retention") or {}).get("points", {}).get("days") == 5
+              and "界面配置" in ((rep.get("retention") or {}).get(
+                  "points", {}).get("source") or "")
+              and any(a.get("action") == "policy"
+                      for a in audit_body.get("items") or []),
+              "low=%s tester=%s report=%s" % (st_low, st_tput,
+                                              rep.get("retention")))
+        st_prev, _, raw_prev = api_auth(
+            "GET", "/api/test/storage/policy/preview?keep_days=1")
+        prev = json.loads(raw_prev) if st_prev == 200 else {}
+        check("policy preview reports impact before saving",
+              st_prev == 200 and "points_rows" in prev
+              and "video_groups" in prev and isinstance(prev.get("warnings"), list),
+              "status=%s keys=%s" % (st_prev, sorted(prev)))
+        api_auth("PUT", "/api/test/storage/policy", {"keep_days": 30})
+
+        # ---- 二期：证据标记 / 手动清理 + 回收站 --------------------------
+        arts = tmp / "artifacts"
+        arts.mkdir(exist_ok=True)
+        rid_a = "20260102-030405-aa01"
+        rid_b = "20260102-030405-bb02"
+        cconn = sqlite3.connect(str(db))
+        try:
+            for rr in (rid_a, rid_b):
+                cconn.execute(
+                    "INSERT OR REPLACE INTO runs(id,case_id,person_id,station_id,"
+                    "device,status,started_at,ended_at,created_at,video,video_state) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (rr, cid, pid3, 0, "MOCK", "fail", time.time() - 3600,
+                     time.time(), time.time(), rr + ".mp4", "uploaded"))
+            cconn.commit()
+        finally:
+            cconn.close()
+        (arts / (rid_a + ".mp4")).write_bytes(b"a" * 4096)
+        (arts / (rid_b + ".mp4")).write_bytes(b"b" * 2048)
+        st_ev_t, _, _ = api(
+            "PUT", "/api/test/runs/%s/evidence" % rid_a, {"pin": True},
+            headers={"Authorization": "Bearer " + ttok})
+        st_ev, _, raw_ev = api_auth(
+            "PUT", "/api/test/runs/%s/evidence" % rid_a, {"pin": True})
+        conn = sqlite3.connect(str(db))
+        try:
+            pinned = conn.execute("SELECT evidence_pin FROM runs WHERE id=?",
+                                  (rid_a,)).fetchone()[0]
+        finally:
+            conn.close()
+        check("evidence pin is admin/lead only and stored on the run",
+              st_ev_t == 403 and st_ev == 200 and pinned == 1,
+              "tester=%s admin=%s pin=%s" % (st_ev_t, st_ev, pinned))
+
+        st_pv, _, raw_pv = api_auth(
+            "GET", "/api/test/storage/purge/preview?kind=video")
+        pv = json.loads(raw_pv) if st_pv == 200 else {}
+        st_purge, _, raw_purge = api_auth(
+            "POST", "/api/test/storage/purge",
+            {"token": pv.get("token"), "confirm": "清理", "kind": "video"})
+        pured = json.loads(raw_purge) if st_purge == 200 else {}
+        st_rec, _, raw_rec = api_auth("GET", "/api/test/storage/recycle")
+        rec = json.loads(raw_rec) if st_rec == 200 else {}
+        batches = rec.get("batches") or []
+        # rid_a 已打证据标记，手动清理也不能动它；只有 rid_b 进回收站。
+        moved_away = not (arts / (rid_b + ".mp4")).exists()
+        pinned_kept = (arts / (rid_a + ".mp4")).exists()
+        st_restore = 0
+        if batches:
+            st_restore, _, raw_restore = api_auth(
+                "POST", "/api/test/storage/recycle/%s/restore" % batches[0]["batch"], {})
+        check("manual purge previews, moves to recycle bin and restores",
+              st_pv == 200 and (pv.get("groups") or 0) >= 1
+              and st_purge == 200 and moved_away and pinned_kept and bool(batches)
+              and st_restore == 200 and (arts / (rid_a + ".mp4")).exists()
+              and (arts / (rid_b + ".mp4")).exists(),
+              "preview=%s purge=%s batches=%s restore=%s" %
+              (pv.get("groups"), st_purge, len(batches), st_restore))
+
+        # ---- 二期：导出 zip + manifest / SHA256 --------------------------
+        st_exp, _, raw_exp = api_auth("POST", "/api/test/storage/exports",
+                                      {"project_id": 0})
+        exp = json.loads(raw_exp) if st_exp == 200 else {}
+        job = exp.get("job") or {}
+        ready = {}
+        for _ in range(50):
+            time.sleep(0.1)
+            lst = json.loads(api_auth("GET", "/api/test/storage/exports")[2] or b"{}")
+            ready = next((j for j in lst.get("jobs") or []
+                          if j.get("id") == job.get("id")), {})
+            if ready.get("status") in ("ready", "failed"):
+                break
+        zip_ok = False
+        if ready.get("status") == "ready":
+            dstatus, _, zbody = api_auth(
+                "GET", "/api/test/storage/exports/%s/download" % ready["id"])
+            try:
+                with zipfile.ZipFile(io.BytesIO(zbody)) as zf:
+                    names = zf.namelist()
+                    manifest = json.loads(zf.read("manifest.json"))
+                    zip_ok = (dstatus == 200 and "results.csv" in names
+                              and any(n.endswith(".mp4") for n in names)
+                              and bool(manifest.get("files"))
+                              and all(len(f.get("sha256") or "") == 64
+                                      for f in manifest["files"]))
+            except (zipfile.BadZipFile, ValueError):
+                zip_ok = False
+        check("export builds zip with mp4 + CSV + SHA256 manifest",
+              st_exp == 200 and zip_ok, "status=%s job=%s" % (
+                  ready.get("status"), ready.get("error")))
+
+        st_em = json.loads(api_auth("GET", "/api/test/storage")[2] or b"{}")
+        em = st_em.get("emergency") or {}
+        check("emergency state is exposed and does not pause on a healthy disk",
+              "active" in em and "pause_recordings" in em
+              and em.get("thresholds", {}).get("used_pct") == 95.0,
+              "emergency=%s" % em)
+
+        # ---- 二期：1 分钟聚合 / 按数量保留 / 证据保护 / 5GB 预算 ----------
+        rdb2 = Store(str(tmp / "phase2.db"))
+        rcase2 = rdb2.create_case("二期保留", "二期保留", "", json.dumps(["步骤"]), "结果", 2)
+        rperson2 = rdb2.create_person("二期人员", "")
+        rart2 = tmp / "phase2-art"
+        rlog2 = tmp / "phase2-log"
+        rart2.mkdir(exist_ok=True)
+        rlog2.mkdir(exist_ok=True)
+        saved_paths = (testapi.ARTIFACTS, testapi.LOG_DIR,
+                       retention.RECYCLE_DIR, retention.EXPORT_DIR)
+        testapi.ARTIFACTS = rart2
+        testapi.LOG_DIR = rlog2
+        retention.RECYCLE_DIR = tmp / "phase2-recycle"
+        retention.EXPORT_DIR = tmp / "phase2-export"
+        now2 = time.time()
+        try:
+            old2 = "20260103-000000-cc01"
+            pinned2 = "20260103-000000-cc02"
+            rdb2.create_run(old2, rcase2, rperson2, 0)
+            rdb2.create_run(pinned2, rcase2, rperson2, 0)
+            for rid_ in (old2, pinned2):
+                rdb2.finish_run_with_bugs(
+                    rid_, "fail", "", "pending",
+                    bugs=[{"title": "二期缺陷", "severity": "major"}])
+                rdb2.db.execute(
+                    "UPDATE runs SET started_at=? WHERE id=?",
+                    (now2 - 40 * 86400, rid_))
+            rdb2.set_run_evidence(pinned2, 1)
+            sess2 = "p2-" + old2
+            rdb2.db.execute(
+                "INSERT INTO sessions(id,device,agent,started_at,updated_at,pkg,"
+                "case_run_id) VALUES(?,?,?,?,?,?,?)",
+                (sess2, "DEV-P2", "a", now2 - 40 * 86400, now2, "", old2))
+            rdb2.db.execute(
+                "INSERT INTO samples(session_id,device,agent,pkg,ts,seq,fps) "
+                "VALUES(?,?,?,?,?,1,60)", (sess2, "DEV-P2", "a", "", now2 - 40 * 86400))
+            rdb2.db.commit()
+            (rart2 / (old2 + ".mp4")).write_bytes(b"o" * 1024)
+            (rart2 / (pinned2 + ".mp4")).write_bytes(b"p" * 1024)
+            (rlog2 / (old2 + "-01.log.gz")).write_bytes(b"l" * 512)
+            # 同一用例 5 次 fail 录像：按用例只留最近 3 次。
+            count_runs = []
+            for i in range(5):
+                rr = "2026020%d-000000-dd0%d" % (i, i)
+                rdb2.create_run(rr, rcase2, rperson2, 0)
+                rdb2.finish_run_with_bugs(
+                    rr, "fail", "", "pending",
+                    bugs=[{"title": "量", "severity": "major"}])
+                rdb2.db.execute("UPDATE runs SET started_at=? WHERE id=?",
+                                (now2 - 86400 + i, rr))
+                (rart2 / (rr + ".mp4")).write_bytes(b"x" * 100)
+                count_runs.append(rr)
+            rdb2.db.commit()
+            rep2 = retention.run_cleanup(
+                type("H", (), {"store": rdb2})(), now=now2, trigger="selftest")
+            left = sorted(p.name for p in rart2.glob("*.mp4"))
+            minute_rows = rdb2.db.execute(
+                "SELECT COUNT(*) FROM samples_minute").fetchone()[0]
+            samples_left = rdb2.db.execute(
+                "SELECT COUNT(*) FROM samples WHERE session_id=?", (sess2,)).fetchone()[0]
+            check("1-minute aggregation replaces raw points, evidence stays",
+                  minute_rows >= 1 and samples_left == 0
+                  and (rart2 / (pinned2 + ".mp4")).exists()
+                  and not (rart2 / (old2 + ".mp4")).exists()
+                  and not (rlog2 / (old2 + "-01.log.gz")).exists()
+                  and len(left) == 4,  # 3 条数量保留 + 1 条证据
+                  "minute=%s samples=%s left=%s" % (minute_rows, samples_left, left))
+            check("per-case fail videos keep newest 3 and 5GB round budget is fixed",
+                  sorted(left) == sorted([r + ".mp4" for r in count_runs[-3:]]
+                                         + [pinned2 + ".mp4"])
+                  and retention.ROUND_BUDGET_BYTES == 5 * 1024 ** 3
+                  and retention.CLEANUP_EVERY_SECONDS == 6 * 3600
+                  and rep2.get("budget_hit") is False,
+                  "left=%s report=%s" % (left, rep2))
+        finally:
+            (testapi.ARTIFACTS, testapi.LOG_DIR,
+             retention.RECYCLE_DIR, retention.EXPORT_DIR) = saved_paths
+            rdb2.db.close()
+
         # 放在所有 connections 用例之后：带 station_id 的 tasks 请求会记 app 心跳。
         _, _, b4_body = api_auth("POST", "/api/test/bugs", {
             "title": "无工位回归自测 " + tag, "severity": "major", "case_id": cid})

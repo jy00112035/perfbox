@@ -218,20 +218,63 @@
     box.hidden = false;
   }
 
-  // ---- 存储与保留（一期只读：占用、生效策略、预警阈值） -------------------
+  // ---- 存储与保留（二期：策略可编辑 / 清理回收站 / 导出 / 审计） -----------
   const STORAGE_LEVEL_TEXT = { notice: '70% 提醒', warn: '85% 预警', danger: '95% 严重' };
+  const STORAGE_ACTION_TEXT = { policy: '修改策略', manual_purge: '手动清理',
+    recycle_restore: '回收站恢复', export: '导出', evidence: '证据标记' };
+  let storageData = null;
+  let storagePurgeToken = '';
 
   async function loadStoragePage() {
     try {
       const data = await api('/api/test/storage');
+      storageData = data;
       renderStorage(data);
       renderStoragePage(data);
+      fillStorageScopes();
+      loadStorageCleanup().catch(() => {});
     } catch (err) {
       toast('加载存储信息失败：' + err.message, true);
     }
   }
 
+  function policyValue(row) {
+    if (typeof row.value === 'string') return row.value;
+    const value = Number(row.value) || 0;
+    if (row.unit === '天') return value + ' 天';
+    if (row.unit === 'GB') return value + ' GB';
+    if (row.unit === '条') return value + ' 条';
+    if (row.unit === '次') return value + ' 次';
+    return String(value);
+  }
+
+  function policyWarnHtml(warnings) {
+    return (warnings || []).map((w) => '<div>⚠ ' + esc(w.text) + '</div>').join('');
+  }
+
   function renderStoragePage(data) {
+    const policy = data.policy || {};
+    const items = policy.items || [];
+    $('storage-policy-rows').innerHTML = items.map((row) => {
+      const fixed = row.editable === false;
+      return '<tr><td>' + esc(row.label) + (fixed ? ' <span class="dim">固定</span>' : '') +
+        '</td><td><b>' + esc(policyValue(row)) + '</b></td>' +
+        '<td>' + esc(row.source || '默认值') + '</td>' +
+        '<td class="mono">' + (fixed ? '—' : fmtTime(row.updated_at)) + '</td></tr>';
+    }).join('') || '<tr><td colspan="4" class="dim">暂无策略</td></tr>';
+    $('storage-policy-warn').innerHTML = policyWarnHtml(policy.warnings);
+    $('storage-fixed-rules').innerHTML = items.filter((r) => r.editable === false)
+      .map((r) => '<span>' + esc(r.label) + '：<b>' + esc(policyValue(r)) + '</b></span>')
+      .join('');
+    const edit = $('storage-policy-edit');
+    if (edit) edit.hidden = state.role !== 'admin';
+    const admin = state.role === 'admin';
+    ['storage-purge-preview', 'storage-purge-run',
+     'storage-export-create'].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = !admin;
+    });
+
     const cards = data.cards || [];
     $('storage-cards').innerHTML = cards.map((c) => {
       const cap = c.cap_bytes
@@ -250,15 +293,6 @@
         '</div>';
     }).join('') || '<p class="hint">暂无数据</p>';
 
-    const ret = data.retention || {};
-    $('storage-policy-rows').innerHTML = ['points', 'videos', 'logs'].map((key) => {
-      const r = ret[key] || {};
-      return '<tr><td>' + esc(r.label || key) + '</td>' +
-        '<td>' + (r.days > 0 ? esc(String(r.days)) + ' 天' : '不自动删除') + '</td>' +
-        '<td>' + (r.gb > 0 ? esc(String(r.gb)) + ' GB' : '—') + '</td>' +
-        '<td>' + esc(r.source || '启动参数') + '</td></tr>';
-    }).join('');
-
     const th = data.thresholds || {};
     const levels = (th.levels || [70, 85, 95]).join('% / ') + '%';
     $('storage-thresholds').innerHTML =
@@ -268,10 +302,232 @@
         ' GB</b> 提醒，<b>' + esc(String(th.disk_free_danger_gb || 10)) +
         ' GB</b> 预警</span>' +
       '<span>当前磁盘剩余：<b>' + fmtCap(data.disk_free) + '</b></span>';
+    const emergency = data.emergency || {};
+    const reasons = { disk_used_95: '容量已到 95%', disk_free_10gb: '磁盘剩余不足 10GB' };
+    $('storage-emergency-text').innerHTML = emergency.active
+      ? '<span style="color:#b91c1c">已触发（' +
+        esc((emergency.reasons || []).map((r) => reasons[r] || r).join('、')) +
+        '）：已暂停新录像，日志和打点继续，不会删除未过期证据</span>'
+      : '正常：容量未到 95% 且磁盘剩余充足';
+    const last = data.last_cleanup || {};
+    $('storage-last-cleanup').textContent = last.at
+      ? '上次清理 ' + fmtTime(last.at) + '：打点 ' + (last.points_removed || 0) +
+        ' 行、录像 ' + (last.videos_removed || 0) + ' 组、日志 ' +
+        (last.logs_removed || 0) + ' 组、回收站 ' + (last.recycle_removed || 0) +
+        ' 个，释放 ' + fmtCap(last.freed_bytes || 0) +
+        (last.budget_hit ? '（达到单轮 5GB 上限，下一轮继续）' : '')
+      : '还没有执行过清理。';
 
     $('storage-hint').textContent = data.hint || '';
     $('storage-meta').textContent = '数据刷新于 ' +
       new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    $('storage-policy-source').textContent =
+      '当前生效值来源：界面配置 / 启动参数；修改后 5 分钟内热生效';
+  }
+
+  function fillStorageScopes() {
+    if (!storageData) return;
+    const projects = state.projects || [];
+    for (const [pid, vid] of [['storage-purge-project', 'storage-purge-version'],
+                              ['storage-export-project', 'storage-export-version']]) {
+      const projectSel = $(pid);
+      const versionSel = $(vid);
+      if (!projectSel || !versionSel) continue;
+      const keepP = projectSel.value;
+      projectSel.innerHTML = '<option value="">全部项目</option>' + projects.map((p) =>
+        '<option value="' + p.id + '">' + esc(p.name) + '</option>').join('');
+      if (keepP && projects.some((p) => String(p.id) === keepP)) projectSel.value = keepP;
+      refillStorageVersions(projectSel, versionSel);
+    }
+  }
+
+  function refillStorageVersions(projectSel, versionSel) {
+    const pid = Number(projectSel.value) || 0;
+    const keep = versionSel.value;
+    const list = (state.versions || []).filter((v) => !pid || v.project_id === pid);
+    versionSel.innerHTML = '<option value="">全部版本</option>' + list.map((v) =>
+      '<option value="' + v.id + '">' + esc(v.name) +
+      (v.kind === 'baseline' ? '（基线）' : '') + '</option>').join('');
+    if (keep && list.some((v) => String(v.id) === keep)) versionSel.value = keep;
+  }
+
+  function storageCriteria(projectSel, versionSel) {
+    return {
+      project_id: $(projectSel).value || '',
+      version_id: $(versionSel).value || '',
+      before: $('storage-purge-before').value || '',
+      kind: $('storage-purge-kind').value || 'all',
+    };
+  }
+
+  function criteriaQuery(criteria) {
+    const q = new URLSearchParams();
+    Object.keys(criteria).forEach((k) => {
+      if (criteria[k] !== '') q.set(k, criteria[k]);
+    });
+    return q.toString();
+  }
+
+  function switchStorageTab(name) {
+    document.querySelectorAll('[data-storage-tab]').forEach((tab) => {
+      tab.classList.toggle('active', tab.dataset.storageTab === name);
+    });
+    document.querySelectorAll('[data-storage-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.storagePanel !== name;
+    });
+    if (name === 'cleanup') loadStorageCleanup().catch(() => {});
+  }
+
+  function loadStorageCleanup() {
+    return Promise.all([loadStorageRecycle(), loadStorageExports(), loadStorageAudit()]);
+  }
+
+  async function loadStorageRecycle() {
+    const data = await api('/api/test/storage/recycle');
+    const rows = data.batches || [];
+    const isAdmin = state.role === 'admin';
+    $('storage-recycle-rows').innerHTML = rows.length ? rows.map((b) =>
+      '<tr><td class="mono">' + esc(b.batch) + '</td>' +
+      '<td>' + (b.files || 0) + ' 个 / ' + (b.run_ids || []).length + ' 组</td>' +
+      '<td>' + fmtCap(b.bytes) + '</td>' +
+      '<td class="mono">' + fmtTime(b.deleted_at) + '</td>' +
+      '<td class="mono">' + fmtTime(b.expires_at) + '</td>' +
+      '<td>' + esc(b.actor_name || '—') + '</td>' +
+      '<td><button class="op-link" data-restore="' + esc(b.batch) + '"' +
+      (isAdmin ? '' : ' disabled') + '>恢复整组</button></td></tr>').join('')
+      : '<tr><td colspan="7" class="dim">回收站是空的</td></tr>';
+  }
+
+  async function loadStorageExports() {
+    const data = await api('/api/test/storage/exports');
+    const jobs = data.jobs || [];
+    const statusText = { building: '打包中', ready: '可下载', failed: '失败' };
+    $('storage-export-rows').innerHTML = jobs.length ? jobs.map((j) =>
+      '<tr><td class="mono">' + esc(j.id) + '</td>' +
+      '<td>' + esc(statusText[j.status] || j.status) + '</td>' +
+      '<td class="mono">项目 ' + (j.project_id || '全部') + ' · 版本 ' +
+      (j.version_id || '全部') + '</td>' +
+      '<td>' + fmtCap(j.bytes) + '</td><td>' + (j.files || 0) + '</td>' +
+      '<td class="mono">' + fmtTime(j.created_at) + '</td>' +
+      '<td class="mono">' + fmtTime(j.expires_at) + '</td>' +
+      '<td>' + (j.status === 'ready'
+        ? '<a class="op-link" href="/api/test/storage/exports/' + encodeURIComponent(j.id) +
+          '/download">下载</a>'
+        : (j.error ? '<span class="dim" title="' + esc(j.error) + '">' +
+          esc(j.error.slice(0, 24)) + '</span>' : '—')) + '</td></tr>').join('')
+      : '<tr><td colspan="8" class="dim">还没有导出任务</td></tr>';
+  }
+
+  async function loadStorageAudit() {
+    const data = await api('/api/test/storage/audit?limit=100');
+    const rows = data.items || [];
+    $('storage-audit-rows').innerHTML = rows.length ? rows.map((a) =>
+      '<tr><td class="mono">' + fmtTime(a.at) + '</td>' +
+      '<td>' + esc(a.actor_name || '—') + '</td>' +
+      '<td>' + esc(STORAGE_ACTION_TEXT[a.action] || a.action) + '</td>' +
+      '<td class="mono">' + esc(a.target || '—') + '</td>' +
+      '<td>' + esc(a.detail || '') + '</td></tr>').join('')
+      : '<tr><td colspan="5" class="dim">还没有操作记录</td></tr>';
+  }
+
+  function openPolicyModal() {
+    if (!storageData) return;
+    const items = ((storageData.policy || {}).items || [])
+      .filter((r) => r.editable !== false);
+    $('storage-policy-form').innerHTML = items.map((r) =>
+      '<label>' + esc(r.label) + '（' + esc(r.unit) + '）' +
+      '<input type="number" min="0" step="' + (r.unit === 'GB' ? '0.5' : '1') +
+      '" id="storage-policy-input-' + esc(r.key) + '" value="' + Number(r.value) + '"></label>'
+    ).join('');
+    $('storage-policy-modal-warn').innerHTML = policyWarnHtml((storageData.policy || {}).warnings);
+    $('storage-policy-preview').textContent = '改完点「预览影响」，确认会删多少再保存。';
+    $('storage-policy-modal').hidden = false;
+  }
+
+  function policyFormValues() {
+    const values = {};
+    ((storageData.policy || {}).items || []).filter((r) => r.editable !== false)
+      .forEach((r) => {
+        const input = $('storage-policy-input-' + r.key);
+        if (input && input.value !== '') values[r.key] = Number(input.value);
+      });
+    return values;
+  }
+
+  async function previewPolicy() {
+    const values = policyFormValues();
+    const q = new URLSearchParams();
+    Object.keys(values).forEach((k) => q.set(k, String(values[k])));
+    const data = await api('/api/test/storage/policy/preview?' + q.toString());
+    $('storage-policy-preview').innerHTML =
+      '按这组值：性能打点将清 <b>' + (data.points_rows || 0) + '</b> 行；' +
+      '录像 <b>' + (data.video_groups || 0) + '</b> 组 / ' + fmtCap(data.video_bytes) + '；' +
+      '日志 <b>' + (data.log_groups || 0) + '</b> 组 / ' + fmtCap(data.log_bytes) + '。' +
+      '（只统计已结单、未打证据标记的数据）';
+    $('storage-policy-modal-warn').innerHTML = policyWarnHtml(data.warnings);
+  }
+
+  async function savePolicy() {
+    const values = policyFormValues();
+    const data = await api('/api/test/storage/policy', {
+      method: 'PUT', body: JSON.stringify(values),
+    });
+    $('storage-policy-modal-warn').innerHTML = policyWarnHtml(data.warnings);
+    toast((data.warnings || []).length ? '已保存，但有低于 7 天的红字警告' : '策略已保存，5 分钟内热生效');
+    $('storage-policy-modal').hidden = true;
+    await loadStoragePage();
+  }
+
+  async function previewManualPurge() {
+    const criteria = storageCriteria('storage-purge-project', 'storage-purge-version');
+    const data = await api('/api/test/storage/purge/preview?' + criteriaQuery(criteria));
+    storagePurgeToken = data.token || '';
+    const list = (data.items || []).map((item) =>
+      '<tr><td class="mono">' + esc(item.run_id) + '</td><td>' +
+      esc(item.case_title || '—') + '</td><td>' + fmtCap(item.bytes) + '</td><td>' +
+      (item.files || []).length + ' 个文件</td></tr>').join('');
+    $('storage-purge-result').innerHTML =
+      '将把 <b>' + (data.groups || 0) + '</b> 组 / <b>' + (data.files || 0) +
+      '</b> 个文件（<b>' + fmtCap(data.bytes) + '</b>）移入回收站，7 天内可恢复。' +
+      (list ? '<div class="storage-purge-list"><table>' + list + '</table></div>' : '');
+    $('storage-purge-confirm').hidden = !(data.groups > 0);
+    $('storage-purge-word').value = '';
+  }
+
+  async function runManualPurge() {
+    const word = ($('storage-purge-word').value || '').trim();
+    if (word !== '清理') { toast('请输入「清理」两个字再确认', true); return; }
+    const criteria = storageCriteria('storage-purge-project', 'storage-purge-version');
+    criteria.token = storagePurgeToken;
+    criteria.confirm = '清理';
+    const data = await api('/api/test/storage/purge', {
+      method: 'POST', body: JSON.stringify(criteria),
+    });
+    toast('已清理 ' + data.groups + ' 组（' + data.files + ' 个文件），可在回收站恢复');
+    $('storage-purge-confirm').hidden = true;
+    await loadStoragePage();
+  }
+
+  async function restoreRecycle(batch) {
+    if (!confirm('恢复批次 ' + batch + ' 的全部文件？')) return;
+    const data = await api('/api/test/storage/recycle/' + encodeURIComponent(batch) +
+      '/restore', { method: 'POST', body: JSON.stringify({}) });
+    toast('已恢复 ' + data.restored + ' 个文件' + (data.failed ? '，失败 ' + data.failed : ''));
+    await loadStoragePage();
+  }
+
+  async function createExport() {
+    const body = {
+      project_id: $('storage-export-project').value || 0,
+      version_id: $('storage-export-version').value || 0,
+      date_from: $('storage-export-from').value || '',
+      date_to: $('storage-export-to').value || '',
+    };
+    const data = await api('/api/test/storage/exports', {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    toast('导出任务已创建：' + data.job.id + '，打包完成后可下载');
+    await loadStorageExports();
   }
 
   // ---- project / version scope --------------------------------------------
@@ -1700,7 +1956,11 @@
         '<td>' + logCell(r) + '</td>' +
         '<td><button class="op-link" data-package="' + r.run_id + '">打包</button>' +
         '<div><button class="op-link" data-reveal="' + r.run_id + '">打开文件夹</button></div>' +
-        '<div><button class="op-link" data-new-bug-run="' + r.run_id + '">提缺陷</button></div></td>' +
+        '<div><button class="op-link" data-new-bug-run="' + r.run_id + '">提缺陷</button></div>' +
+        (state.role !== 'tester'
+          ? '<div><button class="op-link" data-evidence="' + r.run_id + '">' +
+            (r.evidence_pin ? '★ 取消证据' : '标证据') + '</button></div>' : '') +
+        '</td>' +
         '</tr>';
     });
     $('result-rows').innerHTML = rows.length ? rows.join('')
@@ -1708,6 +1968,17 @@
     $('result-meta').textContent = '共 ' + (data.total || 0) + ' 条' +
       (data.latest ? '（每人每用例只显示最新一次，看历史可查复测）' : '');
     markResultFilters();
+  }
+
+  // 证据标记：置上后该次执行的打点/日志/录像永久保留，自动清理跳过。
+  async function toggleEvidence(runId) {
+    const row = (state.results || []).find((r) => r.run_id === runId) || {};
+    const pin = !Number(row.evidence_pin || 0);
+    await api('/api/test/runs/' + encodeURIComponent(runId) + '/evidence', {
+      method: 'PUT', body: JSON.stringify({ pin: pin }),
+    });
+    toast(pin ? '已标记为证据，永久保留' : '已取消证据标记');
+    await loadResults();
   }
 
   // 重复 bug 关联的缺陷编号：只有 duplicate 才有，可点开原缺陷详情。
@@ -3282,6 +3553,44 @@
     });
     $('storage-refresh').addEventListener('click', () => loadStorage());
     $('storage-page-refresh').addEventListener('click', () => loadStoragePage());
+    document.querySelectorAll('[data-storage-tab]').forEach((tab) => {
+      tab.addEventListener('click', () => switchStorageTab(tab.dataset.storageTab));
+    });
+    $('storage-policy-edit').addEventListener('click', openPolicyModal);
+    $('storage-policy-cancel').addEventListener('click', () => {
+      $('storage-policy-modal').hidden = true;
+    });
+    $('storage-policy-preview-btn').addEventListener('click', () => {
+      previewPolicy().catch((err) => toast(err.message, true));
+    });
+    $('storage-policy-save').addEventListener('click', () => {
+      savePolicy().catch((err) => toast(err.message, true));
+    });
+    $('storage-purge-preview').addEventListener('click', () => {
+      previewManualPurge().catch((err) => toast(err.message, true));
+    });
+    $('storage-purge-run').addEventListener('click', () => {
+      runManualPurge().catch((err) => toast(err.message, true));
+    });
+    $('storage-purge-cancel').addEventListener('click', () => {
+      $('storage-purge-confirm').hidden = true;
+    });
+    $('storage-recycle-refresh').addEventListener('click', () => {
+      loadStorageRecycle().catch((err) => toast(err.message, true));
+    });
+    $('storage-export-create').addEventListener('click', () => {
+      createExport().catch((err) => toast(err.message, true));
+    });
+    for (const [pid, vid] of [['storage-purge-project', 'storage-purge-version'],
+                              ['storage-export-project', 'storage-export-version']]) {
+      $(pid).addEventListener('change', () => refillStorageVersions($(pid), $(vid)));
+    }
+    $('storage-recycle-rows').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-restore]');
+      if (btn && !btn.disabled) {
+        restoreRecycle(btn.dataset.restore).catch((err) => toast(err.message, true));
+      }
+    });
   }
 
   function bindCaseEvents() {
@@ -3686,6 +3995,11 @@
       const reveal = event.target.closest('[data-reveal]');
       if (reveal) {
         revealPackage(reveal.dataset.reveal);
+        return;
+      }
+      const evidence = event.target.closest('[data-evidence]');
+      if (evidence) {
+        toggleEvidence(evidence.dataset.evidence).catch((e) => toast(e.message, true));
         return;
       }
       const play = event.target.closest('[data-play]');
