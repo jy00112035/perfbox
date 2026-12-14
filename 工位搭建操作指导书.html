@@ -232,7 +232,7 @@
     </div>
   </div>
 
-  <p class="lead">PerfBox 目前同时存在两套接入方式：仓库 <code>public-https</code> 分支上已经发布的「工位账号三端共用」，以及 V1.4 需求说明里规划的「工位会话 + 绑定码」。本手册以<strong>已经能跑起来的代码</strong>为主线，V1 新功能单独标注，不混在一起写。</p>
+  <p class="lead">PerfBox 目前同时存在两套接入方式：仓库 <code>public-https</code> 分支上已经发布的「工位账号三端共用」，以及 V1.4 需求说明里规划的「工位会话」（绑定码能力只在服务端保留，不提供客户端操作入口）。本手册以<strong>已经能跑起来的代码</strong>为主线，V1 新功能单独标注，不混在一起写。</p>
 
   <div class="table-wrap">
     <table>
@@ -241,7 +241,7 @@
         <tr>
           <td><b>三端怎么认人</b></td>
           <td>每工位一个<strong>工位账号</strong>，采集端 / 执行端 / 录制端各登录一次，登录即换长期 token。</td>
-          <td>采集端改用<strong>一次性 6 位绑定码</strong>挂到当前会话；执行端登录即建会话。</td>
+          <td>执行端登录即建会话；绑定码能力只保留在服务端，<strong>客户端不提供采集端绑定入口</strong>。</td>
         </tr>
         <tr>
           <td><b>工位归属</b></td>
@@ -251,7 +251,7 @@
         <tr>
           <td><b>页面现状</b></td>
           <td><code>pair.html</code>（工位账号）、<code>test.html</code>（工位配置、分配）、监控台均已可用。</td>
-          <td>会话看板、绑定码、交接申请、强制释放/接管尚未实装；<strong>页面以实际发布为准</strong>。</td>
+          <td>会话看板、交接申请、强制释放/接管尚未实装；绑定码只在服务端保留，不作为操作步骤；<strong>页面以实际发布为准</strong>。</td>
         </tr>
         <tr>
           <td><b>本手册怎么标</b></td>
@@ -290,7 +290,7 @@
         <tr><td><b>执行端</b></td><td>Android App，人在这里领任务、开始执行、提交结果。</td></tr>
         <tr><td><b>录制端</b></td><td>Android App，挂在工位上录屏，由服务端指令开始/停止，没有人员登录。</td></tr>
         <tr><td><b>工位账号</b></td><td>三端共用的设备账号，登录后自动绑定账号所属工位。</td></tr>
-        <tr><td><b>绑定码</b></td><td><span class="tag red">V1 新版</span>执行端生成的 6 位一次性码，采集端输码挂到当前会话。当前版本没有这个入口。</td></tr>
+        <tr><td><b>绑定码</b></td><td><span class="tag grey">服务端能力</span>V1 设计为 6 位一次性码。当前版本三端都不提供生成/输入入口，不作为操作步骤；采集端统一用工位账号登录。</td></tr>
         <tr><td><b>会话</b></td><td><span class="tag red">V1 新版</span>“某人使用某工位”的完整记录，是 V1 里工位归属的唯一依据。</td></tr>
       </tbody>
     </table>
@@ -800,7 +800,7 @@ curl -X PUT http://127.0.0.1:8765/api/test/stations/4 \
     <div class="sec-no">5</div>
     <div>
       <h2>采集端：装好、连上、开始采</h2>
-      <p class="sec-sub">Windows 小程序，位于仓库 <code>agent/</code>；当前版本没有绑定码，用工位账号登录。</p>
+      <p class="sec-sub">Windows 小程序，位于仓库 <code>agent/</code>；当前版本采集端不提供绑定码入口，统一用工位账号登录。</p>
     </div>
   </div>
 
@@ -846,7 +846,7 @@ curl -X PUT http://127.0.0.1:8765/api/test/stations/4 \
     </table>
     <div class="ok"><b>应该看到：</b>toast「账号登录成功，工位 &lt;名&gt;；可以直接「启动采集」」；「测试连接」显示绿色「连接正常：✓ TCP …；✓ HTTP …；✓ 握手成功」。</div>
     <div class="fail"><b>失败先查：</b>「请先填写服务端 IP」→ 地址空；TCP 失败 → IP/端口/防火墙；HTTP 失败 → 服务端没起；WebSocket 失败「token 不匹配或被拒绝」→ 服务端 <code>--token</code> 与安装包内置口令不一致；「账号或密码不正确」→ 工位账号问题，走 3.4。</div>
-    <div class="note"><b>没有 token 输入框：</b>当前版本已经移除 token / 配对码输入，设备身份只靠工位账号登录。地址栏只需要主机和端口，保存时会自动拼成带 token 的 WebSocket 地址写进 <code>config.json</code>。</div>
+    <div class="note"><b>没有 token 输入框：</b>当前版本已经移除 token 输入和手工口令，设备身份只靠工位账号登录。地址栏只需要主机和端口，保存时会自动拼成带 token 的 WebSocket 地址写进 <code>config.json</code>。</div>
   </div>
 
   <div class="step">
@@ -885,32 +885,7 @@ curl -X PUT http://127.0.0.1:8765/api/test/stations/4 \
     <div class="warn"><b>采集端掉线不释放工位：</b>当前版本工位灯会红，但工位归属不因此改变；V1 只把采集端离线标成副标记，不会让别人抢走工位。</div>
   </div>
 
-  <div class="step">
-    <div class="step-head"><span class="step-no">5.5</span><h4>绑定码绑定 / 解绑<span class="tag red">V1 新版</span></h4><span class="role admin">管理员 / 开发对齐</span></div>
-    <p class="purpose"><b>目的：</b>说明 V1 要怎么改，避免现场按旧习惯找“绑定码”入口。</p>
-    <div class="warn"><b>当前 <code>public-https</code> 分支没有绑定码。</b>采集端只有工位账号登录，没有“生成/输入绑定码”，也没有“解绑”按钮。要换绑，只能重新登录另一个工位账号，或管理员在「已接入设备」里吊销这台设备。下面的流程来自 V1.4 需求说明，<b>尚未发布，页面以实际发布为准</b>。</div>
-    <div class="do"><b>V1 设计流程：</b>
-      <ol>
-        <li>执行端在当前会话里点「生成绑定码」，得到 6 位数字，<b>10 分钟有效、一码一次</b>，页面显示倒计时。</li>
-        <li>采集端在「输入 6 位绑定码」页填码提交（说明文案：「在执行端生成绑定码后填到这里，一码一次」）。</li>
-        <li>服务端校验：码有效、未过期、未使用、对应会话仍在进行、该采集端没绑别人；通过后会话转 <code>ACTIVE</code>，码置 <code>USED</code>。</li>
-        <li>解绑：执行端或管理员点「解绑」，采集端收到「已解绑，采集数据将不再上传」，会话回到 <code>UNVERIFIED</code>（临占）。</li>
-      </ol>
-    </div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th style="width:110px">错误码</th><th>场景</th><th>页面提示</th></tr></thead>
-        <tbody>
-          <tr><td><code>41001</code></td><td>绑定码过期</td><td>「绑定码已过期，请在执行端重新生成」</td></tr>
-          <tr><td><code>41002</code></td><td>绑定码已使用</td><td>「该绑定码已被使用」</td></tr>
-          <tr><td><code>40905</code></td><td>采集端已绑别人</td><td>「该采集端当前属于 XXX，需先解绑」</td></tr>
-          <tr><td><code>40401</code></td><td>会话已结束</td><td>「会话已结束，请重新登录」</td></tr>
-          <tr><td><code>42901</code></td><td>同 IP 1 分钟错 10 次</td><td>「操作太频繁，请稍后再试」</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <div class="note"><b>为什么要改：</b>工位账号是“一个号管一个工位”，谁拿到号都能登；V1 的绑定码把采集端绑到“当前正在使用这个工位的人”，换人自动解绑重绑，归属更准。</div>
-  </div>
+  <div class="note"><b>关于绑定码：</b>当前版本采集端<strong>不提供绑定码入口</strong>，执行端也没有生成绑定码的入口。绑定码能力只保留在服务端，不作为现场操作步骤；采集端统一用工位账号登录。页面上找不到绑定码相关入口或「解绑」按钮属预期，不是装错包，也不是权限问题。换绑仍按 5.2 处理：重新登录目标工位账号，或管理员在「已接入设备」里吊销这台采集端。</div>
 </section>
 
 <section class="block anchor" id="s6">
@@ -1162,7 +1137,7 @@ curl -X PUT http://127.0.0.1:8765/api/test/stations/4 \
       <thead><tr><th style="width:170px">现象</th><th>最可能原因</th><th>先查 / 怎么处理</th></tr></thead>
       <tbody>
         <tr><td><b>设备离线</b>（工位灯红、下拉没有设备）</td><td>采集端没启动 / adb 掉线 / 设备号变了 / 网络不通</td><td>看采集端窗口状态与日志 → <code>adb devices</code> → 核对工位设备号（2.4）→ 查 IP/端口/防火墙。详见 9.1</td></tr>
-        <tr><td><b>绑定码过期 / 已用</b></td><td>超过 10 分钟，或已被别人用掉</td><td>V1 功能：过期让执行端重新生成；已用换新码；当前版本没有绑定码，见 9.2</td></tr>
+        <tr><td><b>找不到绑定码入口</b></td><td>当前版本已去掉采集端绑定码入口</td><td>属预期：绑定能力只在服务端保留，不作为操作步骤；采集端用工位账号登录，见 9.2</td></tr>
         <tr><td><b>账号被吊销</b></td><td>管理员吊销了账号或设备</td><td>看 <code>pair.html</code> 状态；整号吊销走「改密恢复」，单设备吊销重新登录该端。详见 9.3</td></tr>
         <tr><td><b>工位被占</b></td><td>该工位有未结单的执行</td><td>执行端「工位被占用」→ 回任务页结束进行中的执行；不要重启服务端。详见 9.4</td></tr>
         <tr><td><b>重名</b></td><td>工位名可重复；工位账号名唯一</td><td>账号重名换名；工位重名建议改名并统一编号。详见 9.5</td></tr>
@@ -1183,13 +1158,12 @@ curl -X PUT http://127.0.0.1:8765/api/test/stations/4 \
     <li><b>处理后：</b>设备号不一致 → 2.4 改绑；采集端掉线 → 等自动重连；服务端重启过 → 采集端会自动重连，不用重装。</li>
   </ol>
 
-  <h3 id="s9-2">9.2 绑定码过期 / 已用<span class="tag red">V1 新版</span></h3>
-  <p><b>先确认版本：</b>当前 <code>public-https</code> 分支没有绑定码，页面上找不到入口是正常的，不要以为装错包。</p>
+  <h3 id="s9-2">9.2 找不到绑定码 / 采集端绑定入口</h3>
+  <p>当前版本已经去掉采集端绑定码入口，执行端也没有生成绑定码的入口。<b>绑定码能力只保留在服务端</b>，不作为现场操作步骤；采集端统一用工位账号登录。</p>
   <ul>
-    <li><b>过期：</b>码只有 10 分钟有效，让执行端重新生成，采集端重新输入。</li>
-    <li><b>已用：</b>一码一次，被别人用掉就只能换新码；不要两台采集端抢同一个码。</li>
-    <li><b>提示「该采集端当前属于 XXX」：</b>这台采集端已经绑给别人，先解绑再绑。</li>
-    <li><b>提示「会话已结束」：</b>执行端那条会话已经关了，重新登录执行端再出码。</li>
+    <li>页面上找不到绑定码相关入口或「解绑」，是正常的，不是装错包，也不是权限问题。</li>
+    <li>要换绑工位：用目标工位账号重新登录采集端；或管理员在「已接入设备」里吊销这台采集端，再重新登录。</li>
+    <li>服务端是否保留绑定码接口，由开发按服务端版本确认；现场不要按 V1 需求说明操作。</li>
   </ul>
 
   <h3 id="s9-3">9.3 账号被吊销</h3>
@@ -1296,7 +1270,7 @@ curl -X PUT http://127.0.0.1:8765/api/test/stations/4 \
         <tr><td class="center"><input class="check" type="checkbox"></td><td>执行端能看到任务</td><td>待执行列表 1 分钟内出现</td></tr>
         <tr><td class="center"><input class="check" type="checkbox"></td><td>能完整跑通一条</td><td>开工 → 提交 → 结果落库</td></tr>
         <tr><td class="center"><input class="check" type="checkbox"></td><td>验证三处看板</td><td>账号 chip 在线、连接总览绿、监控台有曲线</td></tr>
-        <tr><td class="center"><input class="check" type="checkbox"></td><td rowspan="2">交接</td><td>现场知道绑定码是 V1 功能</td><td>不在当前页面找绑定码</td></tr>
+        <tr><td class="center"><input class="check" type="checkbox"></td><td rowspan="2">交接</td><td>现场知道采集端没有绑定码入口</td><td>统一用工位账号登录，不在客户端找绑定码</td></tr>
         <tr><td class="center"><input type="checkbox" class="check"></td><td>异常处理卡已发</td><td>知道先查采集端/账号状态，不删工位</td></tr>
       </tbody>
     </table>
@@ -1343,7 +1317,7 @@ curl -X PUT http://127.0.0.1:8765/api/test/stations/4 \
     <table>
       <thead><tr><th style="width:160px">能力</th><th>当前 <code>public-https</code></th><th>V1.4 需求</th><th>现场影响</th></tr></thead>
       <tbody>
-        <tr><td>采集端接入</td><td>工位账号登录，自动绑工位</td><td>执行端出 6 位绑定码，采集端输码</td><td>V1 上线后要改培训话术与操作步骤</td></tr>
+        <tr><td>采集端接入</td><td>工位账号登录，自动绑工位</td><td>服务端保留绑定码能力；客户端不提供采集端绑定入口</td><td>现场操作不变，仍用工位账号登录</td></tr>
         <tr><td>工位占用</td><td>无会话；开始执行时校验工位忙</td><td>会话状态机，一账号只能占一个工位</td><td>V1 后换工位必须先结束原会话</td></tr>
         <tr><td>冲突处理</td><td>执行端弹“工位被占用”</td><td>冲突页 + 申请交接 + 超时接管</td><td>需要新页面与通知，当前无入口</td></tr>
         <tr><td>管理员操作</td><td>无强制释放/接管/维修锁定</td><td>看板抽屉：释放、接管、维修</td><td>现场卡死目前只能结单或找开发</td></tr>
@@ -1407,6 +1381,7 @@ python3 agent/agent.py --mock --server "ws://127.0.0.1:8765/ws?role=agent&amp;to
       <thead><tr><th style="width:110px">日期</th><th>内容</th></tr></thead>
       <tbody>
         <tr><td>2026-12-14</td><td>首版：基于 <code>public-https</code> 1bf0997、执行端 0.3.27、录制端 0.3.22；服务端页面真实截图；V1.4 绑定码/会话单独标注；覆盖 10 个章节 + 检查清单。</td></tr>
+        <tr><td>2026-12-14</td><td>修订（<code>0b036b4</code>）：去掉采集端绑定码入口与看板「未绑定」提示；删除 5.5 绑定码操作步骤，改为服务端能力说明，同步 FAQ、检查清单与附录口径。</td></tr>
       </tbody>
     </table>
   </div>
