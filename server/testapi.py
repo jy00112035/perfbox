@@ -5410,6 +5410,18 @@ def purge_artifacts(store, days=0, limit_gb=0, artifacts=None, now=None):
 
 
 # ---- storage warnings -----------------------------------------------------
+# 预警档位（一期只做只读展示）：容量占用 70% 提醒 / 85% 预警 / 95% 严重；
+# 磁盘剩余 20GB 提醒 / 10GB 预警。70/85/95 只对设了容量上限的日志、录像生效。
+STORAGE_LEVELS = (70, 85, 95)
+DISK_FREE_NOTICE_GB = 20.0
+DISK_FREE_DANGER_GB = 10.0
+# 「性能打点」卡的统计口径：这些表的页数（dbstat）不算进数据库卡。
+POINTS_TABLES = ("samples", "events", "errors", "session_stats")
+# dbstat 不可用（SQLite 未编译该虚拟表）时按行数粗估每行字节。
+POINTS_ROW_BYTES = {"samples": 128, "events": 64, "errors": 512,
+                    "session_stats": 96}
+
+
 def _dir_bytes(root, pattern):
     total = 0
     try:
@@ -5423,6 +5435,43 @@ def _dir_bytes(root, pattern):
     return total
 
 
+def _points_bytes(db_path, db_bytes):
+    """性能打点表的占用：优先 dbstat 精确页统计，退化时按行数估算。
+
+    返回 (bytes, estimated)。dbstat 只在 SQLite 编译了 SQLITE_ENABLE_DBSTAT_VTAB
+    时存在；没有就走 count(*) × 每行常量，界面上标「约」。
+    """
+    if not db_path or not Path(db_path).is_file():
+        return 0, False
+    names = ", ".join("'%s'" % t for t in POINTS_TABLES)
+    try:
+        db_uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    except ValueError:
+        return 0, True
+    try:
+        con = sqlite3.connect(db_uri, uri=True)
+        try:
+            row = con.execute("SELECT sum(pgsize) FROM dbstat WHERE name IN (%s)"
+                              % names).fetchone()
+            return int(row[0] or 0) if row else 0, False
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    try:
+        con = sqlite3.connect(db_uri, uri=True)
+        try:
+            counts = {t: int(con.execute("SELECT count(*) FROM %s" % t
+                                         ).fetchone()[0] or 0)
+                      for t in POINTS_TABLES}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0, True
+    estimate = sum(counts[t] * POINTS_ROW_BYTES.get(t, 128) for t in counts)
+    return min(estimate, int(db_bytes or 0)), True
+
+
 def _retention_brief(label, days, gb):
     """一条清理口径：天数、容量上限都来自启动参数，没开就是「不自动删除」。"""
     parts = []
@@ -5433,12 +5482,34 @@ def _retention_brief(label, days, gb):
     return "%s：%s" % (label, "；".join(parts) if parts else "不自动删除")
 
 
+def _storage_level(used, cap):
+    """按占用/上限算出 70/85/95 档位；没有上限的卡不评级。"""
+    if not cap or cap <= 0:
+        return ""
+    pct = float(used) * 100.0 / float(cap)
+    if pct >= STORAGE_LEVELS[2]:
+        return "danger"
+    if pct >= STORAGE_LEVELS[1]:
+        return "warn"
+    if pct >= STORAGE_LEVELS[0]:
+        return "notice"
+    return ""
+
+
+def _storage_warn_line(explicit, cap):
+    """预警条的线：显式 --warn-* 与容量 85% 取较小值；0 = 不按容量预警。"""
+    values = [v for v in (explicit, cap * STORAGE_LEVELS[1] / 100.0 if cap else 0)
+              if v and v > 0]
+    return min(values) if values else 0
+
+
 def storage_report(hub, now=None):
     """Read-only sizes plus the warning state; nothing here deletes a file.
 
-    The retention summary mirrors the real startup flags (--artifact-days /
-    --artifact-gb / --log-days / --log-gb) instead of a hardcoded "off".
-    Crossing a warning line still only tells the operator to export by hand.
+    The retention summary mirrors the real startup flags (--keep-days /
+    --artifact-days / --artifact-gb / --log-days / --log-gb) instead of a
+    hardcoded "off". Crossing a warning line still only tells the operator to
+    export by hand.
     """
     videos = _dir_bytes(ARTIFACTS, "*.mp4")
     logs = _dir_bytes(LOG_DIR, "*.log.gz")
@@ -5447,6 +5518,7 @@ def storage_report(hub, now=None):
         db_bytes = db_path.stat().st_size if db_path.is_file() else 0
     except OSError:
         db_bytes = 0
+    points_bytes, points_estimated = _points_bytes(db_path, db_bytes)
     try:
         usage = shutil.disk_usage(str(ARTIFACTS))
         disk_total, disk_free = usage.total, usage.free
@@ -5455,44 +5527,94 @@ def storage_report(hub, now=None):
     video_warn = float(getattr(hub, "warn_video_bytes", 0) or 0)
     log_warn = float(getattr(hub, "warn_log_bytes", 0) or 0)
     free_warn = float(getattr(hub, "warn_free_bytes", 0) or 0)
+    keep_days = float(getattr(hub, "keep_days", 0) or 0)
     video_days = float(getattr(hub, "artifact_days", 0) or 0)
     video_gb = float(getattr(hub, "artifact_gb", 0) or 0)
     log_days = float(getattr(hub, "log_days", 0) or 0)
     log_gb = float(getattr(hub, "log_gb", 0) or 0)
+    video_cap = int(video_gb * 1024 ** 3) if video_gb > 0 else 0
+    log_cap = int(log_gb * 1024 ** 3) if log_gb > 0 else 0
+    video_level = _storage_level(videos, video_cap)
+    log_level = _storage_level(logs, log_cap)
+    free_gb = (disk_free / 1024 ** 3) if disk_total else 0.0
+    if disk_total and free_gb < DISK_FREE_DANGER_GB:
+        disk_level = "danger"
+    elif disk_total and free_gb < DISK_FREE_NOTICE_GB:
+        disk_level = "notice"
+    else:
+        disk_level = ""
     retention = {
+        "points": {"enabled": bool(keep_days > 0), "days": keep_days, "gb": 0,
+                   "label": "性能打点 / 错误 / 事件",
+                   "source": "启动参数 --keep-days"},
         "videos": {"enabled": bool(video_days > 0 or video_gb > 0),
-                   "days": video_days, "gb": video_gb},
+                   "days": video_days, "gb": video_gb,
+                   "label": "失败用例录像",
+                   "source": "启动参数 --artifact-days / --artifact-gb"},
         "logs": {"enabled": bool(log_days > 0 or log_gb > 0),
-                 "days": log_days, "gb": log_gb},
+                 "days": log_days, "gb": log_gb,
+                 "label": "运行日志",
+                 "source": "启动参数 --log-days / --log-gb"},
     }
     auto_delete = any(cfg["enabled"] for cfg in retention.values())
-    hint = ("自动清理已开启：" + "；".join([
-        _retention_brief("视频", video_days, video_gb),
-        _retention_brief("日志", log_days, log_gb)]) + "。"
-        if auto_delete else
-        "自动清理已关闭：不会自动删除任何视频或日志，请导出后手动删除。")
+    hint = ("；".join([
+        _retention_brief("性能打点", keep_days, 0),
+        _retention_brief("录像", video_days, video_gb),
+        _retention_brief("日志", log_days, log_gb),
+    ]) + "。启动时执行一次，之后每 6 小时检查。")
+    cards = [
+        {"key": "database", "label": "数据库", "bytes": db_bytes,
+         "cap_bytes": 0, "level": "", "estimated": False,
+         "path": str(db_path),
+         "detail": "SQLite 主库文件（会话、结果、用例等元数据）"},
+        {"key": "points", "label": "性能打点", "bytes": points_bytes,
+         "cap_bytes": 0, "level": "", "estimated": points_estimated,
+         "path": str(db_path),
+         "detail": "samples / events / errors / session_stats 表"},
+        {"key": "logs", "label": "日志", "bytes": logs,
+         "cap_bytes": log_cap, "level": log_level, "estimated": False,
+         "path": str(LOG_DIR),
+         "detail": "logs/*.log.gz，仅失败用例上传"},
+        {"key": "videos", "label": "录像", "bytes": videos,
+         "cap_bytes": video_cap, "level": video_level, "estimated": False,
+         "path": str(ARTIFACTS),
+         "detail": "artifacts/*.mp4，仅失败用例上传"},
+    ]
+    video_line = _storage_warn_line(video_warn, video_cap)
+    log_line = _storage_warn_line(log_warn, log_cap)
     items = [
         {"key": "videos", "label": "测试视频", "bytes": videos,
-         "warn_bytes": video_warn, "warn": bool(video_warn and videos >= video_warn),
+         "warn_bytes": video_line,
+         "warn": bool(video_line and videos >= video_line),
          "action": "在「结果」页逐条下载视频，导出后手动删除"},
         {"key": "logs", "label": "性能日志", "bytes": logs,
-         "warn_bytes": log_warn, "warn": bool(log_warn and logs >= log_warn),
+         "warn_bytes": log_line,
+         "warn": bool(log_line and logs >= log_line),
          "action": "在「结果」页打开日志弹层下载，导出后整组删除"},
         {"key": "disk_free", "label": "磁盘剩余", "bytes": disk_free,
          "warn_bytes": free_warn, "lower_better": True,
-         "warn": bool(free_warn and disk_total and disk_free < free_warn),
+         "warn": bool(disk_total and (
+             (free_warn and disk_free < free_warn) or disk_level == "danger")),
          "action": "导出后在本机手动删除 server/artifacts 与 server/logs 里的旧文件"},
     ]
     return {
         "ok": True,
         "warn": any(i["warn"] for i in items),
         "items": items,
+        "cards": cards,
         "database_bytes": db_bytes,
+        "points_bytes": points_bytes,
+        "points_estimated": points_estimated,
         "disk_total": disk_total,
+        "disk_free": disk_free,
+        "disk_level": disk_level,
         "paths": {"videos": str(ARTIFACTS), "logs": str(LOG_DIR),
                   "database": str(db_path)},
         "auto_delete": auto_delete,
         "retention": retention,
+        "thresholds": {"levels": list(STORAGE_LEVELS),
+                       "disk_free_notice_gb": DISK_FREE_NOTICE_GB,
+                       "disk_free_danger_gb": DISK_FREE_DANGER_GB},
         "hint": hint,
     }
 

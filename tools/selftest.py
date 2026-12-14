@@ -3572,15 +3572,22 @@ def main():
         st_status, _, st_raw = api("GET", "/api/test/storage")
         st = json.loads(st_raw.decode("utf-8")) if st_status == 200 else {}
         keys = [i.get("key") for i in st.get("items", [])]
-        # 清理口径按启动参数返回（这里没传 --artifact-days，默认 30 天），
-        # 不再是写死的 auto_delete=false。
-        check("storage report mirrors real retention flags (auto_delete=true, 3 lines)",
+        # 清理口径按启动参数返回（一期默认 keep 30 天、录像 14 天、日志 14 天），
+        # 不再是写死的 auto_delete=false，也不再出现「自动清理已关闭」。
+        check("storage report mirrors real retention flags (4 cards + policy)",
               st.get("auto_delete") is True
-              and (st.get("retention") or {}).get("videos", {}).get("days") == 30
+              and (st.get("retention") or {}).get("points", {}).get("days") == 30
+              and (st.get("retention") or {}).get("videos", {}).get("days") == 14
+              and (st.get("retention") or {}).get("logs", {}).get("days") == 14
               and "保留 30 天" in (st.get("hint") or "")
+              and "已关闭" not in (st.get("hint") or "")
+              and [c.get("key") for c in st.get("cards", [])]
+              == ["database", "points", "logs", "videos"]
+              and (st.get("thresholds") or {}).get("levels") == [70, 85, 95]
               and keys == ["videos", "logs", "disk_free"],
-              "keys=%s warn=%s auto=%s hint=%s" % (
-                  keys, st.get("warn"), st.get("auto_delete"), st.get("hint")))
+              "keys=%s cards=%s auto=%s hint=%s" % (
+                  keys, [c.get("key") for c in st.get("cards", [])],
+                  st.get("auto_delete"), st.get("hint")))
 
         # --- 回归任务 station_id=0（BUG-000005 线上情况）必须下发给本人 ------
         # 放在所有 connections 用例之后：带 station_id 的 tasks 请求会记 app 心跳。

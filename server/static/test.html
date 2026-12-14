@@ -53,6 +53,24 @@
   .storage-alert[hidden] { display: none; }
   .storage-alert strong { display: block; font-size: 13px; color: #b45309; margin-bottom: 3px; }
   .storage-alert .sa-actions { display: flex; gap: 8px; flex: none; align-items: center; }
+  /* 存储与保留页：4 张占用卡 + 阈值说明（一期只读） */
+  .kpi.storage-card { gap: 4px; }
+  .kpi.storage-card .kpi-head { display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; }
+  .kpi.storage-card .kpi-badge { font-size: 11px; padding: 1px 7px;
+    border-radius: 999px; background: #f1f5f9; color: #475569; flex: none; }
+  .kpi.storage-card .kpi-detail { font-size: 11px; color: #64748b; }
+  .kpi.storage-card .kpi-path { font-size: 11px; color: #94a3b8;
+    word-break: break-all; }
+  .kpi.storage-card.notice { border-color: #fde68a; background: #fffbeb; }
+  .kpi.storage-card.warn { border-color: #fdba74; background: #fff7ed; }
+  .kpi.storage-card.danger { border-color: #fecaca; background: #fef2f2; }
+  .kpi.storage-card.notice .kpi-badge { background: #fef3c7; color: #b45309; }
+  .kpi.storage-card.warn .kpi-badge { background: #ffedd5; color: #c2410c; }
+  .kpi.storage-card.danger .kpi-badge { background: #fee2e2; color: #b91c1c; }
+  .storage-thresholds { display: flex; flex-wrap: wrap; gap: 8px 22px;
+    font-size: 12px; color: #334155; padding: 2px 0 6px; }
+  .storage-thresholds b { color: #1e293b; }
   .log-view { max-height: 46vh; overflow: auto; background: #0f172a; color: #e2e8f0;
     padding: 10px 12px; border-radius: 8px; font-size: 12px; line-height: 1.45;
     white-space: pre-wrap; word-break: break-all; margin: 10px 0 0; }
@@ -438,6 +456,9 @@
       </a>
       <button class="tab side-link" data-tab="accounts" role="tab" data-perm="manage_accounts">
         <span class="side-ico">☺</span><span>账号管理</span>
+      </button>
+      <button class="tab side-link" data-tab="storage" role="tab" data-perm="view_board">
+        <span class="side-ico">▤</span><span>存储与保留</span>
       </button>
       <a class="tab side-link tab-link" id="nav-monitor" href="/">
         <span class="side-ico">◎</span><span>PerfBox 监控台</span>
@@ -970,6 +991,28 @@
       </div>
     </div>
   </section>
+  <!-- 存储与保留（一期只读） -->
+  <section class="sheet" id="sheet-storage">
+    <div class="kpis kpis-4" id="storage-cards"></div>
+    <div class="panel" style="margin-top:14px">
+      <div class="panel-head">
+        <h2>当前生效策略</h2>
+        <span class="err-meta" id="storage-meta">—</span>
+        <button class="btn" id="storage-page-refresh">刷新</button>
+      </div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr><th>数据</th><th>保留天数</th><th>容量上限</th><th>来源</th></tr></thead>
+          <tbody id="storage-policy-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint" id="storage-hint">—</p>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <div class="panel-head"><h2>预警阈值</h2></div>
+      <div class="storage-thresholds" id="storage-thresholds"></div>
+    </div>
+  </section>
 </div>
 </main>
 </div>
@@ -1318,6 +1361,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261214-03"></script>
+<script src="/test.js?v=20261214-04"></script>
 </body>
 </html>

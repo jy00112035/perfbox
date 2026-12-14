@@ -212,12 +212,66 @@
     const lines = hit.map((i) => i.key === 'disk_free'
       ? i.label + '：剩 ' + fmtCap(i.bytes) + '（预警线 ' + fmtCap(i.warn_bytes) + '）'
       : i.label + '：已占用 ' + fmtCap(i.bytes) + '（预警线 ' + fmtCap(i.warn_bytes) + '）· ' + i.action);
-    lines.push(data.hint || (data.auto_delete
-      ? '自动清理已开启：超过保留期的视频/日志会按服务端参数自动删除。'
-      : '自动清理已关闭：不会自动删除任何视频或日志，请先下载/导出，再在本机手动删除旧文件。'));
+    lines.push(data.hint || '存储占用接近预警线，请先下载/导出，再在本机手动删除旧文件。');
     $('storage-body').innerHTML = lines
       .map((t) => '<div class="sa-line">' + esc(t) + '</div>').join('');
     box.hidden = false;
+  }
+
+  // ---- 存储与保留（一期只读：占用、生效策略、预警阈值） -------------------
+  const STORAGE_LEVEL_TEXT = { notice: '70% 提醒', warn: '85% 预警', danger: '95% 严重' };
+
+  async function loadStoragePage() {
+    try {
+      const data = await api('/api/test/storage');
+      renderStorage(data);
+      renderStoragePage(data);
+    } catch (err) {
+      toast('加载存储信息失败：' + err.message, true);
+    }
+  }
+
+  function renderStoragePage(data) {
+    const cards = data.cards || [];
+    $('storage-cards').innerHTML = cards.map((c) => {
+      const cap = c.cap_bytes
+        ? '上限 ' + fmtCap(c.cap_bytes) + ' · 已用 ' +
+          ((c.bytes || 0) * 100 / c.cap_bytes).toFixed(1) + '%'
+        : '无容量上限';
+      return '<div class="kpi storage-card ' + esc(c.level || '') + '">' +
+        '<div class="kpi-head"><span class="k-label">' + esc(c.label) + '</span>' +
+        (c.level ? '<span class="kpi-badge">' +
+          esc(STORAGE_LEVEL_TEXT[c.level] || '') + '</span>' : '') + '</div>' +
+        '<strong>' + (c.estimated ? '约 ' : '') + fmtCap(c.bytes) + '</strong>' +
+        '<small>' + esc(cap) + '</small>' +
+        '<span class="kpi-detail">' + esc(c.detail || '') + '</span>' +
+        '<span class="kpi-path" title="' + esc(c.path || '') + '">' +
+          esc(c.path || '') + '</span>' +
+        '</div>';
+    }).join('') || '<p class="hint">暂无数据</p>';
+
+    const ret = data.retention || {};
+    $('storage-policy-rows').innerHTML = ['points', 'videos', 'logs'].map((key) => {
+      const r = ret[key] || {};
+      return '<tr><td>' + esc(r.label || key) + '</td>' +
+        '<td>' + (r.days > 0 ? esc(String(r.days)) + ' 天' : '不自动删除') + '</td>' +
+        '<td>' + (r.gb > 0 ? esc(String(r.gb)) + ' GB' : '—') + '</td>' +
+        '<td>' + esc(r.source || '启动参数') + '</td></tr>';
+    }).join('');
+
+    const th = data.thresholds || {};
+    const levels = (th.levels || [70, 85, 95]).join('% / ') + '%';
+    $('storage-thresholds').innerHTML =
+      '<span>容量占用：<b>' + esc(levels) + '</b>（提醒 / 预警 / 严重，' +
+        '只对设了容量上限的日志与录像生效）</span>' +
+      '<span>磁盘剩余：<b>' + esc(String(th.disk_free_notice_gb || 20)) +
+        ' GB</b> 提醒，<b>' + esc(String(th.disk_free_danger_gb || 10)) +
+        ' GB</b> 预警</span>' +
+      '<span>当前磁盘剩余：<b>' + fmtCap(data.disk_free) + '</b></span>';
+
+    $('storage-hint').textContent = data.hint || '';
+    $('storage-meta').textContent = '数据刷新于 ' +
+      new Date().toLocaleTimeString('zh-CN', { hour12: false });
   }
 
   // ---- project / version scope --------------------------------------------
@@ -3215,6 +3269,7 @@
           loadAssignments().catch((err) => toast(err.message, true));
         }
         if (name === 'results') { loadResults().catch((err) => toast(err.message, true)); }
+        if (name === 'storage') { loadStoragePage(); }
         if (name === 'stations') {
           loadBootstrap().catch((err) => toast(err.message, true));
           loadConnections().catch((err) => toast(err.message, true));
@@ -3226,6 +3281,7 @@
       if (tab) tab.click();
     });
     $('storage-refresh').addEventListener('click', () => loadStorage());
+    $('storage-page-refresh').addEventListener('click', () => loadStoragePage());
   }
 
   function bindCaseEvents() {

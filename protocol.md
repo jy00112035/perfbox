@@ -392,7 +392,7 @@ Server 落库到 `runs.rec_state`（`start_pending/started/stop_pending/stopped/
 - **按段独立、幂等**：`POST /api/test/upload?run=<id>&seg=<n>`，每段单独重传；同段重传直接覆盖（先写 `.part` 再 `os.replace` 原子改名），不返回冲突。某段失败只影响该段，已成功的段保持可用。
 - 单文件上限 **500 MB**（超过返回 413 `file_too_large`，`.part` 清理）；中途断线残留的 `.part` 只在显式开启保留策略后才按 24 小时清理，默认保留。
 - 每次上传成功后按组重算总字节数写回 `runs.uploaded_bytes`，`runs.video` 指向编号最小的段；响应 `{ok, file, bytes, seg, segments, total_bytes}`。
-- **默认不自动删除**：`--artifact-days` 与 `--artifact-gb` 默认 **0（关闭）**，显式开启后才按组内最新 mtime 判年龄、按组最旧优先整组删除，绝不只删前几段；删除后对应 run 置 `video_state='expired'`。占用到 `--warn-video-gb`（默认 300 GB）只在界面提示导出后手动删，不删文件。
+- **默认参数**：`--artifact-days 14`、`--artifact-gb 80`（`start.bat` 显式写出），按组内最新 mtime 判年龄、按组最旧优先整组删除，绝不只删前几段；删除后对应 run 置 `video_state='expired'`。传 0 可关闭对应规则；显式参数与容量 85% 取较小值作为界面预警线，只提示不删文件。
 - 点播：`GET /api/test/video/<文件名>` 校验文件名白名单 `^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}(?:-[0-9]{2})?\.mp4$` 并确认解析后的父目录就是 `server/artifacts/`（杜绝路径穿越，非法名 404）。`Range: bytes=a-b` / `bytes=-n` 返回 206 + `Content-Range`，其余 `Accept-Ranges: bytes`；`HEAD` 返回与 `GET` 相同的头、无响应体。
 - **回放页取录像**：`GET /api/history` 响应带 `video`：`{state, run_id, session_id, anchor_ts, estimated, segments[], started_at, ended_at}`。`state` 为 `ready`（至少一段文件仍在磁盘）/`pending`/`expired`/`deleted`/`none`；`segments` 每段 `{seg, file, bytes, url}`（按段号升序，只列真实存在的文件）；`anchor_ts` 是视频 t=0 对应的服务器时间，`estimated=true` 表示该 run 录制时还没有锚点、用 `started_at` 估算。会话没有对应 run 时返回 `{state:"none", reason:"no_run", segments:[]}`。
 
@@ -414,11 +414,13 @@ Server 落库到 `runs.rec_state`（`start_pending/started/stop_pending/stopped/
 
 ### 存储预警口径（只提示，不删除）
 
-`GET /api/test/storage?token=` 返回 `{ok, warn, items[], database_bytes, disk_total, paths, auto_delete:false, hint}`：
+`GET /api/test/storage?token=` 返回 `{ok, warn, items[], cards[], database_bytes, points_bytes, disk_total, disk_free, paths, auto_delete, retention, thresholds, hint}`：
 
 - `items[]` 三项：`videos`（`artifacts/*.mp4` 合计）、`logs`（`logs/*.log.gz` 合计）、`disk_free`（视频目录所在卷剩余，`lower_better`）。
-- 每项带 `bytes`、`warn_bytes`（预警线，`--warn-video-gb` 300 / `--warn-log-gb` 30 / `--warn-disk-free-gb` 10）与 `warn`；`warn` 为真时测试页顶部显示占用、剩余空间与该导出建议。
-- 接口只读：不删文件、不改库；`auto_delete` 固定 `false`。
+- 每项带 `bytes`、`warn_bytes`（预警线取显式 `--warn-*` 与容量 85% 中的较小值）与 `warn`；`warn` 为真时测试页顶部显示占用、剩余空间与该导出建议。
+- `cards[]` 四项：`database`（主库文件）、`points`（samples/events/errors/session_stats 的 dbstat 页统计，dbstat 不可用时按行数估算并标 `estimated`）、`logs`、`videos`；`level` 按 70/85/95% 分 `notice/warn/danger`，无容量上限的卡不评级。
+- `retention`（`points/videos/logs`）与 `auto_delete` 跟随实际启动参数；`thresholds` 给出 70/85/95% 与磁盘剩余 20GB/10GB 两档。
+- 接口只读：不删文件、不改库。
 
 ### 表（`server/storage.py`）
 

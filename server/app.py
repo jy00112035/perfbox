@@ -180,6 +180,12 @@ class Hub:
         self.warn_video_bytes = 300 * 1024 ** 3
         self.warn_log_bytes = 30 * 1024 ** 3
         self.warn_free_bytes = 10 * 1024 ** 3
+        # 存储页展示用的实际清理参数（--keep-days 等），main() 启动时注入。
+        self.keep_days = 0
+        self.artifact_days = 0
+        self.artifact_gb = 0
+        self.log_days = 0
+        self.log_gb = 0
         self.labels_path = ROOT / "labels.json"
         self.labels = {}
         if self.labels_path.exists():
@@ -1392,6 +1398,16 @@ class Server(ThreadingHTTPServer):
         self.hub = Hub(store, token)
 
 
+def _retention_policy(days, gb):
+    """Print-friendly summary of the flags actually in effect (0 = disabled)."""
+    bits = []
+    if days and float(days) > 0:
+        bits.append("keep %g days" % float(days))
+    if gb and float(gb) > 0:
+        bits.append("cap %g GB" % float(gb))
+    return ", ".join(bits) if bits else "OFF"
+
+
 def _retention_loop(store, days, artifact_days=0, artifact_gb=0,
                     log_days=0, log_gb=0, every=6 * 3600):
     """Strip rows past the retention window on a long-running server.
@@ -1452,22 +1468,22 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--token", default="perfbox")
     ap.add_argument("--db", default=str(ROOT / "perfbox.db"))
-    ap.add_argument("--keep-days", type=int, default=0,
+    ap.add_argument("--keep-days", type=int, default=30,
                     help="delete samples/errors/events older than N days at startup "
-                         "and every 6 h; 0 (default) keeps them forever")
-    ap.add_argument("--artifact-days", type=float, default=30,
-                    help="按采集时间清理 fail 录像的天数，默认 30；0 关闭")
-    ap.add_argument("--artifact-gb", type=float, default=0,
-                    help="delete oldest test videos above N GB; 0 (default) disables "
-                         "automatic deletion")
+                         "and every 6 h; default 30, 0 keeps them forever")
+    ap.add_argument("--artifact-days", type=float, default=14,
+                    help="按采集时间清理 fail 录像的天数，默认 14；0 关闭")
+    ap.add_argument("--artifact-gb", type=float, default=80,
+                    help="delete oldest test videos above N GB; default 80, "
+                         "0 disables automatic deletion")
     ap.add_argument("--run-logcat-devices", default="*",
                     help="comma-separated devices allowed to capture run logs; "
                          "'*' (default here) means all devices")
-    ap.add_argument("--log-days", type=float, default=30,
-                    help="按采集时间清理 fail 运行日志的天数，默认 30；0 关闭")
-    ap.add_argument("--log-gb", type=float, default=0,
-                    help="delete oldest run logs above N GB; 0 (default) disables "
-                         "automatic deletion")
+    ap.add_argument("--log-days", type=float, default=14,
+                    help="按采集时间清理 fail 运行日志的天数，默认 14；0 关闭")
+    ap.add_argument("--log-gb", type=float, default=20,
+                    help="delete oldest run logs above N GB; default 20, "
+                         "0 disables automatic deletion")
     ap.add_argument("--warn-video-gb", type=float, default=300,
                     help="warn on the dashboard when test videos exceed this size "
                          "(warning only, nothing is deleted)")
@@ -1553,10 +1569,15 @@ def main():
     srv.hub.warn_log_bytes = max(0.0, args.warn_log_gb) * 1024 ** 3
     srv.hub.warn_free_bytes = max(0.0, args.warn_disk_free_gb) * 1024 ** 3
     # 存储页要按实际参数显示清理状态，别再把「自动清理关闭」写死。
+    srv.hub.keep_days = max(0, int(args.keep_days))
     srv.hub.artifact_days = max(0.0, float(args.artifact_days))
     srv.hub.artifact_gb = max(0.0, float(args.artifact_gb))
     srv.hub.log_days = max(0.0, float(args.log_days))
     srv.hub.log_gb = max(0.0, float(args.log_gb))
+    print("[retention] effective: points %s; videos %s; run logs %s"
+          % (_retention_policy(args.keep_days, 0),
+             _retention_policy(args.artifact_days, args.artifact_gb),
+             _retention_policy(args.log_days, args.log_gb)))
     ip = lan_ip()
     print("PerfBox server listening on %s:%d" % (args.host, args.port))
     # The banner is pasted into chats and tickets, so it shows <token> as a
