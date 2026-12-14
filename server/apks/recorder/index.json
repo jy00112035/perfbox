@@ -1,19 +1,37 @@
 {
   "app": "recorder",
   "latest": {
-    "code": 320,
-    "name": "0.3.20",
-    "file": "recorder-320-0.3.20.apk",
-    "size": 683313,
-    "sha256": "9a9a206093f3fa21ead047aa60b7924f424aee1b8460583fbc4650106f0435c5",
-    "notes": "新增设备账号登录（每工位一个、三端共用，同用途踢旧）；配对码入口保留",
+    "code": 322,
+    "name": "0.3.22",
+    "file": "recorder-322-0.3.22.apk",
+    "size": 681453,
+    "sha256": "7f5d1992de36a8203f3245c9c6f1bcc3beb070bcb7ae8e1eaf2f4394bc3a7cf0",
+    "notes": "预置公网服务器地址 117.34.72.126:8765，安装后免填 IP",
     "mandatory": false,
-    "published_at": 1797005872
+    "published_at": 1797215374
   },
   "min_supported": {
     "code": 309
   },
   "history": [
+    {
+      "code": 321,
+      "name": "0.3.21",
+      "file": "recorder-321-0.3.21.apk",
+      "size": 681433,
+      "sha256": "0236505c3f56dc88b0c38ffcc8514c315239e7cf30e7737a2c2929f364edd4da",
+      "published_at": 1797214359,
+      "notes": "接入收敛：登录工位账号即连（配对码/手填 token 移除）"
+    },
+    {
+      "code": 320,
+      "name": "0.3.20",
+      "file": "recorder-320-0.3.20.apk",
+      "size": 683313,
+      "sha256": "9a9a206093f3fa21ead047aa60b7924f424aee1b8460583fbc4650106f0435c5",
+      "published_at": 1797005872,
+      "notes": "新增设备账号登录（每工位一个、三端共用，同用途踢旧）；配对码入口保留"
+    },
     {
       "code": 319,
       "name": "0.3.19",
@@ -40,24 +58,6 @@
       "sha256": "4dab3b513fc6fb73c088ac1cb440355137f4d21ac234f87df858709b1b94f168",
       "published_at": 1795751662,
       "notes": "版本同步至 0.3.17，与执行端 0.3.17 保持一致；本轮无功能改动（仅重打包）"
-    },
-    {
-      "code": 316,
-      "name": "0.3.16",
-      "file": "recorder-316-0.3.16.apk",
-      "size": 679601,
-      "sha256": "f75f478e31b87a810adda1b3d41af59b7736ec5a1982b402a02d6b2e1df4ae39",
-      "published_at": 1795748285,
-      "notes": "版本同步至 0.3.16，与执行端 0.3.16 保持一致；本轮无功能改动"
-    },
-    {
-      "code": 315,
-      "name": "0.3.15",
-      "file": "recorder-315-0.3.15.apk",
-      "size": 679601,
-      "sha256": "06a65a4f7e38bb17563cabacfc09a4407a33183f11320ab076c4704f57987fac",
-      "published_at": 1795747576,
-      "notes": "版本同步至 0.3.15，与执行端 0.3.15 保持一致；本轮无功能改动"
     }
   ]
 }

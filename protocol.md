@@ -26,6 +26,8 @@
 
 **v1.2 日志口径（只保留 fail）**：执行中照常采集；`POST /api/test/runs/<id>/result` 提交 **pass** 时服务端在**同一请求内**下发 `log_stop{discard:true}` 并整组删除该 run 的日志段，`runs.log_state='discarded'`（`log_segments/log_bytes=0`），不等采集端确认；`fail` 保留并照常对账为 `uploaded/partial`。pass 之后的迟到段上传一律 409 `log_discarded`（已落盘也会删除），迟到的 `log_event(stopped)` 不会把状态改回 `uploaded`。断网/超时/未结单的 run 不预删，补传后按最终结果处理。结果行 `logs.state='discarded'` 在页面上显示「不保留」，不显示为丢文件。历史日志不回溯删除。
 
+**v1.3 变化（工位账号收敛）**：配对码整体删除（`/api/pair/redeem` 与 `/api/test/pair/codes*` 全部 404，老库 `pair_codes` 表只读保留）。设备自助接入唯一入口为**工位账号**：`POST /api/test/device/accounts` 不选工位时自动建同名工位（`device` 占位 `unbound-<账号>`，采集端 hello 自动回填真实序列号），可配默认执行人；`POST /api/device/login` 登录换长期 token（同账号同用途踢旧、跨用途共存、连错 5 次锁 5 分钟）。三端 UI 收敛为「工位账号登录 + 一个服务器地址回落」，token / 端口 / 配对码输入全部退场；共享 token 仅作内网兼容，公网部署应随机生成且不用于接入。WebSocket 帧格式与消息类型不变。
+
 ## 端点
 
 | 路径 | 用途 |
@@ -278,23 +280,20 @@ token 不匹配时 `/ws` 返回 HTTP 401，不升级。
 - **校验**：服务端不解析 APK 证书，只保证字节一致（`size` + `sha256`）；App 下载后必须本地重算，并用 PackageManager 校验签名与自身一致，任一不符即丢弃。校验/安装失败可 `POST /app/report` 留痕（202，永不阻断）。
 - **发布入口**：`python tools/publish_apk.py --app executor --file <apk> --version 1.2.0 [--notes ...] [--mandatory] [--min-supported x.y.z]`；脚本算 SHA-256、搬包、原子写 `index.json`，只保留最近 5 个历史版本文件。
 
-### 公网自助接入：下载页、预置地址、配对换 token（v0.6）
+### 公网自助接入：下载页、预置地址、工位账号登录（v1.3）
 
 - **公开下载页**：`GET /download`（`download.html` + `download.js`）无需登录，页面本身不带 token；数据来自 `GET /api/public/packages`，返回执行端 APK / 录制端 APK / 采集端 Windows 包三类，各含 `version / size / updated_at / url / available`。
 - **公开下载**：`GET/HEAD /api/public/download/<executor|recorder>` 直接下发 `server/apks/<app>/index.json` 里的 latest（支持 Range）；`GET /api/public/download/collector` 现场生成采集端 zip。公开接口只暴露安装包，任何凭据都不会出现在响应里。
-- **采集端包按域名注入**：生成 zip 时用请求的 `Host` + `X-Forwarded-Proto` 写入 `agent/config.json` 的 `server`（https 反代即 `wss://`），token 为空并带 `needs_pair:true`；包内**不含**服务端 token，首次启动必须在 GUI 输入配对码或用设备账号登录。
-- **配对码**（管理员网页 `/pair.html`，接口需登录且仅 `admin` 可写）：
-  - `POST /api/test/pair/codes` `{station_id, purpose, note}` → 201 `{code:{code,status,expires_at,remaining_seconds,...}}`；`purpose` ∈ `collector|executor|recorder`，有效期固定 365 天。
-  - `GET /api/test/pair/codes` 列表，状态 `unused|used|expired|revoked`，`remaining_seconds` 仅未使用时大于 0。
-  - `POST /api/test/pair/codes/<id>/regenerate` 生成同工位同用途的新码并吊销旧码（已使用的旧码保留记录）；`POST /api/test/pair/codes/<id>/revoke` 吊销未使用码，已使用返回 409 `code_used`。
-  - 共享 token（legacy）与设备 token 都不能管理配对码（403）。
-- **设备兑换**：`POST /api/pair/redeem`（无需登录）`{code, purpose, name, device_key, version}` → `{token, station_id, station_name, station_device, server_base, ws_url}`。码一次性：重复兑换 409 `code_used`，不存在 404 `code_invalid`，过期 410 `code_expired`，吊销 403 `code_revoked`，用途不符 400 `purpose_mismatch`。服务端只存 token 的 SHA-256。
-- **设备账号**（每工位一个、三端共用，管理员网页 `/pair.html`「设备账号」页）：
-  - `POST /api/test/device/accounts` `{username, password, station_id, note}`（仅 `admin`）→ 201；`GET /api/test/device/accounts` 列出账号与各自绑定的设备（含在线状态）；`POST /api/test/device/accounts/<id>/password` 重置密码（同时令该账号已签发 token 全部失效并断开在线 WS，已吊销账号也借此「改密恢复」）；`POST /api/test/device/accounts/<id>/revoke` 吊销账号并级联吊销其全部设备（HTTP 立即 401 + 主动断 WS）。共享 token 与设备 token 都不能访问（403）。
-  - `POST /api/device/login`（无需登录）`{username, password, purpose, name, device_key, version}` → 与兑换接口同形状的 `{token, station_id, station_name, ...}`。错误码：`401 invalid_credentials`、`403 account_revoked`、`400 purpose_invalid`。**踢旧互斥**：同一账号同一用途再次登录会立即吊销旧 token 并断开旧 WS，新的顶上；不同用途互不干扰，采集端/执行端/录制端可同时在线。
-- **设备 token**：与共享 token 同级用于 `/api/test/*` 的 `?token=` 和 `/ws?role=agent|recorder`，但不能访问配对/设备账号管理。`GET /api/test/pair/devices` 返回工位、用途、`last_seen_at`、`online`；`POST /api/test/pair/devices/<id>/revoke` 吊销后 HTTP 立即 401，已建立的 WS 也会被服务端主动断开。
-- **App 预置地址**：构建时 `PERFBOX_SERVER_BASE=https://<域名>`（或 `-Pperfbox.serverBase=`）写入 `BuildConfig.DEFAULT_SERVER_BASE`；本地没保存地址时回落到它，留空则完全保持原来的手填流程。域名未定时只配占位值，不写死在代码里。
-- **三端入口**：采集端 GUI「配对码」+「设备账号」、执行端 `SetupActivity`「配对码」+「设备账号登录」、录制端 `MainActivity`「用配对码配对」+「设备账号登录」；成功后本地保存服务器地址、长期 token 和绑定的工位，之后自动连接。
+- **采集端包按域名注入**：生成 zip 时用请求的 `Host` + `X-Forwarded-Proto` 写入 `agent/config.json` 的 `server`（https 反代即 `wss://`），token 为空并带 `needs_pair:true`；包内**不含**任何凭据，首次启动用工位账号登录。
+- **配对码已删除**（v0.7）：`POST /api/pair/redeem` 与 `GET/POST /api/test/pair/codes*` 全部 404；老库里的 `pair_codes` 表只作历史保留，代码不再读写。设备侧唯一入口是工位账号登录。
+- **工位账号**（每工位一个、三端共用，管理员网页 `/pair.html`）：
+  - `POST /api/test/device/accounts` `{username, password, station_id?, person_id?, note}`（仅 `admin`）→ 201。`station_id` 省略或 0 时**同时自动建同名工位**（`device` 记占位值 `unbound-<账号>`，等采集端 hello 回填）；`person_id` 为该工位的默认执行人。共享 token 与设备 token 都不能访问（403）。
+  - `GET /api/test/device/accounts` 列出账号、默认执行人、各自绑定的设备（含在线状态）；`POST /api/test/device/accounts/<id>/password` 重置密码（该账号已签发 token 全部失效并断开在线 WS，已吊销账号借此「改密恢复」）；`POST /api/test/device/accounts/<id>/revoke` 吊销账号并级联吊销其全部设备（HTTP 立即 401 + 主动断 WS）。
+  - `POST /api/device/login`（无需登录）`{username, password, purpose, name, device_key, version}` → `{token, station_id, station_name, person_id, person_name, server_base, ws_url}`。错误码：`401 invalid_credentials`、`403 account_revoked`、`423 account_locked`（连错 5 次锁 5 分钟）、`400 purpose_invalid`。**踢旧互斥**：同一账号同一用途再次登录立即吊销旧 token 并断开旧 WS；不同用途互不干扰，三端可同时在线。
+  - **agent hello 自动回填**：工位账号建的工位 `device` 是占位值时，该工位采集端 hello 上报的第一个 adb 序列号会自动填进 `stations.device`（`Store.fill_station_device`；序列号已被其他工位占用则保持占位不报错）。
+- **设备 token**：与共享 token 同级用于 `/api/test/*` 的 `?token=` 和 `/ws?role=agent|recorder`，但不能访问配对/账号管理。`GET /api/test/pair/devices` 返回工位、用途、`last_seen_at`、`online`；`POST /api/test/pair/devices/<id>/revoke` 吊销后 HTTP 立即 401，已建立的 WS 也会被服务端主动断开。
+- **App 预置地址**：构建时 `PERFBOX_SERVER_BASE=http://117.34.72.126:8765`（当前公网部署已预置；换地址后重建）写入 `BuildConfig.DEFAULT_SERVER_BASE`；本地没保存地址时回落到它，留空则保持手填。地址不写死在代码里，一律由构建参数注入。
+- **三端入口**：采集端 GUI「工位账号 · 账号登录」、执行端 `SetupActivity`「工位账号登录」、录制端 `MainActivity`「工位账号登录」；登录即保存服务器地址、长期 token 与工位，执行端还会自动带出账号配好的默认执行人。地址/端口/token/配对码输入全部从界面退场，仅保留一个「服务器地址」作内网回落。共享 token 保留仅为内网兼容，公网部署应随机生成且不用于接入。
 
 ### 工位与 run 生命周期
 

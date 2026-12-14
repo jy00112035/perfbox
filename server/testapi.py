@@ -73,16 +73,16 @@ APP_NAMES = ("executor", "recorder")
 APK_FILE_RE = re.compile(r"^[a-z]+-\d+-\d+\.\d+\.\d+\.apk$")
 APK_TYPE = "application/vnd.android.package-archive"
 
-# ---- self-service pairing ---------------------------------------------------
-# 管理员生成一次性配对码（绑定工位 + 用途），设备首次启动兑换长期 token。
-# 码只存规范化明文（管理员要能回看），token 只存 SHA-256；吊销后立即失效。
+# ---- self-service access -----------------------------------------------------
+# 设备自助接入收敛为唯一入口：工位账号（每工位一个、三端共用）登录换长期
+# token。配对码已删除；共享 token 只作内网兼容，不再用于公网接入。
 PAIR_PURPOSES = ("collector", "executor", "recorder")
 PAIR_PURPOSE_LABELS = {"collector": "采集端", "executor": "执行端",
                        "recorder": "录制端"}
-PAIR_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-PAIR_CODE_LENGTH = 8
-PAIR_CODE_TTL_SECONDS = 365 * 86400
 PAIR_DEVICE_SEEN_SECONDS = 30
+# 工位账号未绑被测设备时，工位 device 的占位值；agent hello 一上报真实序列号
+# 就被覆盖（见 app.py on_agent_message）。
+STATION_UNBOUND_PREFIX = "unbound-"
 _BUNDLE_CACHE = {}
 _BUNDLE_LOCK = threading.Lock()
 
@@ -259,49 +259,6 @@ def _client_ip(handler):
 
 
 # ---- self-service pairing helpers -----------------------------------------
-def pair_code_normalise(text):
-    """Uppercase, drop separators, and keep only unambiguous characters."""
-    raw = re.sub(r"[^0-9A-Za-z]", "", str(text or "")).upper()
-    return "".join(ch for ch in raw if ch in PAIR_CODE_ALPHABET)
-
-
-def pair_code_display(code):
-    code = str(code or "")
-    return code[:4] + "-" + code[4:] if len(code) == PAIR_CODE_LENGTH else code
-
-
-def pair_code_status(row, now=None):
-    now = time.time() if now is None else float(now)
-    if float(row.get("revoked_at") or 0) > 0:
-        return "revoked"
-    if float(row.get("used_at") or 0) > 0:
-        return "used"
-    if float(row.get("expires_at") or 0) <= now:
-        return "expired"
-    return "unused"
-
-
-def pair_code_out(row, now=None):
-    now = time.time() if now is None else float(now)
-    status = pair_code_status(row, now)
-    expires = float(row.get("expires_at") or 0)
-    return {
-        "id": int(row.get("id") or 0),
-        "code": pair_code_display(row.get("code")),
-        "station_id": int(row.get("station_id") or 0),
-        "station_name": row.get("station_name") or "",
-        "purpose": row.get("purpose") or "",
-        "purpose_label": PAIR_PURPOSE_LABELS.get(row.get("purpose") or "", ""),
-        "note": row.get("note") or "",
-        "status": status,
-        "created_at": float(row.get("created_at") or 0),
-        "expires_at": expires,
-        "used_at": float(row.get("used_at") or 0),
-        "revoked_at": float(row.get("revoked_at") or 0),
-        "remaining_seconds": max(0, int(expires - now)) if status == "unused" else 0,
-    }
-
-
 def paired_device_out(row):
     return {
         "id": int(row.get("id") or 0),
@@ -313,7 +270,6 @@ def paired_device_out(row):
         "name": row.get("name") or "",
         "device_key": row.get("device_key") or "",
         "version": row.get("version") or "",
-        "pair_code": pair_code_display(row.get("pair_code") or ""),
         "account_id": int(row.get("account_id") or 0),
         "created_at": float(row.get("created_at") or 0),
         "last_seen_at": float(row.get("last_seen_at") or 0),
@@ -327,14 +283,16 @@ def _token_hash(token):
     return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
 
 
-def device_account_out(row, now=None):
-    now = time.time() if now is None else float(now)
+def device_account_out(row, person=None):
+    now = time.time()
     return {
         "id": int(row.get("id") or 0),
         "username": row.get("username") or "",
         "station_id": int(row.get("station_id") or 0),
         "station_name": row.get("station_name") or "",
         "note": row.get("note") or "",
+        "default_person_id": int(row.get("default_person_id") or 0),
+        "default_person_name": (person or {}).get("name") or "",
         "status": ("revoked" if float(row.get("revoked_at") or 0) > 0
                    else "active"),
         "created_at": float(row.get("created_at") or 0),
@@ -541,62 +499,6 @@ def _serve_apk_file(handler, app, name):
         handler.close_connection = True
 
 
-def _pair_redeem(handler, hub):
-    """Device-side exchange: one-time code -> long-lived token (no login)."""
-    body = _json_body(handler)
-    code = pair_code_normalise(body.get("code"))
-    if not code:
-        raise ApiError(400, "code_required", "请输入配对码")
-    purpose = str(body.get("purpose") or "").strip().lower()
-    if purpose and purpose not in PAIR_PURPOSES:
-        raise ApiError(400, "purpose_invalid", "用途不合法")
-    now = time.time()
-    row = hub.store.pair_code(code)
-    if not row:
-        raise ApiError(404, "code_invalid", "配对码不存在，请核对后重试")
-    status = pair_code_status(row, now)
-    if status == "revoked":
-        raise ApiError(403, "code_revoked", "配对码已被吊销，请联系管理员重新生成")
-    if status == "used":
-        raise ApiError(409, "code_used", "配对码已使用，如需重新配对请找管理员生成新码")
-    if status == "expired":
-        raise ApiError(410, "code_expired", "配对码已过期，请联系管理员重新生成")
-    if purpose and purpose != (row.get("purpose") or ""):
-        raise ApiError(400, "purpose_mismatch",
-                       "配对码用途是「%s」，与本设备不符"
-                       % PAIR_PURPOSE_LABELS.get(row.get("purpose") or "", ""))
-    token = "pb_" + secrets.token_urlsafe(30)
-    device_id = hub.store.create_paired_device(
-        _token_hash(token), row.get("purpose") or purpose or "executor",
-        int(row.get("station_id") or 0), row.get("station_name") or "",
-        "", str(body.get("name") or "").strip()[:80],
-        str(body.get("device_key") or "").strip()[:120], code,
-        str(body.get("version") or "").strip()[:32], now)
-    if not hub.store.use_pair_code(int(row["id"]), device_id, now):
-        hub.store.revoke_paired_device(device_id, now)
-        raise ApiError(409, "code_used", "配对码刚刚被使用，请重新获取")
-    note_device_seen(hub, {"id": device_id}, _client_ip(handler), now)
-    station = {}
-    try:
-        station = hub.store.get_station(int(row.get("station_id") or 0)) or {}
-    except Exception:  # noqa: BLE001
-        station = {}
-    http_origin, ws_origin = _request_origin(handler)
-    handler._json({
-        "ok": True,
-        "token": token,
-        "device_id": device_id,
-        "purpose": row.get("purpose") or "",
-        "purpose_label": PAIR_PURPOSE_LABELS.get(row.get("purpose") or "", ""),
-        "station_id": int(row.get("station_id") or 0),
-        "station_name": row.get("station_name") or "",
-        "station_device": (station or {}).get("device") or "",
-        "expires_at": 0,
-        "server_base": http_origin,
-        "ws_url": ws_origin + "/ws?role=agent&token=" + token,
-    })
-
-
 def _device_login(handler, hub):
     """Device-side account login: 工位账号 + 密码 -> 长期 token（无需配对码）。
 
@@ -664,6 +566,8 @@ def _device_login(handler, hub):
             account_id=int(account["id"]))
     hub.store.note_device_account_login(int(account["id"]), now)
     note_device_seen(hub, {"id": device_id}, _client_ip(handler), now)
+    person = hub.store.get_person(int(account.get("default_person_id") or 0)) \
+        if int(account.get("default_person_id") or 0) else {}
     http_origin, ws_origin = _request_origin(handler)
     handler._json({
         "ok": True,
@@ -674,7 +578,9 @@ def _device_login(handler, hub):
         "station_id": int(account.get("station_id") or 0),
         "station_name": account.get("station_name") or "",
         "station_device": (station or {}).get("device") or "",
-        "account": device_account_out(account, now),
+        "account": device_account_out(account, person),
+        "person_id": int(account.get("default_person_id") or 0),
+        "person_name": (person or {}).get("name") or "",
         "expires_at": 0,
         "server_base": http_origin,
         "ws_url": ws_origin + "/ws?role=agent&token=" + token,
@@ -686,7 +592,9 @@ def _list_device_accounts(handler, hub):
     accounts = []
     now = time.time()
     for row in hub.store.list_device_accounts():
-        item = device_account_out(row, now)
+        pid = int(row.get("default_person_id") or 0)
+        person = hub.store.get_person(pid) if pid else {}
+        item = device_account_out(row, person)
         item["devices"] = [paired_device_out(d) for d in
                            hub.store.list_paired_devices_by_account(int(row["id"]))]
         for dev in item["devices"]:
@@ -705,6 +613,8 @@ def _list_device_accounts(handler, hub):
 
 
 def _create_device_account(handler, hub, principal):
+    """建工位账号：不选工位就同时自动建一个同名工位（device 留占位，
+    等该工位的采集端 hello 上报真实序列号后自动回填）。"""
     body = _json_body(handler)
     username = _text(body.get("username"), 32)
     problem = _username_problem(username)
@@ -717,16 +627,31 @@ def _create_device_account(handler, hub, principal):
     if pproblem:
         raise ApiError(400, pproblem, "密码至少 %d 位且不含首尾空格"
                        % PASSWORD_MIN_LENGTH)
-    station_id = _int_field(body.get("station_id") or 0, "station_id", 1)
-    station = hub.store.get_station(station_id)
-    if not station:
+    person_id = _int_field(body.get("person_id") or 0, "person_id", 0)
+    person = {}
+    if person_id:
+        person = hub.store.get_person(person_id) or {}
+        if not person or not int(person.get("active") or 0):
+            raise ApiError(404, "person_not_found", "默认执行人不存在或已停用")
+    station_id = _int_field(body.get("station_id") or 0, "station_id", 0)
+    station = hub.store.get_station(station_id) if station_id else {}
+    if station_id and not station:
         raise ApiError(404, "station_not_found", "工位不存在")
+    if not station:
+        # 没选工位：账号名即工位名；device 用占位值绕开 UNIQUE，等 agent 回填。
+        sid = hub.store.create_station(
+            username, STATION_UNBOUND_PREFIX + username.lower(), "")
+        station = hub.store.get_station(sid) or {}
+        station_id = sid
     aid = hub.store.create_device_account(
-        username, hash_password(password), station_id,
+        username, hash_password(password), int(station_id),
         station.get("name") or "", _text(body.get("note"), 200),
-        int(principal.get("person_id") or 0))
-    handler._json({"ok": True, "account": device_account_out(
-        hub.store.device_account_by_id(aid))}, 201)
+        int(principal.get("person_id") or 0), person_id)
+    account = device_account_out(hub.store.device_account_by_id(aid), person)
+    account["station"] = {"id": int(station_id),
+                          "name": station.get("name") or "",
+                          "device": station.get("device") or ""}
+    handler._json({"ok": True, "account": account}, 201)
 
 
 def _set_device_account_password(handler, hub, account_id):
@@ -762,75 +687,6 @@ def _revoke_device_account(handler, hub, account_id):
             closer(int(dev["id"]))
     handler._json({"ok": True, "account": device_account_out(
         hub.store.device_account_by_id(account_id))})
-
-
-def _admin_pair_codes(handler, hub, query):
-    rows = hub.store.list_pair_codes()
-    station = int(_q(query, "station_id", "0") or 0)
-    if station:
-        rows = [r for r in rows if int(r.get("station_id") or 0) == station]
-    now = time.time()
-    handler._json({"codes": [pair_code_out(r, now) for r in rows],
-                   "purposes": [{"value": k, "label": v}
-                                for k, v in PAIR_PURPOSE_LABELS.items()]})
-
-
-def _pair_purpose(value):
-    purpose = str(value or "").strip().lower()
-    if purpose not in PAIR_PURPOSES:
-        raise ApiError(400, "purpose_invalid", "用途必须是采集端 / 执行端 / 录制端")
-    return purpose
-
-
-def _new_pair_code(hub, station_id, purpose, note="", created_by=0):
-    station = hub.store.get_station(int(station_id)) or {}
-    if not station:
-        raise ApiError(404, "station_not_found", "工位不存在")
-    now = time.time()
-    for _ in range(8):
-        code = "".join(secrets.choice(PAIR_CODE_ALPHABET)
-                       for _ in range(PAIR_CODE_LENGTH))
-        if not hub.store.pair_code(code):
-            cid = hub.store.create_pair_code(
-                code, int(station_id), station.get("name") or "", purpose,
-                now + PAIR_CODE_TTL_SECONDS, note, created_by, now)
-            return hub.store.pair_code_by_id(cid)
-    raise ApiError(500, "code_generate_failed", "配对码生成失败，请重试")
-
-
-def _create_pair_code(handler, hub, principal):
-    body = _json_body(handler)
-    station_id = _int_field(body.get("station_id"), "station_id", 1)
-    purpose = _pair_purpose(body.get("purpose"))
-    note = _text(body.get("note"), 200)
-    row = _new_pair_code(hub, station_id, purpose, note,
-                         int(principal.get("person_id") or 0))
-    handler._json({"code": pair_code_out(row), "ok": True}, 201)
-
-
-def _regenerate_pair_code(handler, hub, code_id, principal):
-    row = hub.store.pair_code_by_id(code_id)
-    if not row:
-        raise ApiError(404, "code_not_found", "配对码不存在")
-    if pair_code_status(row) != "used":
-        hub.store.revoke_pair_code(code_id)
-    fresh = _new_pair_code(hub, int(row.get("station_id") or 0),
-                           row.get("purpose") or "executor",
-                           row.get("note") or "",
-                           int(principal.get("person_id") or 0))
-    handler._json({"ok": True, "code": pair_code_out(fresh),
-                   "replaced": pair_code_out(hub.store.pair_code_by_id(code_id))})
-
-
-def _revoke_pair_code(handler, hub, code_id):
-    row = hub.store.pair_code_by_id(code_id)
-    if not row:
-        raise ApiError(404, "code_not_found", "配对码不存在")
-    if pair_code_status(row) == "used":
-        raise ApiError(409, "code_used", "配对码已使用，请改为吊销对应设备")
-    if not hub.store.revoke_pair_code(code_id):
-        raise ApiError(409, "code_not_active", "配对码已吊销或已过期")
-    handler._json({"ok": True, "code": pair_code_out(hub.store.pair_code_by_id(code_id))})
 
 
 def _list_paired_devices(handler, hub, query):
@@ -5655,9 +5511,6 @@ def handle(handler, method, path, query):
         m = re.fullmatch(r"/api/public/download/([a-z]+)", path)
         if m and method in ("GET", "HEAD"):
             return _public_download(handler, m.group(1))
-        # Device-side pairing exchange; the code itself is the credential.
-        if method == "POST" and path == "/api/pair/redeem":
-            return _pair_redeem(handler, hub)
         # Device-side account login; the account is the credential (no login).
         if method == "POST" and path == "/api/device/login":
             return _device_login(handler, hub)
@@ -5781,8 +5634,6 @@ def handle(handler, method, path, query):
                 return _connections(handler, hub)
             if route == "recorders":
                 return _list_recorders(handler, hub, query)
-            if route == "pair/codes":
-                return _admin_pair_codes(handler, hub, query)
             if route == "pair/devices":
                 return _list_paired_devices(handler, hub, query)
             if route == "device/accounts":
@@ -5807,14 +5658,6 @@ def handle(handler, method, path, query):
         if method == "POST":
             if route == "app/report":
                 return _app_report(handler, hub)
-            if route == "pair/codes":
-                return _create_pair_code(handler, hub, principal)
-            m = re.fullmatch(r"pair/codes/(\d+)/(regenerate|revoke)", route)
-            if m:
-                if m.group(2) == "regenerate":
-                    return _regenerate_pair_code(handler, hub, int(m.group(1)),
-                                                 principal)
-                return _revoke_pair_code(handler, hub, int(m.group(1)))
             m = re.fullmatch(r"pair/devices/(\d+)/revoke", route)
             if m:
                 return _revoke_paired_device(handler, hub, int(m.group(1)))

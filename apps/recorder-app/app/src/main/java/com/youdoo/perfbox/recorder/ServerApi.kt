@@ -10,9 +10,10 @@ import java.util.Locale
 import java.util.Random
 
 /**
- * 与服务端的 HTTP 交互，只有两个动作：
+ * 与服务端的 HTTP 交互，只有三个动作：
  *   1. 首次配置时拉 /api/test/bootstrap 选工位；
- *   2. 按段上传视频（multipart/form-data，字段名 file）。
+ *   2. 工位账号登录换长期 token（/api/device/login）；
+ *   3. 按段上传视频（multipart/form-data，字段名 file）。
  * 全部走 HttpURLConnection + org.json，不引入任何第三方库。
  */
 object ServerApi {
@@ -40,56 +41,8 @@ object ServerApi {
     }
 
     /**
-     * 设备配对：一次性配对码换长期 token（这个接口刻意不带 token）。
-     * 成功后调用方把服务器地址、token 和配对码绑定的工位一起写进本地。
-     */
-    fun pair(base: String, code: String, name: String, deviceKey: String,
-             version: String): JSONObject {
-        val url = URL(base.trimEnd('/') + "/api/pair/redeem")
-        val conn = url.openConnection() as HttpURLConnection
-        try {
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.connectTimeout = CONNECT_TIMEOUT_MS
-            conn.readTimeout = CONNECT_TIMEOUT_MS
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            val body = JSONObject()
-                .put("code", code)
-                .put("purpose", "recorder")
-                .put("name", name)
-                .put("device_key", deviceKey)
-                .put("version", version)
-                .toString().toByteArray(Charsets.UTF_8)
-            conn.setFixedLengthStreamingMode(body.size)
-            conn.outputStream.use { it.write(body) }
-            val status = conn.responseCode
-            val text = readAll(conn, status)
-            if (status !in 200..299) {
-                val error = try {
-                    JSONObject(text).optString("error")
-                } catch (_: Exception) {
-                    ""
-                }
-                val message = when (error) {
-                    "code_required" -> "请输入配对码"
-                    "code_invalid" -> "配对码不存在，请核对后重试"
-                    "code_used" -> "配对码已经被使用，请让管理员重新生成"
-                    "code_expired" -> "配对码已过期，请让管理员重新生成"
-                    "code_revoked" -> "配对码已被吊销，请让管理员重新生成"
-                    "purpose_mismatch" -> "这个配对码不是给录制端的"
-                    else -> errorMessage(text).ifEmpty { "HTTP $status" }
-                }
-                throw IOException(message)
-            }
-            return JSONObject(text)
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    /**
-     * 设备账号登录（每工位一个、三端共用）：POST /api/device/login，
-     * 与配对码一样换长期 token + 绑定工位，成功后调用方写进本地。
+     * 工位账号登录（每工位一个、三端共用）：POST /api/device/login，
+     * 换长期 token + 绑定工位，成功后调用方写进本地。配对码已废弃。
      */
     fun deviceLogin(base: String, username: String, password: String,
                     name: String, deviceKey: String, version: String): JSONObject {

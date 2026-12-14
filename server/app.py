@@ -485,6 +485,17 @@ class Hub:
                 pass
         return len(victims)
 
+    def _autofill_station_device(self, paired_id, device):
+        """工位账号建位时 device 只是占位值；这台采集端 hello 一上报真实
+        adb 序列号就回填，管理员从建号到设备就绪全程零手工绑定。"""
+        try:
+            paired = self.store.paired_device(int(paired_id)) or {}
+            sid = int(paired.get("station_id") or 0)
+            if sid and self.store.fill_station_device(sid, device):
+                self.push_status()
+        except Exception:  # noqa: BLE001 - 填不上不影响采集链路
+            pass
+
     def agent_links(self, device):
         """Every agent connection attached to `device` right now.
 
@@ -901,6 +912,9 @@ class Hub:
                 self.store.bind_session(st.session_id, st.device, st.pkg, st.agent_id)
                 self.primary = device
                 sid, running, pkg = st.session_id, st.running, st.pkg
+                paired_id = self.conn_paired.get(conn)
+            if paired_id:
+                self._autofill_station_device(paired_id, device)
             conn.send_json({"type": "session", "session_id": sid,
                             "running": running, "pkg": pkg, "device": device,
                             "server_time": time.time()})
@@ -1158,10 +1172,10 @@ class Handler(BaseHTTPRequestHandler):
         return self.hub.session_for_device(device) or self.hub.session_id
 
     def _maybe_test(self, method, path, query):
-        """All /api/test/*, /api/auth/*, /api/pair/*, /api/device/*,
-        /api/public/* and the management / public pages live in testapi.py."""
+        """All /api/test/*, /api/auth/*, /api/device/*, /api/public/* and the
+        management / public pages live in testapi.py."""
         if path.startswith("/api/test/") or path.startswith("/api/auth/") \
-                or path.startswith("/api/pair/") or path.startswith("/api/device/") \
+                or path.startswith("/api/device/") \
                 or path.startswith("/api/public/") \
                 or path in ("/test.html", "/test.js", "/login.html", "/login.js",
                             "/download", "/download.html", "/download.js",

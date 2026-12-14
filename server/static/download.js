@@ -62,7 +62,7 @@
 
     var state = el("div", "state");
     if (item.kind === "collector" && item.available) {
-      state.textContent = "包内已写入当前服务端地址；首次启动输入配对码即可。";
+      state.textContent = "包内已写入当前服务端地址；首次启动用工位账号登录即可。";
       state.className = "state ok";
     } else if (!item.available) {
       state.textContent = item.policy === "degraded"

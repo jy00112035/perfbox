@@ -1,19 +1,37 @@
 {
   "app": "executor",
   "latest": {
-    "code": 325,
-    "name": "0.3.25",
-    "file": "executor-325-0.3.25.apk",
-    "size": 770885,
-    "sha256": "afeab685bf5b2a2f5879a23a3eb49bf39e20656dc58261c4a8dc0c32fe446f09",
-    "notes": "新增设备账号登录（每工位一个、三端共用，同用途踢旧）；配对码入口保留",
+    "code": 327,
+    "name": "0.3.27",
+    "file": "executor-327-0.3.27.apk",
+    "size": 767657,
+    "sha256": "01bf1d129d46b66c2af15d824753383949aacbeca9e0f6437d73f669dbd747e7",
+    "notes": "预置公网服务器地址 117.34.72.126:8765，安装后免填 IP",
     "mandatory": false,
-    "published_at": 1797005871
+    "published_at": 1797215373
   },
   "min_supported": {
     "code": 315
   },
   "history": [
+    {
+      "code": 326,
+      "name": "0.3.26",
+      "file": "executor-326-0.3.26.apk",
+      "size": 767573,
+      "sha256": "605ac8f57c00c20fd26b60fdd89f5a084fc268f7a7c38475a9799f39b5951077",
+      "published_at": 1797214358,
+      "notes": "接入收敛：登录工位账号即连（配对码/手填 token 移除）；账号配默认执行人时登录直接进任务"
+    },
+    {
+      "code": 325,
+      "name": "0.3.25",
+      "file": "executor-325-0.3.25.apk",
+      "size": 770885,
+      "sha256": "afeab685bf5b2a2f5879a23a3eb49bf39e20656dc58261c4a8dc0c32fe446f09",
+      "published_at": 1797005871,
+      "notes": "新增设备账号登录（每工位一个、三端共用，同用途踢旧）；配对码入口保留"
+    },
     {
       "code": 324,
       "name": "0.3.24",
@@ -40,24 +58,6 @@
       "sha256": "8b1e134b1dc5337112a11edb9475bf9f6d50cb9bb7b07c3f86cc84150701c67f",
       "published_at": 1796908499,
       "notes": "新增第五种执行结果「重复 bug」：在通过/失败/阻塞/跳过之后可关联当前项目已有缺陷；重复单列，不计失败、不进通过率分母；断网时按钮不可用，提交即停止本工位录像并按 pass 丢弃日志和录像。需配合本次服务端改动。"
-    },
-    {
-      "code": 321,
-      "name": "0.3.21",
-      "file": "executor-321-0.3.21.apk",
-      "size": 763917,
-      "sha256": "8af7ae166a861c9cc7159476e576b73dd5c92da3cdfda8bf41ec0281b14d7002",
-      "published_at": 1796648917,
-      "notes": "Fail 点击即停录：先确认，确认后立即停止本工位录像再填写缺陷；取消填单可选择继续填写或作废本次执行（录像/日志丢弃）。需配合本次服务端 /runs/{id}/rec keep 与录制端离线重放逻辑。"
-    },
-    {
-      "code": 320,
-      "name": "0.3.20",
-      "file": "executor-320-0.3.20.apk",
-      "size": 754437,
-      "sha256": "ff6481b8d1541bee2fde7a8db6880947adbf3d7ed54334ee7fc57bc9be15ef27",
-      "published_at": 1796019368,
-      "notes": "首页新增「连接状态」卡片：服务器/采集盒子/录制端三行状态直接可见，进 App 第一屏即展示，15 秒自动刷新；「我的」页不再重复放置整卡（顶部仍保留精简状态行）。"
     }
   ]
 }

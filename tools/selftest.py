@@ -93,7 +93,7 @@ def legacy_url(path):
 
 
 def public(method, path, body=None, headers=None, timeout=15):
-    """Call a no-auth endpoint (download page / pairing redeem)."""
+    """Call a no-auth endpoint (download page / station-account login)."""
     data = None
     hdrs = dict(headers or {})
     if body is not None:
@@ -425,18 +425,20 @@ def main():
                          / "java" / "com" / "youdoo" / "perfbox" / "recorder"
                          / "MainActivity.kt").read_text("utf-8")
         gui_src = (ROOT / "agent" / "gui.py").read_text("utf-8")
-        check("collector GUI, executor and recorder all expose pairing",
-              "def pair_device" in gui_src and "Api.pair(" in setup_kt
-              and "fun pairDevice(" in recorder_main,
-              "gui=%s executor=%s recorder=%s" %
-              ("def pair_device" in gui_src, "Api.pair(" in setup_kt,
-               "fun pairDevice(" in recorder_main))
-        check("all three endpoints also expose device-account login",
+        check("all three endpoints expose station-account login and no pairing UI",
               "def device_login" in gui_src and "Api.deviceLogin(" in setup_kt
-              and "fun deviceAccountLogin(" in recorder_main,
-              "gui=%s executor=%s recorder=%s" %
-              ("def device_login" in gui_src, "Api.deviceLogin(" in setup_kt,
-               "fun deviceAccountLogin(" in recorder_main))
+              and "fun deviceAccountLogin(" in recorder_main
+              and "def pair_device" not in gui_src
+              and "Api.pair(" not in setup_kt
+              and "fun pairDevice(" not in recorder_main
+              and "tokenInput" not in setup_kt
+              and "tokenEdit" not in recorder_main,
+              "gui=%s/%s executor=%s/%s recorder=%s/%s" %
+              ("def device_login" in gui_src,
+               "def pair_device" not in gui_src,
+               "Api.deviceLogin(" in setup_kt, "Api.pair(" not in setup_kt,
+               "fun deviceAccountLogin(" in recorder_main,
+               "fun pairDevice(" not in recorder_main))
 
         # --- retention: old time-series rows go, session metadata stays ---
         ret = Store(str(tmp / "retention.db"))
@@ -2863,152 +2865,40 @@ def main():
             "detail": "selftest"})
         check("app report accepted and non-blocking", st_rep == 202)
 
-        # ---- 公网自助接入：配对码 -> 设备 token / 公开下载页 ----------------
-        _, _, st_list_body = api_auth("GET", "/api/test/stations")
-        st_list = json.loads(st_list_body).get("stations") or []
-        if not st_list:
-            _, _, fresh_st = api_auth("POST", "/api/test/stations",
-                                      {"name": "配对工位-" + tag, "device": dev0})
-            st_list = [json.loads(fresh_st).get("station") or {}]
-        pair_sid = int(st_list[0]["id"]) if st_list else 0
-        pair_station_name = st_list[0].get("name") if st_list else ""
-        st_pc, _, pc_body = api_auth("POST", "/api/test/pair/codes", {
-            "station_id": pair_sid, "purpose": "collector", "note": "自测采集机"})
-        pc = (json.loads(pc_body) or {}).get("code") or {}
-        pc_code = pc.get("code") or ""
-        check("pair code created with one-year expiry",
-              st_pc == 201 and len(pc_code) == 9 and pc_code[4] == "-"
-              and pc_code.replace("-", "").isalnum()
-              and 364 * 86400 <= int(pc.get("remaining_seconds") or 0) <= 366 * 86400
-              and pc.get("status") == "unused" and pc.get("station_id") == pair_sid,
-              "status=%s code=%s left=%s station=%s body=%s" %
-              (st_pc, pc_code, pc.get("remaining_seconds"),
-               pc.get("station_id"), pc_body[:120]))
-        st_legacy, _, _ = api("POST", "/api/test/pair/codes",
-                              {"station_id": pair_sid, "purpose": "collector"})
-        st_anon, _, _ = public("GET", "/api/test/pair/codes")
-        check("pair code management requires a login (shared token and anon denied)",
-              st_legacy == 403 and st_anon == 401,
-              "legacy=%s anon=%s" % (st_legacy, st_anon))
-
-        redeem = {"code": pc.get("code"), "purpose": "collector",
-                  "device_key": "pc-selftest", "name": "自测采集机"}
-        st_rd, _, rd_body = public("POST", "/api/pair/redeem", redeem)
-        rd = json.loads(rd_body) if rd_body else {}
-        dev_token = rd.get("token") or ""
-        check("pair code redeem issues a long-lived device token",
-              st_rd == 200 and dev_token.startswith("pb_")
-              and rd.get("station_id") == pair_sid
-              and rd.get("station_name") == pair_station_name
-              and (rd.get("server_base") or "").startswith("http://127.0.0.1:%d" % PORT),
-              "status=%s token=%s station=%s" %
-              (st_rd, (dev_token or "")[:10], rd.get("station_name")))
-        st_again, _, again_body = public("POST", "/api/pair/redeem", redeem)
-        st_wrong, _, wrong_body = public("POST", "/api/pair/redeem", {
-            "code": "ZZZZ-ZZZZ", "purpose": "collector"})
-        _, _, codes_body = api_auth("GET", "/api/test/pair/codes")
-        used_row = next((c for c in json.loads(codes_body).get("codes") or []
-                         if c.get("id") == pc.get("id")), {})
-        check("pair code is one-time; unknown codes are rejected",
-              st_again == 409 and json.loads(again_body).get("error") == "code_used"
-              and st_wrong == 404
-              and used_row.get("status") == "used"
-              and used_row.get("remaining_seconds") == 0,
-              "again=%s wrong=%s status=%s" %
-              (st_again, st_wrong, used_row.get("status")))
-
-        st_boot, _, boot_body = public(
-            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(dev_token))
-        check("device token authenticates the test API",
-              st_boot == 200 and bool(json.loads(boot_body).get("stations")),
-              "status=%s" % st_boot)
-        ws_ok, dev_ws = open_ws("ws://127.0.0.1:%d/ws?role=agent&token=%s"
-                                % (PORT, urllib.parse.quote(dev_token)))
-        check("device token opens the agent websocket", ws_ok)
-        _, _, devs_body = api_auth("GET", "/api/test/pair/devices")
-        dev_row = next((d for d in json.loads(devs_body).get("devices") or []
-                        if d.get("device_key") == "pc-selftest"), {})
-        st_dev_manage, _, _ = public(
-            "POST", "/api/test/pair/codes?token=" + urllib.parse.quote(dev_token),
-            {"station_id": pair_sid, "purpose": "collector"})
-        check("paired device is listed online and cannot manage pairing itself",
-              dev_row.get("purpose") == "collector"
-              and dev_row.get("station_id") == pair_sid
-              and dev_row.get("online") is True
-              and float(dev_row.get("last_seen_at") or 0) > 0
-              and st_dev_manage == 403,
-              "device=%s online=%s seen=%s manage=%s" %
-              (dev_row.get("id"), dev_row.get("online"),
-               dev_row.get("last_seen_at"), st_dev_manage))
-
-        st_rv, _, rv_body = api_auth(
-            "POST", "/api/test/pair/devices/%s/revoke" % dev_row.get("id"), {})
-        st_after, _, _ = public(
-            "GET", "/api/test/bootstrap?token=" + urllib.parse.quote(dev_token))
-        dropped = ws_closed(dev_ws, 3.0)
-        dev_ws.stop()
-        dev_ws._stop.set()
-        _, _, devs_after_body = api_auth("GET", "/api/test/pair/devices")
-        revoked_row = next((d for d in json.loads(devs_after_body).get("devices") or []
-                            if d.get("id") == dev_row.get("id")), {})
-        check("revoking a device invalidates its token and drops its live socket",
-              st_rv == 200 and st_after == 401
-              and revoked_row.get("revoked_at", 0) > 0
-              and not ws_opens("ws://127.0.0.1:%d/ws?role=agent&token=%s"
-                               % (PORT, urllib.parse.quote(dev_token)), wait=2.0)
-              and dropped,
-              "revoke=%s http_after=%s dropped=%s revoked=%s" %
-              (st_rv, st_after, dropped, revoked_row.get("revoked_at")))
-
-        st_ec, _, ec_body = api_auth("POST", "/api/test/pair/codes", {
-            "station_id": pair_sid, "purpose": "executor"})
-        ec = (json.loads(ec_body) or {}).get("code") or {}
-        st_mis, _, _ = public("POST", "/api/pair/redeem", {
-            "code": ec.get("code"), "purpose": "recorder"})
-        st_regen, _, regen_body = api_auth(
-            "POST", "/api/test/pair/codes/%s/regenerate" % ec.get("id"), {})
-        regen = json.loads(regen_body) if regen_body else {}
-        new_code = (regen.get("code") or {}).get("code")
-        st_old, _, old_body = public("POST", "/api/pair/redeem", {
-            "code": ec.get("code"), "purpose": "executor"})
-        st_new, _, _ = public("POST", "/api/pair/redeem", {
-            "code": new_code, "purpose": "executor", "device_key": "exec-selftest"})
-        check("pair code purpose mismatch, regenerate and revoke",
-              st_mis == 400 and st_regen == 200 and new_code
-              and new_code != ec.get("code")
-              and (regen.get("replaced") or {}).get("status") == "revoked"
-              and st_old == 403 and json.loads(old_body).get("error") == "code_revoked"
-              and st_new == 200,
-              "mismatch=%s regen=%s old=%s new=%s" %
-              (st_mis, st_regen, st_old, st_new))
-        st_rc, _, rc_body = api_auth("POST", "/api/test/pair/codes", {
-            "station_id": pair_sid, "purpose": "recorder"})
-        rc = (json.loads(rc_body) or {}).get("code") or {}
-        st_revoke_code, _, _ = api_auth(
-            "POST", "/api/test/pair/codes/%s/revoke" % rc.get("id"), {})
-        st_redeem_revoked, _, revoked_body = public("POST", "/api/pair/redeem", {
-            "code": rc.get("code"), "purpose": "recorder"})
-        check("revoked pair code cannot be redeemed",
-              st_revoke_code == 200 and st_redeem_revoked == 403
-              and json.loads(revoked_body).get("error") == "code_revoked",
-              "revoke=%s redeem=%s" % (st_revoke_code, st_redeem_revoked))
-
-        # ---- 公网自助接入：设备账号（每工位一个、三端共用） ------------------
-        # 账号登录与配对码同级：建/列/改密/吊销、踢旧互斥、三端共存、
-        # 共享 token 与设备 token 都不能管理账号。
+        # ---- 公网自助接入：工位账号（唯一设备入口）/ 公开下载页 --------------
+        # 配对码已删除：redeem 与配对码管理全部 404。建一个工位账号 = 建一个
+        # 工位（device 占位）；登录换 token、绑默认执行人；agent hello 自动
+        # 回填被测设备——建位全程零手工绑定。
+        _, _, persons_body = api_auth("GET", "/api/test/persons")
+        person_list = json.loads(persons_body).get("persons") or []
+        pair_person_id = int(person_list[0]["id"]) if person_list else 0
+        pair_person_name = (person_list[0].get("name") or "") if person_list else ""
         acct_user = "station-" + tag.lower()
         st_acct, _, acct_body = api_auth("POST", "/api/test/device/accounts", {
             "username": acct_user, "password": "SelftestPw-1",
-            "station_id": pair_sid, "note": "自测账号"})
+            "person_id": pair_person_id, "note": "自测工位账号"})
         acct = (json.loads(acct_body) or {}).get("account") or {}
-        check("device account created with station binding",
+        auto_station = acct.get("station") or {}
+        pair_sid = int(auto_station.get("id") or 0)
+        pair_station_name = auto_station.get("name") or ""
+        check("station account creates the station in one step",
               st_acct == 201 and acct.get("username") == acct_user
-              and acct.get("station_id") == pair_sid
-              and acct.get("status") == "active",
-              "status=%s acct=%s" % (st_acct, acct))
+              and pair_sid > 0 and pair_station_name == acct_user
+              and (auto_station.get("device") or "").startswith("unbound-")
+              and acct.get("status") == "active"
+              and acct.get("default_person_id") == pair_person_id,
+              "status=%s station=%s device=%s person=%s" %
+              (st_acct, pair_station_name, auto_station.get("device"),
+               acct.get("default_person_id")))
+        st_redeem_gone, _, _ = public("POST", "/api/pair/redeem", {
+            "code": "ABCD2345", "purpose": "collector"})
+        st_codes_gone, _, _ = api_auth("GET", "/api/test/pair/codes")
+        check("pair codes are gone (redeem and admin list both 404)",
+              st_redeem_gone == 404 and st_codes_gone == 404,
+              "redeem=%s codes=%s" % (st_redeem_gone, st_codes_gone))
+
         st_dup_acct, _, _ = api_auth("POST", "/api/test/device/accounts", {
-            "username": acct_user, "password": "SelftestPw-1",
-            "station_id": pair_sid})
+            "username": acct_user, "password": "SelftestPw-1"})
         st_legacy_acct, _, _ = api("GET", "/api/test/device/accounts")
         check("device account management needs admin (duplicates and shared token refused)",
               st_dup_acct == 409 and st_legacy_acct == 403,
@@ -3020,12 +2910,15 @@ def main():
         st_dl, _, dl_body = public("POST", "/api/device/login", dl_login)
         dl = json.loads(dl_body) if dl_body else {}
         acct_token = dl.get("token") or ""
-        check("device account login issues a long-lived token",
+        check("device account login issues a long-lived token with default person",
               st_dl == 200 and acct_token.startswith("pb_")
               and dl.get("station_id") == pair_sid
-              and dl.get("station_name") == pair_station_name,
-              "status=%s token=%s station=%s" %
-              (st_dl, acct_token[:10], dl.get("station_name")))
+              and dl.get("station_name") == pair_station_name
+              and dl.get("person_id") == pair_person_id
+              and dl.get("person_name") == pair_person_name,
+              "status=%s token=%s station=%s person=%s/%s" %
+              (st_dl, acct_token[:10], dl.get("station_name"),
+               dl.get("person_id"), dl.get("person_name")))
         st_bad_pw, _, bad_pw_body = public("POST", "/api/device/login", {
             "username": acct_user, "password": "wrong-wrong",
             "purpose": "collector"})
@@ -3092,6 +2985,30 @@ def main():
         check("three purposes on one account coexist (no cross-purpose kick)",
               st_col_again == 200 and st_exec_ok == 200 and st_rec_ok == 200,
               "col=%s exec=%s rec=%s" % (st_col_again, st_exec_ok, st_rec_ok))
+
+        # agent hello 自动回填：工位账号建位时 device 是占位值，采集端第一次
+        # hello 上报真实序列号后工位即就绪，全程不需要手工绑设备。
+        fill_device = "autofill-" + tag
+        ws_fill_ok, fill_ws = open_ws(
+            "ws://127.0.0.1:%d/ws?role=agent&token=%s"
+            % (PORT, urllib.parse.quote(acct_token2)))
+        if ws_fill_ok:
+            fill_ws.send_json({"type": "hello", "device": fill_device,
+                               "agent_id": "selftest-autofill"})
+        station_filled = ""
+        for _ in range(20):
+            time.sleep(0.15)
+            _, _, st_fill_body = api_auth("GET", "/api/test/stations")
+            row = next((s for s in json.loads(st_fill_body).get("stations") or []
+                        if int(s.get("id") or 0) == pair_sid), {})
+            if (row.get("device") or "") == fill_device:
+                station_filled = fill_device
+                break
+        fill_ws.stop()
+        fill_ws._stop.set()
+        check("agent hello auto-fills the unbound station device",
+              ws_fill_ok and station_filled == fill_device,
+              "ws=%s device=%s" % (ws_fill_ok, station_filled))
 
         _, _, acct_list_body = api_auth("GET", "/api/test/device/accounts")
         acct_row = next((a for a in json.loads(acct_list_body).get("accounts") or []
@@ -3184,9 +3101,10 @@ def main():
               "status=%s server=%s" % (st_col, bundle_cfg.get("server")))
         st_page, _, page_body = public("GET", "/download")
         st_pair_page, _, pair_page_body = public("GET", "/pair.html")
-        check("public download page and pairing page are served",
+        check("public download page and station-account page are served",
               st_page == 200 and b"download.js" in page_body
-              and st_pair_page == 200 and b"pair.js" in pair_page_body,
+              and st_pair_page == 200 and b"pair.js" in pair_page_body
+              and "工位账号" in pair_page_body.decode("utf-8", "replace"),
               "download=%s pair=%s" % (st_page, st_pair_page))
 
         # ---- station rebinding + honest lamp text --------------------------

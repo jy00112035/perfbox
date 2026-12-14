@@ -152,24 +152,8 @@ CREATE TABLE IF NOT EXISTS recorders (
     updated_at REAL
 );
 
--- 设备自助配对：管理员生成一次性配对码，设备端兑换长期 token。
--- 配对码只存规范化后的明文（管理员要能再看一眼），设备 token 只存 SHA-256。
-CREATE TABLE IF NOT EXISTS pair_codes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    code TEXT NOT NULL UNIQUE,
-    station_id INTEGER NOT NULL DEFAULT 0,
-    station_name TEXT DEFAULT '',
-    purpose TEXT NOT NULL DEFAULT 'executor',
-    note TEXT DEFAULT '',
-    created_by INTEGER DEFAULT 0,
-    created_at REAL NOT NULL DEFAULT 0,
-    expires_at REAL NOT NULL DEFAULT 0,
-    used_at REAL DEFAULT 0,
-    used_device_id INTEGER DEFAULT 0,
-    revoked_at REAL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_pair_codes_station ON pair_codes(station_id, purpose);
-
+-- 设备自助接入：工位账号登录换长期设备 token。token 只存 SHA-256；
+-- 配对码已废弃（老库里的 pair_codes 表保留只读历史，新库不再创建）。
 CREATE TABLE IF NOT EXISTS paired_devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     token_hash TEXT NOT NULL UNIQUE,
@@ -190,8 +174,9 @@ CREATE TABLE IF NOT EXISTS paired_devices (
 CREATE INDEX IF NOT EXISTS idx_paired_station ON paired_devices(station_id, purpose);
 CREATE INDEX IF NOT EXISTS idx_paired_account ON paired_devices(account_id, purpose);
 
--- 设备账号：每工位一个，采集端/执行端/录制端共用；登录即下发长期 token。
--- 账号密码只在服务端存哈希；设备只存 token。吊销账号 = 级联吊销全部设备。
+-- 工位账号：每工位一个，采集端/执行端/录制端共用；登录即下发长期 token。
+-- 密码只在服务端存哈希；设备只存 token。吊销账号 = 级联吊销全部设备。
+-- default_person_id：该工位的默认执行人（执行端登录后自动带出，免每次选人）。
 CREATE TABLE IF NOT EXISTS device_accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE,
@@ -200,6 +185,7 @@ CREATE TABLE IF NOT EXISTS device_accounts (
     station_name TEXT DEFAULT '',
     note TEXT DEFAULT '',
     created_by INTEGER DEFAULT 0,
+    default_person_id INTEGER DEFAULT 0,
     created_at REAL NOT NULL DEFAULT 0,
     last_login_at REAL DEFAULT 0,
     failed_logins INTEGER DEFAULT 0,
@@ -608,6 +594,8 @@ class Store:
             self._ensure_column("paired_devices", "account_id", "INTEGER DEFAULT 0")
             self._ensure_column("device_accounts", "failed_logins", "INTEGER DEFAULT 0")
             self._ensure_column("device_accounts", "locked_until", "REAL DEFAULT 0")
+            self._ensure_column("device_accounts", "default_person_id",
+                                "INTEGER DEFAULT 0")
             # 重复 bug：只记录关联的缺陷，不改原缺陷；老库补列后历史行是 0/''。
             self._ensure_column("runs", "dup_bug_id", "INTEGER DEFAULT 0")
             self._ensure_column("runs", "dup_bug_no", "TEXT DEFAULT ''")
@@ -2034,6 +2022,30 @@ class Store:
     def update_station(self, sid, fields):
         return self._update("stations", sid, fields, {"name", "device", "agent_id"})
 
+    def fill_station_device(self, sid, device):
+        """Auto-bind the reported adb serial when the station still carries the
+        placeholder it was created with (工位账号一步建位，等采集端 hello 回填).
+
+        False when the placeholder is gone (already filled / manual bind) or the
+        serial is already owned by another station (UNIQUE device).
+        """
+        if not sid or not device:
+            return False
+        with self.lock:
+            row = self.db.execute("SELECT device FROM stations WHERE id=?",
+                                  (int(sid),)).fetchone()
+            if not row or not str(row["device"] or "").startswith("unbound-"):
+                return False
+            try:
+                cur = self.db.execute(
+                    "UPDATE stations SET device=? WHERE id=?",
+                    (str(device)[:120], int(sid)))
+                self.db.commit()
+                return cur.rowcount > 0
+            except sqlite3.IntegrityError:
+                self.db.rollback()
+                return False
+
     def station_by_device(self, device):
         with self.lock:
             row = self.db.execute("SELECT * FROM stations WHERE device=?",
@@ -2206,60 +2218,7 @@ class Store:
                 (int(person_id), int(station_id))).fetchone()
         return (dict(row) if row else {})
 
-    # ---- self-service pairing (pair code -> long-lived device token) -------
-    def create_pair_code(self, code, station_id, station_name, purpose,
-                         expires_at, note="", created_by=0, now=None):
-        now = time.time() if now is None else float(now)
-        with self.lock:
-            cur = self.db.execute(
-                "INSERT INTO pair_codes(code,station_id,station_name,purpose,note,"
-                "created_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
-                (str(code), int(station_id), str(station_name or "")[:80],
-                 str(purpose), str(note or "")[:200], int(created_by or 0),
-                 now, float(expires_at)))
-            self.db.commit()
-            return int(cur.lastrowid)
-
-    def pair_code(self, code):
-        with self.lock:
-            row = self.db.execute("SELECT * FROM pair_codes WHERE code=?",
-                                  (str(code or ""),)).fetchone()
-        return dict(row) if row else {}
-
-    def pair_code_by_id(self, code_id):
-        with self.lock:
-            row = self.db.execute("SELECT * FROM pair_codes WHERE id=?",
-                                  (int(code_id),)).fetchone()
-        return dict(row) if row else {}
-
-    def list_pair_codes(self, limit=200):
-        with self.lock:
-            rows = self.db.execute(
-                "SELECT * FROM pair_codes ORDER BY created_at DESC, id DESC "
-                "LIMIT ?", (int(limit),)).fetchall()
-        return [dict(r) for r in rows]
-
-    def use_pair_code(self, code_id, device_id, now=None):
-        """Consume a code atomically; False when used/revoked/expired."""
-        now = time.time() if now is None else float(now)
-        with self.lock:
-            cur = self.db.execute(
-                "UPDATE pair_codes SET used_at=?, used_device_id=? "
-                "WHERE id=? AND used_at=0 AND revoked_at=0 AND expires_at>?",
-                (now, int(device_id or 0), int(code_id), now))
-            self.db.commit()
-            return cur.rowcount > 0
-
-    def revoke_pair_code(self, code_id, now=None):
-        now = time.time() if now is None else float(now)
-        with self.lock:
-            cur = self.db.execute(
-                "UPDATE pair_codes SET revoked_at=? "
-                "WHERE id=? AND used_at=0 AND revoked_at=0",
-                (now, int(code_id)))
-            self.db.commit()
-            return cur.rowcount > 0
-
+    # ---- self-service access: device accounts -> long-lived device tokens ---
     def create_paired_device(self, token_hash, purpose, station_id,
                              station_name, station_device, name, device_key,
                              pair_code, version="", now=None, account_id=0):
@@ -2321,15 +2280,17 @@ class Store:
 
     # ---- device accounts (one per station, shared by the three endpoints) ----
     def create_device_account(self, username, password_hash, station_id,
-                              station_name, note="", created_by=0, now=None):
+                              station_name, note="", created_by=0,
+                              default_person_id=0, now=None):
         now = time.time() if now is None else float(now)
         with self.lock:
             cur = self.db.execute(
                 "INSERT INTO device_accounts(username,password_hash,station_id,"
-                "station_name,note,created_by,created_at) VALUES(?,?,?,?,?,?,?)",
+                "station_name,note,created_by,default_person_id,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
                 (str(username), str(password_hash), int(station_id),
                  str(station_name or "")[:80], str(note or "")[:200],
-                 int(created_by or 0), now))
+                 int(created_by or 0), int(default_person_id or 0), now))
             self.db.commit()
             return int(cur.lastrowid)
 

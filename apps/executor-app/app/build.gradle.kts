@@ -18,8 +18,8 @@ android {
         applicationId = "com.youdoo.perfbox.executor"
         minSdk = 26
         targetSdk = 34
-        versionCode = 325
-        versionName = "0.3.25"
+        versionCode = 327
+        versionName = "0.3.27"
         buildConfigField("String", "DEFAULT_SERVER_BASE", "\"$defaultServerBase\"")
     }
 

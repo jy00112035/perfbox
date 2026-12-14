@@ -293,9 +293,9 @@ class ExecutorApp:
             width, height, max(0, (sw - width) // 2), max(0, (sh - height) // 4)))
         root.minsize(width, min(height, 680))
         if self.cfg.get("needs_pair"):
-            self._set_state("stopped", "等待配对",
-                            "把管理员生成的配对码填到「配对码」再点配对；本机 IP %s" % lan_ip())
-            self._set_flash("首次使用：先配对，不用填 IP 和口令", ok=False)
+            self._set_state("stopped", "等待登录",
+                            "把管理员给的工位账号填到「工位账号」再点账号登录；本机 IP %s" % lan_ip())
+            self._set_flash("首次使用：用工位账号登录，不用填 IP 和口令", ok=False)
         else:
             self._set_state("stopped", "未启动",
                             "填好服务端地址后点「启动采集」；本机 IP %s" % lan_ip())
@@ -353,24 +353,17 @@ class ExecutorApp:
         for col, weight in ((1, 1), (5, 0)):
             conf.columnconfigure(col, weight=weight)
 
-        ttk.Label(conf, text="服务端地址").grid(row=0, column=0, sticky="w")
-        self.var_host = tk.StringVar()
-        self.ent_host = ttk.Entry(conf, textvariable=self.var_host)
-        self.ent_host.grid(row=0, column=1, sticky="ew", padx=(8, 12))
-        ttk.Label(conf, text="端口").grid(row=0, column=2, sticky="w")
-        self.var_port = tk.StringVar()
-        ttk.Entry(conf, textvariable=self.var_port, width=7).grid(
-            row=0, column=3, sticky="w", padx=(8, 12))
-        ttk.Label(conf, text="Token").grid(row=0, column=4, sticky="w")
-        self.var_token = tk.StringVar()
-        ttk.Entry(conf, textvariable=self.var_token, width=12).grid(
-            row=0, column=5, sticky="w", padx=(8, 0))
-
-        ttk.Label(conf, text="可整段粘贴 ws://192.168.1.20:8765/ws?role=agent&token=perfbox 或 wss://域名/ws?role=agent&token=…，回车自动拆成上面三项",
+        # 地址单字段：预置包已带地址；内网回落可填 IP[:端口] 或整段 ws:// 地址。
+        # 端口/Token/配对码输入全部退场——设备身份只靠工位账号登录。
+        ttk.Label(conf, text="服务器地址").grid(row=0, column=0, sticky="w")
+        self.var_addr = tk.StringVar()
+        ttk.Entry(conf, textvariable=self.var_addr).grid(
+            row=0, column=1, columnspan=5, sticky="ew", padx=(8, 0))
+        ttk.Label(conf, text="预置包已带地址；内网可填 192.168.1.20[:端口] 或整段 ws://… 地址",
                   style="Hint.TLabel").grid(row=1, column=0, columnspan=6,
                                             sticky="w", pady=(4, 10))
-        self.ent_host.bind("<Return>", self._parse_pasted)
-        self.ent_host.bind("<FocusOut>", self._parse_pasted)
+        # 登录换到的设备 token 藏在内部变量里；界面不再提供口令输入。
+        self.var_token = tk.StringVar()
 
         ttk.Label(conf, text="被测设备").grid(row=3, column=0, sticky="w")
         self.var_device = tk.StringVar()
@@ -379,30 +372,19 @@ class ExecutorApp:
         ttk.Label(conf, text="留空 = 自动选 adb 第一台；WiFi 盒子填 192.168.20.91:5555",
                   style="Hint.TLabel").grid(row=3, column=2, columnspan=4, sticky="w")
 
-        # 首次配对：下载页生成的包里没有 token，用一次性配对码换长期 token。
-        ttk.Label(conf, text="配对码").grid(row=2, column=0, sticky="w", pady=(10, 0))
-        self.var_pair = tk.StringVar()
-        ttk.Entry(conf, textvariable=self.var_pair).grid(
-            row=2, column=1, sticky="ew", padx=(8, 12), pady=(10, 0))
-        self.btn_pair = ttk.Button(conf, text="配对", width=8, command=self.pair_device)
-        self.btn_pair.grid(row=2, column=2, sticky="w", pady=(10, 0))
-        ttk.Label(conf, text="填管理员在网页「设备配对」生成的码，自动换 token，不用再手填",
-                  style="Hint.TLabel").grid(row=2, column=3, columnspan=3,
-                                            sticky="w", pady=(10, 0))
-
-        # 设备账号：每工位一个、三端共用；同用途新登录踢掉旧设备。
-        ttk.Label(conf, text="设备账号").grid(row=5, column=0, sticky="w", pady=(10, 0))
+        # 工位账号：每工位一个、三端共用；同用途新登录踢掉旧设备。
+        ttk.Label(conf, text="工位账号").grid(row=2, column=0, sticky="w", pady=(10, 0))
         self.var_acct_user = tk.StringVar()
         ttk.Entry(conf, textvariable=self.var_acct_user, width=14).grid(
-            row=5, column=1, sticky="ew", padx=(8, 12), pady=(10, 0))
+            row=2, column=1, sticky="ew", padx=(8, 12), pady=(10, 0))
         self.var_acct_pass = tk.StringVar()
         ttk.Entry(conf, textvariable=self.var_acct_pass, width=14, show="*").grid(
-            row=5, column=2, sticky="w", padx=(8, 12), pady=(10, 0))
+            row=2, column=2, sticky="ew", padx=(8, 12), pady=(10, 0))
         self.btn_acct = ttk.Button(conf, text="账号登录", width=8,
                                    command=self.device_login)
-        self.btn_acct.grid(row=5, column=3, sticky="w", pady=(10, 0))
-        ttk.Label(conf, text="填管理员建的设备账号（每工位一个，三端共用），自动换 token",
-                  style="Hint.TLabel").grid(row=5, column=4, columnspan=2,
+        self.btn_acct.grid(row=2, column=3, sticky="w", pady=(10, 0))
+        ttk.Label(conf, text="管理员建一次，三端共用；登录即换 token 并绑工位",
+                  style="Hint.TLabel").grid(row=2, column=4, columnspan=2,
                                             sticky="w", pady=(10, 0))
 
         self.var_mock = tk.BooleanVar(value=False)
@@ -487,48 +469,36 @@ class ExecutorApp:
     # ---- form <-> config -------------------------------------------------
     def _load_into_form(self):
         host, port, token, secure = split_server(
-            self.cfg.get("server", ""), DEFAULT_PORT, DEFAULT_TOKEN)
+            self.cfg.get("server", ""), DEFAULT_PORT, "")
         self.secure = secure
-        self.var_host.set(host)
-        self.var_port.set(str(port))
-        # 下载页生成的包带 needs_pair=true：token 留空，等配对码换回来。
+        # 地址栏只显示主机（:端口），token 不再上界面：配对码/共享口令全退场，
+        # 设备身份只来自工位账号登录（或老配置里已存在的 token，作为兼容保留）。
+        shown = host + (":%s" % port if port not in (80, 443) else "")
+        self.var_addr.set(shown)
         self.var_token.set("" if self.cfg.get("needs_pair") else token)
         # 只回填「被测设备」本身；不再拿 adb_connect 假装用户填过，
         # 否则一台早就离网的 Wi-Fi 盒子会一直顶在输入框里。
         self.var_device.set(self.cfg.get("device", ""))
         self.var_mock.set(bool(self.cfg.get("mock", False)))
 
-    def _parse_pasted(self, _event=None):
-        raw = self.var_host.get().strip()
-        if "://" not in raw:
-            return
-        host, port, token, secure = split_server(
-            raw, DEFAULT_PORT, DEFAULT_TOKEN)
-        if host:
-            self.secure = secure
-            self.var_host.set(host)
-            self.var_port.set(str(port))
-            self.var_token.set(token)
-            self._log("[sys] 已从完整 URL 解析：%s 端口 %s token %s（%s）"
-                      % (host, port, token,
-                         "wss/https" if secure else "ws/http"))
-
     def current_url(self):
-        host, port, token, secure = split_server(
-            self.var_host.get(), int(self.var_port.get() or DEFAULT_PORT),
-            self.var_token.get().strip() or DEFAULT_TOKEN, self.secure)
+        """地址栏支持 IP / IP:端口 / 整段 ws:// 或 wss:// 地址。"""
+        host, port, url_token, secure = split_server(
+            self.var_addr.get(), DEFAULT_PORT,
+            self.var_token.get().strip(), self.secure)
         self.secure = secure
+        token = url_token or self.var_token.get().strip()
         return host, port, token, secure
 
     def save_config(self, silent=False):
         host, port, _token, secure = self.current_url()
         if not host:
-            self._set_flash("请先填写服务端 IP", ok=False)
+            self._set_flash("请先填写服务器地址", ok=False)
             return None
         token = self.var_token.get().strip()
         cfg = dict(self.cfg)
         cfg["server"] = build_url(host, port, token, secure)
-        # token 为空 = 还没配对；不要把手填的默认口令写回去。
+        # token 为空 = 还没登录工位账号。
         cfg["needs_pair"] = not token
         device = self.var_device.get().strip()
         cfg["device"] = device
@@ -551,71 +521,17 @@ class ExecutorApp:
         return cfg
 
     # ---- actions ---------------------------------------------------------
-    def pair_device(self):
-        """一次性配对码 -> 服务端下发长期 token（首次使用，无需手填口令）。"""
-        code = self.var_pair.get().strip()
-        if not code:
-            self._set_flash("请填写管理员生成的配对码", ok=False)
-            return
-        host, port, _token, secure = self.current_url()
-        if not host:
-            self._set_flash("请先填写服务端地址", ok=False)
-            return
-        origin = http_origin(host, port, secure)
-        self.btn_pair.configure(state="disabled")
-        self._set_flash("配对中…")
-
-        def work():
-            try:
-                payload = json.dumps({
-                    "code": code,
-                    "purpose": "collector",
-                    "name": os.environ.get("PERFBOX_AGENT_ID")
-                            or os.environ.get("COMPUTERNAME", ""),
-                    "device_key": socket.gethostname(),
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    origin + "/api/pair/redeem", data=payload, method="POST",
-                    headers={"Content-Type": "application/json; charset=utf-8"})
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with opener.open(req, timeout=8) as resp:
-                    data = json.load(resp)
-                token = str(data.get("token") or "")
-                if not token:
-                    raise RuntimeError("服务端没有返回 token")
-                self.root.after(0, lambda: self._paired(token, data))
-            except urllib.error.HTTPError as exc:
-                try:
-                    body = json.loads(exc.read().decode("utf-8") or "{}")
-                    message = body.get("message") or body.get("error") or ""
-                except Exception:  # noqa: BLE001
-                    message = "HTTP %d" % exc.code
-                self.root.after(0, lambda: self._pair_failed(message))
-            except Exception as exc:  # noqa: BLE001
-                self.root.after(0, lambda: self._pair_failed(str(exc)))
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _paired(self, token, data):
-        self._token_ready(token, data, "配对")
-
     def _token_ready(self, token, data, label):
-        """配对码 / 账号登录成功后的公共落点：存 token、关 needs_pair、提示。"""
-        self.btn_pair.configure(state="normal")
+        """工位账号登录成功后的落点：存 token、关 needs_pair、提示。"""
         self.btn_acct.configure(state="normal")
         self.var_token.set(token)
-        self.var_pair.set("")
         self.var_acct_pass.set("")
         self.cfg["needs_pair"] = False
         self.save_config(silent=True)
         station = str(data.get("station_name") or "")
         self._set_flash("%s成功%s；可以直接「启动采集」"
                         % (label, "，工位 " + station if station else ""), ok=True)
-        self._log("[pair] %s成功，token 已保存（工位 %s）" % (label, station or "-"))
-
-    def _pair_failed(self, message):
-        self.btn_pair.configure(state="normal")
-        self._set_flash("配对失败：%s" % message, ok=False)
+        self._log("[login] %s成功，token 已保存（工位 %s）" % (label, station or "-"))
 
     def device_login(self):
         """设备账号（每工位一个、三端共用）-> 长期 token；同用途新登录踢旧设备。"""
@@ -703,7 +619,7 @@ class ExecutorApp:
         if not cfg:
             return
         if cfg.get("needs_pair"):
-            self._set_flash("还没有配对：先填配对码点「配对」，再启动采集", ok=False)
+            self._set_flash("还没有登录：先在「工位账号」登录，再启动采集", ok=False)
             return
         cmd = [python_exe(), "-u", str(HERE / "agent.py"),
                "--config", str(CONFIG_PATH), "--server", cfg["server"]]

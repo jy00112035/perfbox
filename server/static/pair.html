@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PerfBox · 设备配对</title>
+<title>PerfBox · 工位账号</title>
 <style>
   :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --brand:#2563eb;
     --ok:#15803d; --warn:#b45309; --bad:#b91c1c; }
@@ -26,7 +26,7 @@
   .panel .hint { margin:0 0 16px; font-size:12.5px; color:var(--muted); line-height:1.7; }
   .row { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; }
   .field { display:flex; flex-direction:column; gap:6px; font-size:12.5px; color:#475569; }
-  .field select, .field input { height:38px; min-width:190px; padding:0 10px;
+  .field select, .field input { height:38px; min-width:170px; padding:0 10px;
     border:1px solid #d8e0ea; border-radius:9px; background:#fff; font-size:13.5px; }
   .btn { height:38px; padding:0 16px; border-radius:9px; border:1px solid #d8e0ea;
     background:#fff; color:#1e293b; font-size:13.5px; cursor:pointer; }
@@ -35,19 +35,13 @@
   .btn:disabled { opacity:.5; cursor:default; }
   .msg { margin:12px 0 0; font-size:12.5px; min-height:18px; color:var(--muted); }
   .msg.ok { color:var(--ok); } .msg.bad { color:var(--bad); }
-  .code-big { font-family:ui-monospace, Consolas, monospace; font-size:20px;
-    letter-spacing:.14em; color:#0f172a; background:#f8fafc; border:1px dashed #cbd5e1;
-    border-radius:9px; padding:9px 14px; display:inline-block; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:left; padding:9px 10px; border-bottom:1px solid #eef2f7; vertical-align:middle; }
   th { color:var(--muted); font-weight:500; font-size:12px; }
   tr:last-child td { border-bottom:none; }
   .tag { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11.5px; }
-  .tag.unused { background:#ecfdf5; color:var(--ok); }
-  .tag.used { background:#eff6ff; color:var(--brand); }
-  .tag.expired { background:#fff7ed; color:var(--warn); }
+  .tag.active, .tag.online { background:#ecfdf5; color:var(--ok); }
   .tag.revoked { background:#fef2f2; color:var(--bad); }
-  .tag.online { background:#ecfdf5; color:var(--ok); }
   .tag.offline { background:#f1f5f9; color:var(--muted); }
   .mono { font-family:ui-monospace, Consolas, monospace; }
   .empty { color:#94a3b8; font-size:13px; padding:14px 0; }
@@ -63,8 +57,8 @@
   <div class="bar">
     <span class="mark"></span>
     <div>
-      <h1>设备配对</h1>
-      <p>一次配对码绑定工位与用途 · 一次性使用 · 生成后一年内有效</p>
+      <h1>工位账号</h1>
+      <p>每工位一个账号，三端共用 · 登录即换长期 token · 同一用途新登录踢旧设备</p>
     </div>
     <span class="spacer"></span>
     <a href="/test.html">返回测试平台</a>
@@ -73,81 +67,50 @@
 
 <main>
   <section class="panel">
-    <h2>生成配对码</h2>
+    <h2>新建工位账号</h2>
     <p class="hint">
-      管理员生成后把配对码发给设备操作人。设备端首次启动输入配对码，服务端校验后下发长期 token，
-      设备本地保存并自动连接；网页上可随时吊销。
+      建一个号 = 建一个工位：不选工位就自动建同名工位，等该工位的采集端连上后自动回填被测设备。
+      三端各登录一次这个账号即可组成工作台；配了默认执行人，执行端登录后连人都不用选。
     </p>
     <div class="row">
-      <label class="field"><span>工位</span>
-        <select id="station"></select>
+      <label class="field"><span>账号</span>
+        <input id="acct-user" maxlength="32" placeholder="如 station01" autocomplete="off">
       </label>
-      <label class="field"><span>用途</span>
-        <select id="purpose">
-          <option value="collector">采集端（Windows 执行机）</option>
-          <option value="executor">执行端 App</option>
-          <option value="recorder">录制端 App</option>
-        </select>
+      <label class="field"><span>密码</span>
+        <input id="acct-pass" type="password" maxlength="64" placeholder="至少 8 位">
+      </label>
+      <label class="field"><span>工位（可选）</span>
+        <select id="acct-station"></select>
+      </label>
+      <label class="field"><span>默认执行人（可选）</span>
+        <select id="acct-person"></select>
       </label>
       <label class="field"><span>备注（可选）</span>
-        <input id="note" maxlength="60" placeholder="例如：给 3 号位新手机">
+        <input id="acct-note" maxlength="60" placeholder="例如：3 号位">
       </label>
-      <button class="btn primary" id="generate">生成配对码</button>
+      <button class="btn primary" id="acct-create">新建账号</button>
     </div>
-    <p class="msg" id="generate-msg"></p>
-    <div id="fresh" hidden>
-      <p class="hint" style="margin:14px 0 8px">新配对码（只显示在这里，请发给操作人）：</p>
-      <span class="code-big" id="fresh-code">----</span>
-      <span class="hint" id="fresh-expire" style="margin-left:12px"></span>
-    </div>
+    <p class="msg" id="acct-msg"></p>
   </section>
 
   <section class="panel">
     <div class="tabs">
-      <button class="tab active" id="tab-codes">配对码</button>
-      <button class="tab" id="tab-devices">已配对设备</button>
-      <button class="tab" id="tab-accounts">设备账号</button>
+      <button class="tab active" id="tab-accounts">工位账号</button>
+      <button class="tab" id="tab-devices">已接入设备</button>
     </div>
-    <div id="codes-view">
+    <div id="accounts-view">
       <table>
-        <thead><tr><th>配对码</th><th>工位</th><th>用途</th><th>状态</th>
-          <th>剩余有效期</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="codes-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
+        <thead><tr><th>账号</th><th>工位</th><th>默认执行人</th><th>状态</th>
+          <th>最近登录</th><th>已绑定设备</th><th>操作</th></tr></thead>
+        <tbody id="accounts-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
       </table>
     </div>
     <div id="devices-view" hidden>
       <table>
         <thead><tr><th>设备</th><th>工位</th><th>用途</th><th>状态</th>
-          <th>最近连接</th><th>配对码</th><th>操作</th></tr></thead>
-        <tbody id="devices-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
+          <th>最近连接</th><th>操作</th></tr></thead>
+        <tbody id="devices-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
       </table>
-    </div>
-    <div id="accounts-view" hidden>
-      <div class="row" style="margin-bottom:12px">
-        <label class="field"><span>账号</span>
-          <input id="acct-user" maxlength="32" placeholder="如 station01" autocomplete="off">
-        </label>
-        <label class="field"><span>密码</span>
-          <input id="acct-pass" type="password" maxlength="64" placeholder="至少 8 位">
-        </label>
-        <label class="field"><span>工位</span>
-          <select id="acct-station"></select>
-        </label>
-        <label class="field"><span>备注（可选）</span>
-          <input id="acct-note" maxlength="60" placeholder="例如：3 号位的执行机">
-        </label>
-        <button class="btn primary" id="acct-create">新建设备账号</button>
-      </div>
-      <p class="hint">
-        每工位一个账号，采集端 / 执行端 / 录制端共用；同一用途新登录会踢掉旧设备，
-        不同用途互不干扰，三端可同时在线。设备端填账号密码即可，不用再发配对码。
-      </p>
-      <table>
-        <thead><tr><th>账号</th><th>工位</th><th>状态</th><th>最近登录</th>
-          <th>已绑定设备</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="accounts-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
-      </table>
-      <p class="msg" id="acct-msg"></p>
     </div>
     <p class="msg" id="list-msg"></p>
   </section>
