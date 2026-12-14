@@ -21,6 +21,8 @@
      "icon": "↺", "tab": "regressions"},
     {"key": "stats", "label": "统计报表", "href": "/test.html#stats", "icon": "∑",
      "perm": "view_board", "tab": "stats"},
+    {"key": "reports", "label": "测试报告", "href": "/test.html#reports",
+     "icon": "▤", "tab": "reports"},
     {"divider": true},
     {"key": "stations", "label": "工位配置", "href": "/test.html#stations",
      "icon": "▦", "perm": "manage_stations", "tab": "stations"},

@@ -592,6 +592,32 @@ CREATE TABLE IF NOT EXISTS samples_minute (
 );
 CREATE INDEX IF NOT EXISTS idx_samples_minute_bucket
     ON samples_minute(bucket);
+-- 测试报告历史。文件本身放在 PERFBOX_REPORTS，这里只存元数据和快照；
+-- 项目/版本改名后历史报告仍显示生成时的名字。
+CREATE TABLE IF NOT EXISTS test_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL DEFAULT 0,
+    version_id INTEGER NOT NULL DEFAULT 0,
+    project_name TEXT NOT NULL DEFAULT '',
+    version_name TEXT NOT NULL DEFAULT '',
+    period_start TEXT NOT NULL DEFAULT '',
+    period_end TEXT NOT NULL DEFAULT '',
+    cutoff_at TEXT NOT NULL DEFAULT '',
+    defect_mode TEXT NOT NULL DEFAULT 'system',
+    perf_modules TEXT NOT NULL DEFAULT '',
+    long_session_id TEXT NOT NULL DEFAULT '',
+    source_filename TEXT NOT NULL DEFAULT '',
+    source_size INTEGER NOT NULL DEFAULT 0,
+    source_sha256 TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL DEFAULT '',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    created_by INTEGER NOT NULL DEFAULT 0,
+    created_by_name TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    params_json TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_test_reports_project
+    ON test_reports(project_id, version_id, created_at);
 """
 
 # Indexes on columns that older DBs only get through _ensure_column, so they

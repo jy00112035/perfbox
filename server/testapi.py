@@ -29,8 +29,13 @@ import uuid
 import zipfile
 import caseimport
 import retention
+import report_store
 import xlsxout
-from datetime import datetime
+from report import builder as report_builder
+from report import customer as report_customer
+from report import data as report_data
+from report import names as report_names
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
@@ -102,6 +107,8 @@ LOG_STATES = ("none", "pending", "uploaded", "partial", "failed",
 VIDEO_STATES = ("none", "pending", "uploaded", "expired", "deleted", "discarded")
 MAX_JSON_BODY = 1024 * 1024
 MAX_IMPORT = 5 * 1024 * 1024          # Excel/CSV import cap (design §7)
+REPORT_CUSTOMER_MAX = 5 * 1024 * 1024  # 客户清单上限
+REPORT_FIELD_MAX = 4000              # perf_modules / long_session_id 文本上限
 
 # Connection overview. The executor app only talks HTTP, so its liveness comes
 # from a persisted heartbeat record (`station_heartbeats`), not from guessing
@@ -167,7 +174,7 @@ MUST_CHANGE_ALLOWED = ("auth/me", "auth/password", "auth/logout")
 # Pairing/revocation is explicitly here: a paired device token resolves as a
 # legacy principal too, and must never be able to mint codes or revoke peers.
 LEGACY_DENY_PREFIXES = ("bugs", "stats", "regressions", "auth/", "pair",
-                         "device")
+                         "device", "reports")
 
 
 def hash_password(password):
@@ -3510,6 +3517,254 @@ def _import_blob(handler):
     if not state["files"] or not state["size"]:
         raise ApiError(400, "file_required", "请选择要上传的 Excel/CSV 文件")
     return state["filename"], b"".join(chunks)
+
+
+# ---- test reports ----------------------------------------------------------
+def _report_multipart(handler):
+    """Collect report fields plus one optional customer xlsx into memory."""
+    ctype = handler.headers.get("Content-Type", "")
+    if not ctype.lower().startswith("multipart/form-data"):
+        raise ApiError(415, "expected_multipart", "请使用表单提交报告参数")
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        raise ApiError(411, "content_length_required")
+    if length <= 0:
+        raise ApiError(411, "content_length_required")
+    if length > REPORT_CUSTOMER_MAX + 1024 * 1024:
+        raise ApiError(413, "file_too_large", "客户清单最大 5 MB")
+    state = {"fields": {}, "filename": "", "chunks": [], "size": 0,
+             "file_seen": 0}
+
+    def on_part_start(field, filename):
+        if field == "customer_file":
+            if state["file_seen"]:
+                raise MultipartError("only one customer file is accepted")
+            state["file_seen"] = 1
+            state["filename"] = filename or ""
+            state["chunks"] = []
+
+            def sink(chunk):
+                state["size"] += len(chunk)
+                if state["size"] > REPORT_CUSTOMER_MAX:
+                    raise UploadTooLarge("客户清单最大 5 MB")
+                state["chunks"].append(chunk)
+            return sink
+        buf = state["fields"].setdefault(field, [])
+
+        def sink(chunk):
+            buf.append(chunk)
+            if sum(len(part) for part in buf) > REPORT_FIELD_MAX:
+                raise MultipartError("field too large")
+        return sink
+
+    try:
+        parse_multipart(handler.rfile, ctype, length, on_part_start)
+        handler._testapi_body_read = True
+    except UploadTooLarge as exc:
+        raise ApiError(413, "file_too_large", str(exc))
+    except MultipartError as exc:
+        raise ApiError(400, "upload_failed", str(exc))
+    fields = {key: b"".join(parts).decode("utf-8", "replace").strip()
+              for key, parts in state["fields"].items()}
+    return fields, state["filename"], b"".join(state["chunks"])
+
+
+def _report_params(fields):
+    project_id = _int_field(fields.get("project_id"), "project_id", 1)
+    version_id = _int_field(fields.get("version_id"), "version_id", 1)
+    date_from = fields.get("date_from") or ""
+    date_to = fields.get("date_to") or ""
+    if not date_from or not date_to:
+        raise ApiError(400, "date_required", "请选择开始和结束日期")
+    mode = fields.get("defect_mode") or "system"
+    if mode not in ("system", "customer"):
+        raise ApiError(400, "defect_mode_invalid")
+    raw_modules = fields.get("perf_modules") or "[]"
+    try:
+        modules = json.loads(raw_modules)
+    except ValueError:
+        raise ApiError(400, "perf_modules_invalid")
+    if not isinstance(modules, list):
+        raise ApiError(400, "perf_modules_invalid")
+    modules = [str(item).strip() for item in modules if str(item).strip()]
+    modules = list(dict.fromkeys(modules))
+    if len(modules) > 2:
+        raise ApiError(409, "perf_modules_limit", "最多选择 2 个玩法")
+    return {
+        "project_id": project_id, "version_id": version_id,
+        "date_from": date_from, "date_to": date_to,
+        "cutoff": fields.get("cutoff") or "",
+        "defect_mode": mode, "perf_modules": modules,
+        "long_session_id": (fields.get("long_session_id") or "")[:64],
+    }
+
+
+def _report_options(handler, hub, query):
+    project_id = _int_field(_q(query, "project_id", ""), "project_id", 1)
+    version_id = _int_field(_q(query, "version_id", ""), "version_id", 1)
+    project = hub.store.get_project(project_id)
+    version = hub.store.get_version(version_id)
+    if not project:
+        raise ApiError(404, "project_not_found")
+    if not version or int(version.get("project_id") or 0) != project_id:
+        raise ApiError(404, "version_not_found")
+    today = datetime.now()
+    end_dt = parse_day_or_default(_q(query, "date_to", ""),
+                                 today.replace(hour=0, minute=0, second=0,
+                                               microsecond=0))
+    start_dt = parse_day_or_default(_q(query, "date_from", ""),
+                                    end_dt - timedelta(days=6))
+    cutoff_dt = report_names.parse_cutoff(_q(query, "cutoff", ""), end_dt)
+    start_ts = float(start_dt.timestamp())
+    end_ts = float((end_dt + timedelta(days=1)).timestamp())
+    effective_end = min(end_ts, float(cutoff_dt.timestamp()))
+    _, total = hub.store.version_case_rows(version_id, enabled=1, limit=1)
+    with hub.store.lock:
+        modules = [r[0] for r in hub.store.db.execute(
+            "SELECT DISTINCT c.module_l1 FROM runs r "
+            "JOIN cases c ON c.id=r.case_id WHERE r.kind='case' "
+            "AND r.version_id=? AND r.ended_at>=? AND r.ended_at<? "
+            "AND COALESCE(c.module_l1,'')<>'' ORDER BY c.module_l1",
+            (version_id, start_ts, effective_end)).fetchall()]
+        sessions = [dict(r) for r in hub.store.db.execute(
+            "SELECT s.id,s.device,s.pkg,s.started_at,s.ended_at,"
+            "(SELECT COUNT(*) FROM samples x WHERE x.session_id=s.id "
+            " AND x.ts<=?) AS samples FROM sessions s "
+            "WHERE s.started_at<? AND COALESCE(s.ended_at,s.updated_at,0)>? "
+            "AND (COALESCE(s.ended_at,0)-COALESCE(s.started_at,0))>=7200 "
+            "AND EXISTS (SELECT 1 FROM runs r WHERE r.session_id=s.id "
+            " AND r.version_id=?) "
+            "AND EXISTS (SELECT 1 FROM samples x WHERE x.session_id=s.id) "
+            "ORDER BY s.started_at DESC",
+            (effective_end, effective_end, start_ts, version_id)).fetchall()]
+    return handler._json({
+        "project": {"id": project_id, "name": project.get("name") or ""},
+        "version": {"id": version_id, "name": version.get("name") or "",
+                    "pkg": version.get("pkg") or ""},
+        "effective_cases": int(total),
+        "perf_modules": modules,
+        "long_sessions": sessions,
+        "default_cutoff": cutoff_dt.strftime("%Y-%m-%d %H:%M"),
+        "date_from": start_dt.strftime("%Y-%m-%d"),
+        "date_to": end_dt.strftime("%Y-%m-%d"),
+    })
+
+
+def parse_day_or_default(text, default):
+    raw = str(text or "").strip()
+    if not raw:
+        return default
+    return report_names.parse_day(raw)
+
+
+def _report_list(handler, hub, principal, query):
+    limit = _int_field(_q(query, "limit", "100") or 100, "limit", 1, 200)
+    offset = _int_field(_q(query, "offset", "0") or 0, "offset", 0)
+    project_id = _int_field(_q(query, "project_id", "") or 0, "project_id", 0)
+    version_id = _int_field(_q(query, "version_id", "") or 0, "version_id", 0)
+    result = report_store.list_reports(hub.store, principal, project_id,
+                                       version_id, limit, offset)
+    return handler._json(result)
+
+
+def _report_create(handler, hub, principal):
+    fields, filename, blob = _report_multipart(handler)
+    params = _report_params(fields)
+    if params["defect_mode"] == "customer":
+        report_store.require_admin(principal)
+    if params["defect_mode"] == "customer":
+        if not blob:
+            raise ApiError(400, "customer_file_required", "请上传客户清单")
+        if not filename.lower().endswith(".xlsx"):
+            raise ApiError(400, "customer_file_type", "客户清单只接受 .xlsx")
+        rows = report_customer.parse_workbook(blob, hub.store,
+                                              params["project_id"])
+    else:
+        rows = None
+    data = report_data.collect(hub.store, params, rows)
+    report_id = report_store.create_report(hub.store, {
+        "project_id": params["project_id"],
+        "version_id": params["version_id"],
+        "project_name": data["project"].get("name") or "",
+        "version_name": data["version"].get("name") or "",
+        "period_start": data["date_from"],
+        "period_end": data["date_to"],
+        "cutoff_at": data["cutoff"],
+        "defect_mode": params["defect_mode"],
+        "perf_modules": params["perf_modules"],
+        "long_session_id": params["long_session_id"],
+        "created_by": int(principal.get("person_id") or 0),
+        "created_by_name": principal.get("name") or "",
+        "created_at": time.time(),
+        "params": params,
+    })
+    target = None
+    try:
+        if params["defect_mode"] == "customer":
+            source = report_store.save_customer_source(report_id, blob)
+            report_store.update_report(hub.store, report_id, source)
+        stamp = datetime.strptime(data["cutoff"], "%Y-%m-%d %H:%M")
+        filename = report_names.report_filename(
+            data["project"].get("name") or "project",
+            data["version"].get("name") or "version", stamp, report_id)
+        target = report_store.reports_dir() / filename
+        part = target.with_name(target.name + ".part.xlsx")
+        report_builder.build(data, part)
+        os.replace(part, target)
+        report_store.update_report(hub.store, report_id, {
+            "filename": filename, "file_size": target.stat().st_size})
+    except Exception:
+        if target is not None:
+            try:
+                part = target.with_name(target.name + ".part.xlsx")
+                if part.exists():
+                    part.unlink()
+                if target.exists():
+                    target.unlink()
+            except OSError:
+                pass
+        with hub.store.lock:
+            hub.store.db.execute("DELETE FROM test_reports WHERE id=?",
+                                 (report_id,))
+            hub.store.db.commit()
+        raise
+    report = report_store.get_report(hub.store, report_id)
+    return handler._json({"report": report}, 201)
+
+
+def _send_report_file(handler, path, filename):
+    if not path.exists():
+        raise ApiError(404, "report_file_missing", "报告文件不存在")
+    blob = path.read_bytes()
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "-", filename).strip("-") \
+        or "report.xlsx"
+    handler._send(blob, xlsxout.XLSX_TYPE, 200, {
+        "Content-Disposition": 'attachment; filename="%s"; filename*=UTF-8\'\'%s'
+        % (ascii_name, quote(filename)),
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+def _report_download(handler, hub, principal, report_id):
+    report = report_store.require_view(hub.store, principal, report_id)
+    path = report_store.reports_dir() / Path(report["filename"]).name
+    _send_report_file(handler, path, report["filename"])
+
+
+def _report_source(handler, hub, principal, report_id):
+    report_store.require_admin(principal)
+    report = report_store.get_report(hub.store, report_id)
+    if not report or report.get("defect_mode") != "customer" \
+            or not report.get("source_filename"):
+        raise ApiError(404, "source_not_found", "该报告没有客户源文件")
+    path = report_store.reports_dir() / Path(report["source_filename"]).name
+    _send_report_file(handler, path, report["source_filename"])
+
+
+def _report_delete(handler, hub, principal, report_id):
+    return handler._json(report_store.delete_report(hub.store, principal,
+                                                   report_id))
 
 
 def _import_cases(handler, hub, query):
@@ -6902,7 +7157,7 @@ _TESTER_GET = ("bootstrap", "cases", "cases/tree", "cases/types", "cases/ids",
                "workstation/session/current",
                "workstation/notify/poll", "exec/notify/poll")
 _TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
-                "app/report", "bugs",
+                "app/report", "bugs", "reports",
                 "workstation/login", "workstation/heartbeat",
                 "workstation/logout", "workstation/bind-code",
                 "workstation/agent/bind", "workstation/agent/heartbeat",
@@ -6914,7 +7169,8 @@ _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
                   r"bugs/\d+/package/download",
                   r"bugs/\d+/package/parts/\d+/download",
                   r"bugs/\d+/regression", r"recorders",
-                  r"workstation/session/\d+")
+                  r"workstation/session/\d+",
+                  r"reports", r"reports/options", r"reports/\d+/download")
 _TESTER_POST_RE = (r"runs/[^/]+/(result|cancel|rec)",
                    r"bugs/\d+/package",
                    r"bugs/\d+/regression/result",
@@ -7159,6 +7415,16 @@ def handle(handler, method, path, query):
                 return _storage_export_download(handler, hub, m.group(1))
             if route == "app/version":
                 return _app_version(handler, query)
+            if route == "reports/options":
+                return _report_options(handler, hub, query)
+            if route == "reports":
+                return _report_list(handler, hub, principal, query)
+            m = re.fullmatch(r"reports/(\d+)/download", route)
+            if m:
+                return _report_download(handler, hub, principal, int(m.group(1)))
+            m = re.fullmatch(r"reports/(\d+)/source", route)
+            if m:
+                return _report_source(handler, hub, principal, int(m.group(1)))
             m = re.fullmatch(r"app/download/([^/]+)/(.+)", route)
             if m:
                 return _app_download(handler, m.group(1).lower(), m.group(2))
@@ -7171,6 +7437,8 @@ def handle(handler, method, path, query):
             return _error(handler, 404, "not_found")
 
         if method == "POST":
+            if route == "reports":
+                return _report_create(handler, hub, principal)
             if route == "app/report":
                 return _app_report(handler, hub)
             m = re.fullmatch(r"pair/devices/(\d+)/revoke", route)
@@ -7299,6 +7567,9 @@ def handle(handler, method, path, query):
             return _error(handler, 404, "not_found")
 
         if method in ("PUT", "DELETE"):
+            if method == "DELETE" and re.fullmatch(r"reports/(\d+)", route):
+                return _report_delete(handler, hub, principal,
+                                      int(route.split("/")[1]))
             if method == "PUT" and route == "storage/policy":
                 return _storage_policy(handler, hub, "PUT")
             m = re.fullmatch(r"runs/([^/]+)/evidence", route)
@@ -7470,6 +7741,11 @@ def handle(handler, method, path, query):
             return _error(handler, 404, "not_found")
 
         return _error(handler, 405, "method_not_allowed")
+    except report_names.ReportError as exc:
+        if not handler._testapi_body_read and _has_unread_body(handler, method):
+            if not _drain_body(handler):
+                handler.close_connection = True
+        return _error(handler, exc.status, exc.code, exc.message)
     except ApiError as exc:
         if not handler._testapi_body_read and _has_unread_body(handler, method):
             if not _drain_body(handler):

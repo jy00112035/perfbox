@@ -46,6 +46,8 @@
     regressions: [], regPage: 1, regTotal: 0,
     accounts: [], accountRoles: [],
     stats: null,
+    reportOptions: null, reportItems: [], reportLoading: false,
+    reportProjects: [], reportVersions: [],
     assign: {
       projectId: 0, versionId: 0, nodes: new Set(), type: '', scope: 'unassigned',
       page: 1, pageSize: 50, total: 0, rows: [], ids: [],
@@ -3529,11 +3531,212 @@
     }
     if (name === 'results') { loadResults().catch((err) => toast(err.message, true)); }
     if (name === 'storage') { loadStoragePage(); }
+    if (name === 'reports') { loadReportsPage().catch((err) => toast(err.message, true)); }
     if (name === 'stations') {
       loadBootstrap().catch((err) => toast(err.message, true));
       loadConnections().catch((err) => toast(err.message, true));
     }
     return true;
+  }
+
+  // ---- 测试报告 -----------------------------------------------------------
+  function reportToday(offset) {
+    const d = new Date();
+    d.setDate(d.getDate() + (offset || 0));
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+
+  function reportDefaults() {
+    $('report-from').value = $('report-from').value || reportToday(-6);
+    $('report-to').value = $('report-to').value || reportToday(0);
+    $('report-cutoff').value = $('report-cutoff').value ||
+      ($('report-to').value + 'T23:59');
+  }
+
+  async function loadReportsPage() {
+    reportDefaults();
+    const mode = $('report-mode');
+    if (state.role === 'tester') {
+      const opt = mode.querySelector('option[value="customer"]');
+      if (opt) { opt.disabled = true; opt.hidden = true; }
+      if (mode.value === 'customer') mode.value = 'system';
+    }
+    $('report-file-wrap').hidden = mode.value !== 'customer';
+    if (!state.reportProjects.length) {
+      const data = await api('/api/test/projects?all=1');
+      state.reportProjects = data.projects || [];
+      const sel = $('report-project');
+      sel.innerHTML = state.reportProjects.map((p) =>
+        '<option value="' + p.id + '">' + esc(p.name) + '</option>').join('');
+      if (state.reportProjects.length) {
+        await loadReportVersions();
+      }
+    } else if ($('report-version').value) {
+      await loadReportOptions();
+    }
+    await loadReportHistory();
+  }
+
+  async function loadReportVersions() {
+    const pid = Number($('report-project').value || 0);
+    if (!pid) return;
+    const data = await api('/api/test/projects/' + pid + '/versions');
+    state.reportVersions = data.versions || [];
+    const sel = $('report-version');
+    sel.innerHTML = state.reportVersions.map((v) =>
+      '<option value="' + v.id + '">' + esc(v.name) + '</option>').join('');
+    if (!state.reportVersions.length) {
+      $('report-effective').textContent = '该项目没有版本';
+      return;
+    }
+    await loadReportOptions();
+  }
+
+  function reportQuery() {
+    const query = new URLSearchParams();
+    query.set('project_id', $('report-project').value || '0');
+    query.set('version_id', $('report-version').value || '0');
+    query.set('date_from', $('report-from').value || '');
+    query.set('date_to', $('report-to').value || '');
+    const cutoff = ($('report-cutoff').value || '').replace('T', ' ');
+    if (cutoff) query.set('cutoff', cutoff);
+    return query.toString();
+  }
+
+  async function loadReportOptions() {
+    const vid = Number($('report-version').value || 0);
+    if (!vid) return;
+    const data = await api('/api/test/reports/options?' + reportQuery());
+    state.reportOptions = data;
+    $('report-effective').textContent =
+      '启用用例 ' + data.effective_cases + ' 条';
+    const fill = (id, withBlank) => {
+      const sel = $(id);
+      const current = sel.value;
+      sel.innerHTML = (withBlank ? '<option value="">不选</option>' : '') +
+        (data.perf_modules || []).map((name) =>
+          '<option value="' + esc(name) + '">' + esc(name) + '</option>').join('');
+      sel.value = (data.perf_modules || []).includes(current) ? current : '';
+    };
+    fill('report-module-a', true);
+    fill('report-module-b', true);
+    const long = $('report-long');
+    long.innerHTML = '<option value="">不选</option>' +
+      (data.long_sessions || []).map((s) =>
+        '<option value="' + esc(s.id) + '">' + esc(s.id) + ' · ' +
+        esc(s.device || '—') + ' · ' + (s.samples || 0) + ' 样本</option>').join('');
+  }
+
+  async function loadReportHistory() {
+    const data = await api('/api/test/reports?limit=100');
+    state.reportItems = data.items || [];
+    $('report-list-meta').textContent = '共 ' + (data.total || 0) + ' 份';
+    const canManage = state.role === 'admin' || state.role === 'lead';
+    $('report-rows').innerHTML = state.reportItems.map((item) => {
+      const actions = ['<a class="btn" href="' + item.download_url + '">下载</a>'];
+      if (canManage && item.source_url) {
+        actions.push('<a class="btn" href="' + item.source_url + '">源文件</a>');
+      }
+      if (canManage) {
+        actions.push('<button class="btn danger" data-report-delete="' +
+          item.id + '">删除</button>');
+      }
+      const sizeText = item.source_size_label &&
+        item.source_size_label !== '—'
+        ? item.size_label + '（源 ' + item.source_size_label + '）'
+        : item.size_label;
+      return '<tr><td>' + item.id + '</td><td>' +
+        (item.defect_mode === 'customer' ? '客户清单' : '系统缺陷') + '</td><td>' +
+        esc(item.project_name) + ' / ' + esc(item.version_name) + '</td><td>' +
+        esc(item.period_start) + ' ~ ' + esc(item.period_end) + '</td><td>' +
+        esc(item.cutoff_at) + '</td><td>' + esc(sizeText) + '</td><td>' +
+        esc(item.created_by_name || '—') + '</td><td>' +
+        fmtTime(item.created_at) + '</td><td>' + actions.join(' ') +
+        '</td></tr>';
+    }).join('') || '<tr><td colspan="9">暂无报告</td></tr>';
+  }
+
+  async function generateReport() {
+    if (state.reportLoading) return;
+    const mode = $('report-mode').value;
+    const fd = new FormData();
+    fd.append('project_id', $('report-project').value || '');
+    fd.append('version_id', $('report-version').value || '');
+    fd.append('date_from', $('report-from').value || '');
+    fd.append('date_to', $('report-to').value || '');
+    fd.append('cutoff', ($('report-cutoff').value || '').replace('T', ' '));
+    fd.append('defect_mode', mode);
+    const modules = [$('report-module-a').value, $('report-module-b').value]
+      .filter((v, i, arr) => v && arr.indexOf(v) === i);
+    fd.append('perf_modules', JSON.stringify(modules));
+    fd.append('long_session_id', $('report-long').value || '');
+    const file = $('report-file').files[0];
+    if (mode === 'customer') {
+      if (!file) { toast('请选择客户清单', true); return; }
+      fd.append('customer_file', file, file.name);
+    }
+    const button = $('report-generate');
+    state.reportLoading = true;
+    button.disabled = true;
+    const old = button.textContent;
+    button.textContent = '生成中…';
+    try {
+      const resp = await fetch('/api/test/reports', {
+        method: 'POST', body: fd, credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': cookieValue('perfbox_csrf') },
+      });
+      let data = {};
+      try { data = await resp.json(); } catch (err) { data = {}; }
+      if (!resp.ok) {
+        throw new Error(data.message || data.error || ('HTTP ' + resp.status));
+      }
+      toast('报告已生成');
+      await loadReportHistory();
+      if (data.report && data.report.download_url) {
+        const a = document.createElement('a');
+        a.href = data.report.download_url;
+        a.click();
+      }
+    } catch (err) {
+      toast('生成失败：' + err.message, true);
+    } finally {
+      state.reportLoading = false;
+      button.disabled = false;
+      button.textContent = old;
+    }
+  }
+
+  function bindReports() {
+    $('report-project').addEventListener('change', () => {
+      loadReportVersions().catch((err) => toast(err.message, true));
+    });
+    $('report-version').addEventListener('change', () => {
+      loadReportOptions().catch((err) => toast(err.message, true));
+    });
+    ['report-from', 'report-to', 'report-cutoff'].forEach((id) => {
+      $(id).addEventListener('change', () => {
+        if (id === 'report-to') {
+          $('report-cutoff').value = $('report-to').value + 'T23:59';
+        }
+        loadReportOptions().catch(() => {});
+      });
+    });
+    $('report-mode').addEventListener('change', () => {
+      $('report-file-wrap').hidden = $('report-mode').value !== 'customer';
+    });
+    $('report-generate').addEventListener('click', generateReport);
+    $('report-rows').addEventListener('click', async (ev) => {
+      const button = ev.target.closest('[data-report-delete]');
+      if (!button) return;
+      if (!confirm('删除这份报告及其客户源文件？')) return;
+      try {
+        await api('/api/test/reports/' + button.dataset.reportDelete,
+                  { method: 'DELETE' });
+        toast('已删除');
+        await loadReportHistory();
+      } catch (err) { toast(err.message, true); }
+    });
   }
 
   function bindTabs() {
@@ -5094,6 +5297,7 @@
     $('nav-monitor').href = TOKEN ? ('/?token=' + encodeURIComponent(TOKEN)) : '/';
     bindTabs();
     bindNewTabs();
+    bindReports();
     bindHome();
     bindCaseEvents();
     bindScopeTree();

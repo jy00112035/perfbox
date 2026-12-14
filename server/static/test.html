@@ -914,6 +914,51 @@
     </div>
   </section>
 
+  <!-- 测试报告 -->
+  <section class="sheet" id="sheet-reports">
+    <div class="panel">
+      <div class="panel-head"><h2>生成测试报告</h2>
+        <span class="err-meta" id="report-meta">—</span></div>
+      <div class="controls">
+        <label class="field narrow"><span>项目</span><select id="report-project"></select></label>
+        <label class="field narrow"><span>版本</span><select id="report-version"></select></label>
+        <label class="field compact"><span>开始日期</span><input type="date" id="report-from"></label>
+        <label class="field compact"><span>结束日期</span><input type="date" id="report-to"></label>
+        <label class="field compact"><span>截止时间</span>
+          <input type="datetime-local" id="report-cutoff"></label>
+      </div>
+      <div class="controls">
+        <label class="field narrow"><span>缺陷来源</span>
+          <select id="report-mode">
+            <option value="system">系统缺陷</option>
+            <option value="customer">上传客户清单</option>
+          </select></label>
+        <label class="field compact" id="report-file-wrap" hidden><span>客户清单</span>
+          <input type="file" id="report-file" accept=".xlsx"></label>
+        <label class="field narrow"><span>玩法 A</span>
+          <select id="report-module-a"><option value="">不选</option></select></label>
+        <label class="field narrow"><span>玩法 B</span>
+          <select id="report-module-b"><option value="">不选</option></select></label>
+        <label class="field wide"><span>长时会话（≥2 小时）</span>
+          <select id="report-long"><option value="">不选</option></select></label>
+        <button class="btn primary" id="report-generate">生成报告</button>
+        <span class="err-meta" id="report-effective">—</span>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>历史报告</h2>
+        <span class="err-meta" id="report-list-meta">—</span></div>
+      <div class="err-table-wrap">
+        <table class="err-table">
+          <thead><tr><th>ID</th><th>模式</th><th>项目/版本</th><th>周期</th>
+            <th>截止</th><th>大小</th><th>创建人</th><th>创建时间</th>
+            <th>操作</th></tr></thead>
+          <tbody id="report-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
   <!-- 账号管理（M1） -->
   <section class="sheet" id="sheet-accounts">
     <div class="panel">
@@ -1437,6 +1482,6 @@
 
 <div class="toast" id="toast"></div>
 <script src="/sidebar.js"></script>
-<script src="/test.js?v=20261214-07"></script>
+<script src="/test.js?v=20261214-08"></script>
 </body>
 </html>

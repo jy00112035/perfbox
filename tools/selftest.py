@@ -266,16 +266,16 @@ def shared_navigation_check():
             leaves.append(item)
     keys = [item["key"] for item in leaves]
     expected = ["home", "cases", "assign", "results", "bugs", "regressions",
-                "stats", "stations", "pair", "download", "help", "accounts",
-                "storage", "monitor"]
+                "stats", "reports", "stations", "pair", "download", "help",
+                "accounts", "storage", "monitor"]
     if sorted(keys) != sorted(expected) or len(set(keys)) != len(keys):
         return False, "入口集不一致：%s" % keys
 
     expect_roles = {
         "admin": set(expected),
         "lead": set(expected) - {"stations", "accounts"},
-        "tester": {"results", "bugs", "regressions", "pair", "download",
-                   "help", "monitor"},
+        "tester": {"results", "bugs", "regressions", "reports", "pair",
+                   "download", "help", "monitor"},
     }
     for role, want in expect_roles.items():
         perms = testapi._role_permissions(role)
