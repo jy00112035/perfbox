@@ -387,6 +387,21 @@ class ExecutorApp:
                   style="Hint.TLabel").grid(row=2, column=4, columnspan=2,
                                             sticky="w", pady=(10, 0))
 
+        # 采集端绑定码（V1）：执行端出 6 位码，采集端输码挂到当前使用会话。
+        ttk.Label(conf, text="绑定码").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        self.var_bind_code = tk.StringVar()
+        ttk.Entry(conf, textvariable=self.var_bind_code, width=10).grid(
+            row=5, column=1, sticky="w", padx=(8, 12), pady=(8, 0))
+        ttk.Button(conf, text="绑定", width=6,
+                   command=self.agent_bind).grid(row=5, column=2, sticky="w",
+                                                 pady=(8, 0))
+        ttk.Button(conf, text="解绑", width=6,
+                   command=self.agent_unbind).grid(row=5, column=3, sticky="w",
+                                                   pady=(8, 0))
+        ttk.Label(conf, text="在执行端生成 6 位码；一码一次，10 分钟内有效",
+                  style="Hint.TLabel").grid(row=5, column=4, columnspan=2,
+                                            sticky="w", pady=(8, 0))
+
         self.var_mock = tk.BooleanVar(value=False)
         ttk.Checkbutton(conf, text="模拟设备（无真机也能验证链路）",
                         variable=self.var_mock).grid(
@@ -583,6 +598,79 @@ class ExecutorApp:
     def _acct_failed(self, message):
         self.btn_acct.configure(state="normal")
         self._set_flash("账号登录失败：%s" % message, ok=False)
+
+    # ---- 采集端绑定码（V1） ------------------------------------------------
+    def _agent_device_id(self):
+        return (os.environ.get("PERFBOX_AGENT_ID")
+                or os.environ.get("COMPUTERNAME", "")
+                or socket.gethostname())
+
+    def _agent_post(self, path, payload, on_ok, busy_text):
+        """用设备 token 调工位会话接口；失败只提示，不改本地配置。"""
+        host, port, token, secure = self.current_url()
+        if not token:
+            self._set_flash("请先用工位账号登录，再绑定采集端", ok=False)
+            return
+        if not host:
+            self._set_flash("请先填写服务端地址", ok=False)
+            return
+        origin = http_origin(host, port, secure)
+        self._set_flash(busy_text)
+
+        def work():
+            try:
+                data = json.dumps(payload).encode("utf-8")
+                req = urllib.request.Request(
+                    origin + path + "?token=" + quote(token), data=data,
+                    method="POST",
+                    headers={"Content-Type": "application/json; charset=utf-8"})
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=8) as resp:
+                    body = json.load(resp)
+                self.root.after(0, lambda: on_ok(body))
+            except urllib.error.HTTPError as exc:
+                try:
+                    body = json.loads(exc.read().decode("utf-8") or "{}")
+                    message = body.get("message") or body.get("error") or ""
+                except Exception:  # noqa: BLE001
+                    message = "HTTP %d" % exc.code
+                self.root.after(0, lambda m=message: self._set_flash(
+                    "操作失败：%s" % m, ok=False))
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda m=str(exc): self._set_flash(
+                    "操作失败：%s" % m, ok=False))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def agent_bind(self):
+        code = self.var_bind_code.get().strip()
+        if len(code) != 6 or not code.isdigit():
+            self._set_flash("请输入执行端给出的 6 位绑定码", ok=False)
+            return
+
+        def done(data):
+            sess = data.get("session") or {}
+            self.var_bind_code.set("")
+            self._set_flash("已绑定 %s · 工位 %s · 会话 %s" % (
+                sess.get("user_name") or "-", sess.get("station_name") or "-",
+                sess.get("code") or "-"), ok=True)
+            self._log("[bind] 采集端已绑定 工位 %s 会话 %s" % (
+                sess.get("station_name") or "-", sess.get("code") or "-"))
+
+        self._agent_post("/api/test/workstation/agent/bind",
+                         {"code": code,
+                          "agent_device_id": self._agent_device_id()},
+                         done, "绑定中…")
+
+    def agent_unbind(self):
+        def done(_data):
+            self._set_flash("已解绑，采集数据将不再上传", ok=True)
+            self._log("[bind] 已解绑采集端")
+
+        self._agent_post("/api/test/workstation/agent/unbind",
+                         {"agent_device_id": self._agent_device_id()},
+                         done, "解绑中…")
 
     def test_connection(self):
         host, port, token, secure = self.current_url()
