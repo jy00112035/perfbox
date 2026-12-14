@@ -1670,9 +1670,11 @@ def _serve_static(handler, path):
     if name in ("", "download"):
         name = "download.html"
     if name not in ("test.html", "test.js", "login.html", "login.js",
-                    "download.html", "download.js", "pair.html", "pair.js"):
+                    "download.html", "download.js", "pair.html", "pair.js",
+                    "sidebar.css", "sidebar.js"):
         return _error(handler, 404, "not_found")
     ctype = ("text/html; charset=utf-8" if name.endswith(".html")
+             else "text/css; charset=utf-8" if name.endswith(".css")
              else "application/javascript; charset=utf-8")
     try:
         handler._send((STATIC / name).read_bytes(), ctype)
@@ -5503,7 +5505,7 @@ def handle(handler, method, path, query):
     try:
         if path in ("/test.html", "/test.js", "/login.html", "/login.js",
                     "/download", "/download.html", "/download.js",
-                    "/pair.html", "/pair.js"):
+                    "/pair.html", "/pair.js", "/sidebar.css", "/sidebar.js"):
             return _serve_static(handler, path)
         # Public (no login, no token): download catalogue + install packages.
         if method in ("GET", "HEAD") and path == "/api/public/packages":

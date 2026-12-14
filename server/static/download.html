@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfBox · 下载中心</title>
+<link rel="stylesheet" href="/sidebar.css">
 <style>
   :root {
     --ink: #0f172a; --muted: #64748b; --line: #e2e8f0; --card: #ffffff;
@@ -66,6 +67,9 @@
 </style>
 </head>
 <body>
+<div class="app-shell">
+  <aside class="sidebar" id="side-nav" aria-label="主导航"></aside>
+  <div class="main">
 <header>
   <div class="brand">
     <span class="mark"></span>
@@ -89,7 +93,10 @@
   三个端首次使用都只需登录工位账号（管理员在管理页「工位账号」里建号，每工位一个，
   三端共用），不需要再填写服务器 IP。
 </footer>
+  </div>
+</div>
 
 <script src="/download.js"></script>
+<script src="/sidebar.js"></script>
 </body>
 </html>

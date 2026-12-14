@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfBox · 工位账号</title>
+<link rel="stylesheet" href="/sidebar.css">
 <style>
   :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --brand:#2563eb;
     --ok:#15803d; --warn:#b45309; --bad:#b91c1c; }
@@ -53,6 +54,9 @@
 </style>
 </head>
 <body>
+<div class="app-shell">
+  <aside class="sidebar" id="side-nav" aria-label="主导航"></aside>
+  <div class="main">
 <header>
   <div class="bar">
     <span class="mark"></span>
@@ -115,7 +119,10 @@
     <p class="msg" id="list-msg"></p>
   </section>
 </main>
+  </div>
+</div>
 
 <script src="/pair.js"></script>
+<script src="/sidebar.js"></script>
 </body>
 </html>
