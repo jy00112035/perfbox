@@ -2401,9 +2401,16 @@ def _station_heartbeat(handler, hub, query):
     if person_id and not principal.get("legacy") and \
             int(principal.get("person_id") or 0) != int(person_id):
         person_id = int(principal.get("person_id") or 0)
-    hub.note_app_seen(sid, person_id=person_id, device=device, source="app")
-    # V1：心跳就是执行端的「在线证明」，顺手把会话续上；别人的会话绝不覆盖。
+    # V1：心跳就是执行端的「在线证明」，先让会话判定说了算。被拦下的心跳
+    # 不写在线记录、也不把人员记到新工位，否则看板会把这个人算到别人工位上。
     session = _ws_attach_from_exec(hub, sid, person_id, device)
+    blocked = _ws_beat_blocked(hub, sid, session)
+    if blocked:
+        status, code, message = blocked
+        handler._json({"ok": False, "error": code, "message": message,
+                       "station_id": sid, "workstation": session}, status)
+        return
+    hub.note_app_seen(sid, person_id=person_id, device=device, source="app")
     beat = hub.station_heartbeat(sid)
     handler._json({"ok": True, "station_id": sid,
                    "last_beat": beat.get("last_beat"),
@@ -2411,6 +2418,28 @@ def _station_heartbeat(handler, hub, query):
                    "beat_count": int(beat.get("beat_count") or 0),
                    "online_seconds": APP_ONLINE_SECONDS,
                    "workstation": session})
+
+
+def _ws_beat_blocked(hub, station_id, session):
+    """心跳被会话判定拦下时返回 (HTTP 状态, 错误码, 文案)。
+
+    旧 App 不看心跳响应，但服务端不再把这个人和这个工位算成在线；
+    新版 App 可以直接按 workstation 里的字段弹冲突页。
+    """
+    if not session:
+        return None
+    station = hub.store.get_station(int(station_id)) or {}
+    if session.get("occupied_elsewhere"):
+        other = session["occupied_elsewhere"]
+        return (409, "40906", "你当前在 %s 使用中，一个账号同时只能占一个工位"
+                % (other.get("station_name") or other.get("station_id") or ""))
+    if session.get("conflict"):
+        sess = session.get("session") or {}
+        return (409, "40901", "%s 当前由 %s 使用中"
+                % (station.get("name") or station_id, sess.get("user_name") or "他人"))
+    if session.get("locked"):
+        return (423, "42301", "该工位正在维修，暂不可用，请联系管理员")
+    return None
 
 
 # ---- 工位会话 (V1) ---------------------------------------------------------
@@ -3940,6 +3969,50 @@ def _start_run(hub, case, person, station, assignment_id, version_id, pkg,
     }
 
 
+def _ensure_run_session(hub, person, station, device="", app_identified=False):
+    """开跑前对齐工位会话（V1）：一个人只能在自己占的工位上开跑。
+
+    旧 App 换工位只是改本地配置，开跑照样能发到新工位；这里补上服务端闸门，
+    避免数据记到别人（或空档）工位名下。已经占到别的工位的一律 40906。
+
+    只有带工位身份头的执行端请求才顺手补一条 UNVERIFIED 会话；管理脚本 /
+    自测这类不带身份头的调用保持原样，不凭空制造占用，否则同一工位连续换人
+    跑会被自己刚建的会话挡住。
+    """
+    sid = int(station["id"])
+    if (station.get("status") or "NORMAL") == "LOCKED":
+        raise ApiError(423, "42301", "该工位正在维修，暂不可用，请联系管理员")
+    pid = int(person["id"])
+    sess = hub.store.open_workstation_session_for_user(pid)
+    if sess:
+        if int(sess.get("station_id") or 0) != sid:
+            raise ApiError(409, "40906",
+                           "该账号已在工位 %s 使用中，请先结束那边的使用"
+                           % (sess.get("station_name") or sess.get("station_id")))
+        return sess
+    sess = hub.store.open_workstation_session(sid)
+    if sess:
+        if int(sess.get("user_id") or 0) == pid:
+            return sess
+        # 工位被别人占着、这个人自己又没有会话：老流程（同一工位连续换人跑）
+        # 仍然放行，只是不新建第二条会话；有会话的换工位已在上面拦掉。
+        return {}
+    if not app_identified:
+        return {}
+    try:
+        new_id = hub.store.create_workstation_session(
+            sid, station.get("name") or "", pid, person.get("name") or "",
+            device, "UNVERIFIED")
+    except sqlite3.IntegrityError:
+        other = hub.store.open_workstation_session_for_user(pid)
+        if other and int(other.get("station_id") or 0) != sid:
+            raise ApiError(409, "40906",
+                           "该账号已在工位 %s 使用中，请先结束那边的使用"
+                           % (other.get("station_name") or other.get("station_id")))
+        return {}
+    return hub.store.get_workstation_session(new_id)
+
+
 def _create_run(handler, hub):
     body = _json_body(handler)
     case_id = _int_field(body.get("case_id"), "case_id", 1)
@@ -3985,6 +4058,10 @@ def _create_run(handler, hub):
     station = hub.store.get_station(station_id)
     if not station:
         raise ApiError(404, "station_not_found")
+    _ensure_run_session(hub, person, station,
+                        str(handler.headers.get(APP_DEVICE_HEADER) or "").strip()[:120],
+                        app_identified=bool(
+                            handler.headers.get(APP_STATION_HEADER)))
     busy = hub.store.running_run_on_station(station_id)
     if busy:
         raise ApiError(409, "station_busy",
@@ -4055,6 +4132,10 @@ def _rerun_assignment(handler, hub, aid):
     station = hub.store.get_station(station_id)
     if not station:
         raise ApiError(404, "station_not_found")
+    _ensure_run_session(hub, person, station,
+                        str(handler.headers.get(APP_DEVICE_HEADER) or "").strip()[:120],
+                        app_identified=bool(
+                            handler.headers.get(APP_STATION_HEADER)))
     busy = hub.store.running_run_on_station(station_id)
     if busy:
         raise ApiError(409, "station_busy",
