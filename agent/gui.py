@@ -77,9 +77,6 @@ STAT_COLOR = {
 }
 # 表单口径（与看板表单对齐）：标签列 86px、输入框高 28px、按钮高 30px。
 FORM_LABEL_W = 86
-BIND_CODE_LEN = 6
-# 绑定码弹窗：输入框 190×50、字号 20、宽度固定 380px。
-CODE_BOX_W, CODE_BOX_H = 190, 50
 
 
 def mid_ellipsis(text, limit=18):
@@ -274,11 +271,8 @@ class ExecutorApp:
         self.labels = {}
         self.secure = False       # wss:// + https:// when the operator pasted one
         self._closing = False
-        self._bind_win = None
-        self._bind_ent = None
         self._tip = None
         self._wrap_hints = []
-        self.var_bind_code = tk.StringVar()
 
         root.title("PerfBox 执行端 · Android 性能采集")
         root.geometry("900x820")
@@ -299,7 +293,6 @@ class ExecutorApp:
         # 输入框/按钮统一同一套 style：ttk 的高度由字体 + 内边距决定，
         # padding 取 (6,5)/(10,6)，Windows 9pt 下正好 28px / 30px。
         style.configure("Form.TEntry", padding=(6, 5))
-        style.configure("Code.TEntry", padding=(4, 8), font=("Consolas", 20))
         style.configure("Form.TButton", padding=(10, 6))
         style.configure("Primary.TButton", padding=(12, 6),
                         font=("Microsoft YaHei UI", 10))
@@ -384,38 +377,12 @@ class ExecutorApp:
                                    state="disabled")
         self.btn_stop.pack(side="left")
 
-        # 采集端绑定（V1）：状态一栏看，绑定码收进弹窗；采集端只认会话，
-        # 换人后数据自动归新会话，不需要在这里改配置。
-        bindf = ttk.LabelFrame(root, text="采集端绑定", style="Card.TLabelframe")
-        bindf.grid(row=2, column=0, sticky="ew", padx=14, pady=6)
-        bindf.columnconfigure(1, weight=1)
-        self.lbl_bind_state = ttk.Label(bindf, text="未绑定",
-                                        font=("Microsoft YaHei UI", 10, "bold"),
-                                        foreground="#B45309")
-        self.lbl_bind_state.grid(row=0, column=0, sticky="w")
-        self.lbl_bind_meta = ttk.Label(bindf, text="绑定人 - · 工位 - · 会话 -",
-                                       style="Val.TLabel")
-        self.lbl_bind_meta.grid(row=0, column=1, sticky="w", padx=(12, 8))
-        bindbtns = ttk.Frame(bindf)
-        bindbtns.grid(row=0, column=2, sticky="e")
-        ttk.Button(bindbtns, text="输入绑定码", style="Form.TButton",
-                   command=self.open_bind_dialog).pack(side="left", padx=(0, 8))
-        self.btn_unbind = ttk.Button(bindbtns, text="解绑", style="Form.TButton",
-                                     command=self.agent_unbind, state="disabled")
-        self.btn_unbind.pack(side="left")
-        self.lbl_bind_hint = ttk.Label(
-            bindf, text="绑定码在执行端「工位看板」生成，一码一次、10 分钟内有效；"
-                        "绑定后采集数据自动归到该会话。",
-            style="Hint.TLabel", justify="left")
-        self.lbl_bind_hint.grid(row=1, column=0, columnspan=3, sticky="w",
-                                pady=(6, 0))
-        bindf.bind("<Configure>", lambda e: self.lbl_bind_hint.configure(
-            wraplength=max(240, e.width - 28)))
-
+        # 采集端绑定码入口已下线：设备只认工位账号登录，采集数据归到当前
+        # 会话，不再需要在这里绑/解绑。服务端接口保留，供其它端兼容使用。
         conf = ttk.LabelFrame(
             root, text="服务端配置（在 Server 那台电脑上双击 server\\start.bat）",
             style="Card.TLabelframe")
-        conf.grid(row=3, column=0, sticky="ew", padx=14, pady=6)
+        conf.grid(row=2, column=0, sticky="ew", padx=14, pady=6)
         conf.columnconfigure(0, minsize=FORM_LABEL_W)
         conf.columnconfigure(1, weight=1)
 
@@ -486,7 +453,7 @@ class ExecutorApp:
         conf.bind("<Configure>", rewrap)
 
         info = ttk.LabelFrame(root, text="实时信息", style="Card.TLabelframe")
-        info.grid(row=4, column=0, sticky="nsew", padx=14, pady=6)
+        info.grid(row=3, column=0, sticky="nsew", padx=14, pady=6)
         for col in (1, 3, 5):
             info.columnconfigure(col, weight=1)
         self.val_labels = {}
@@ -517,8 +484,8 @@ class ExecutorApp:
                                                     pady=(8, 0))
 
         logf = ttk.LabelFrame(root, text="采集日志", style="Card.TLabelframe")
-        logf.grid(row=5, column=0, sticky="nsew", padx=14, pady=(6, 12))
-        root.rowconfigure(5, weight=1)
+        logf.grid(row=4, column=0, sticky="nsew", padx=14, pady=(6, 12))
+        root.rowconfigure(4, weight=1)
         logf.columnconfigure(0, weight=1)
         logf.rowconfigure(1, weight=1)
         bar = ttk.Frame(logf)
@@ -551,7 +518,7 @@ class ExecutorApp:
         self.log.configure(state="disabled")
 
         foot = ttk.Frame(root, padding=(14, 0, 14, 10))
-        foot.grid(row=6, column=0, sticky="ew")
+        foot.grid(row=5, column=0, sticky="ew")
         foot.columnconfigure(0, weight=1)
         agent_id = (os.environ.get("PERFBOX_AGENT_ID")
                     or os.environ.get("COMPUTERNAME", "?"))
@@ -575,8 +542,6 @@ class ExecutorApp:
         # 否则一台早就离网的 Wi-Fi 盒子会一直顶在输入框里。
         self.var_device.set(self.cfg.get("device", ""))
         self.var_mock.set(bool(self.cfg.get("mock", False)))
-        # 绑定信息随配置落盘：重启 GUI 不用重新输码，解绑/换绑时再刷新。
-        self._set_bind_card(self.cfg.get("bind") or {})
 
     def current_url(self):
         """地址栏支持 IP / IP:端口 / 整段 ws:// 或 wss:// 地址。"""
@@ -680,192 +645,6 @@ class ExecutorApp:
     def _acct_failed(self, message):
         self.btn_acct.configure(state="normal")
         self._set_flash("账号登录失败：%s" % message, ok=False)
-
-    # ---- 采集端绑定码（V1） ------------------------------------------------
-    def _agent_device_id(self):
-        return (os.environ.get("PERFBOX_AGENT_ID")
-                or os.environ.get("COMPUTERNAME", "")
-                or socket.gethostname())
-
-    def _set_bind_card(self, info=None):
-        """卡片一行：状态 + 已绑定人 + 工位 + 会话；没绑时解绑按钮置灰。"""
-        info = info or {}
-        user = str(info.get("user_name") or "")
-        station = str(info.get("station_name") or "")
-        code = str(info.get("session") or "")
-        bound = bool(user or station or code)
-        self.lbl_bind_state.configure(
-            text="已绑定" if bound else "未绑定",
-            foreground="#0F6E56" if bound else "#B45309")
-        self.lbl_bind_meta.configure(
-            text="绑定人 %s · 工位 %s · 会话 %s"
-                 % (user or "-", station or "-", code or "-"))
-        self.btn_unbind.configure(state="normal" if bound else "disabled")
-
-    def open_bind_dialog(self):
-        """380px 弹窗收绑定码：只收数字，Enter 提交、Esc 取消，不自动提交。"""
-        tk = self.tk
-        from tkinter import ttk
-        if self._bind_win is not None:
-            self._bind_win.deiconify()
-            self._bind_win.lift()
-            self._bind_ent.focus_set()
-            return
-        win = tk.Toplevel(self.root)
-        self._bind_win = win
-        win.title("采集端绑定")
-        win.transient(self.root)
-        win.resizable(False, False)
-        win.protocol("WM_DELETE_WINDOW", self.close_bind_dialog)
-        body = ttk.Frame(win, padding=16)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="输入 6 位绑定码",
-                  font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
-        ttk.Label(body, text="在执行端「工位看板」生成，10 分钟内有效，一码一次",
-                  style="Hint.TLabel", justify="left",
-                  wraplength=340).pack(anchor="w", pady=(4, 12))
-        box = tk.Frame(body, width=CODE_BOX_W, height=CODE_BOX_H)
-        box.pack(anchor="center")
-        box.pack_propagate(False)
-        self.var_bind_code.set("")
-        self._bind_ent = ttk.Entry(box, textvariable=self.var_bind_code,
-                                   justify="center", font=("Consolas", 20),
-                                   style="Code.TEntry")
-        self._bind_ent.place(x=0, y=0, width=CODE_BOX_W, height=CODE_BOX_H)
-        vcmd = (win.register(self._bind_code_ok), "%P")
-        self._bind_ent.configure(validate="key", validatecommand=vcmd)
-        self.lbl_bind_err = ttk.Label(body, text="", foreground="#A32D2D",
-                                      justify="left", wraplength=340)
-        self.lbl_bind_err.pack(anchor="w", pady=(10, 0))
-        row = ttk.Frame(body)
-        row.pack(fill="x", pady=(10, 0))
-        ttk.Button(row, text="取消", style="Form.TButton",
-                   command=self.close_bind_dialog).pack(side="right")
-        ttk.Button(row, text="绑定", style="Form.TButton",
-                   command=self.submit_bind_code).pack(side="right", padx=(0, 8))
-        win.bind("<Return>", lambda _e: self.submit_bind_code())
-        win.bind("<Escape>", lambda _e: self.close_bind_dialog())
-        win.update_idletasks()
-        win.geometry("380x%d" % max(200, win.winfo_reqheight()))
-        self._bind_ent.focus_set()
-
-    def close_bind_dialog(self):
-        win, self._bind_win = self._bind_win, None
-        if win is not None:
-            try:
-                win.destroy()
-            except Exception:  # noqa: BLE001 - 已关闭的窗口再 destroy 会报错
-                pass
-        self.var_bind_code.set("")
-
-    def _bind_code_ok(self, proposed):
-        """只允许 6 位数字：多余字符和字母直接拒绝，不做满 6 位自动提交。"""
-        return proposed == "" or (len(proposed) <= BIND_CODE_LEN
-                                  and proposed.isdigit())
-
-    def _bind_failed(self, message):
-        """失败不关弹窗，把服务端文案留在原地（41001/41002/40905/40401/42901）。"""
-        text = message or "绑定失败，请重试"
-        if self._bind_win is not None:
-            self.lbl_bind_err.configure(text=text)
-        else:
-            self._set_flash("绑定失败：%s" % text, ok=False)
-
-    def submit_bind_code(self):
-        self.agent_bind(on_error=self._bind_failed)
-
-    def _agent_post(self, path, payload, on_ok, busy_text, on_error=None):
-        """用设备 token 调工位会话接口；失败只提示，不改本地配置。"""
-        host, port, token, secure = self.current_url()
-        if not token:
-            message = "请先用工位账号登录，再绑定采集端"
-            if on_error is not None:
-                on_error(message)
-            else:
-                self._set_flash(message, ok=False)
-            return
-        if not host:
-            message = "请先填写服务端地址"
-            if on_error is not None:
-                on_error(message)
-            else:
-                self._set_flash(message, ok=False)
-            return
-        origin = http_origin(host, port, secure)
-        self._set_flash(busy_text)
-
-        def fail(message):
-            if on_error is not None:
-                on_error(message)
-            else:
-                self._set_flash("操作失败：%s" % message, ok=False)
-
-        def work():
-            try:
-                data = json.dumps(payload).encode("utf-8")
-                req = urllib.request.Request(
-                    origin + path + "?token=" + quote(token), data=data,
-                    method="POST",
-                    headers={"Content-Type": "application/json; charset=utf-8"})
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({}))
-                with opener.open(req, timeout=8) as resp:
-                    body = json.load(resp)
-                self.root.after(0, lambda: on_ok(body))
-            except urllib.error.HTTPError as exc:
-                try:
-                    body = json.loads(exc.read().decode("utf-8") or "{}")
-                    message = body.get("message") or body.get("error") or ""
-                except Exception:  # noqa: BLE001
-                    message = "HTTP %d" % exc.code
-                self.root.after(0, lambda m=message: fail(m))
-            except Exception as exc:  # noqa: BLE001
-                self.root.after(0, lambda m=str(exc): fail(m))
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def agent_bind(self, on_error=None):
-        code = self.var_bind_code.get().strip()
-        if len(code) != BIND_CODE_LEN or not code.isdigit():
-            message = "请输入 6 位数字绑定码"
-            if on_error is not None:
-                on_error(message)
-            else:
-                self._set_flash(message, ok=False)
-            return
-
-        def done(data):
-            sess = data.get("session") or {}
-            info = {"user_name": sess.get("user_name") or "",
-                    "station_name": sess.get("station_name") or "",
-                    "session": sess.get("code") or ""}
-            self.var_bind_code.set("")
-            self.close_bind_dialog()
-            self.cfg["bind"] = info
-            self.save_config(silent=True)
-            self._set_bind_card(info)
-            self._set_flash("已绑定 %s · 工位 %s · 会话 %s" % (
-                info["user_name"] or "-", info["station_name"] or "-",
-                info["session"] or "-"), ok=True)
-            self._log("[bind] 采集端已绑定 工位 %s 会话 %s" % (
-                info["station_name"] or "-", info["session"] or "-"))
-
-        self._agent_post("/api/test/workstation/agent/bind",
-                         {"code": code,
-                          "agent_device_id": self._agent_device_id()},
-                         done, "绑定中…", on_error=on_error)
-
-    def agent_unbind(self):
-        def done(_data):
-            self.cfg.pop("bind", None)
-            self.save_config(silent=True)
-            self._set_bind_card({})
-            self._set_flash("已解绑，采集数据将不再上传", ok=True)
-            self._log("[bind] 已解绑采集端")
-
-        self._agent_post("/api/test/workstation/agent/unbind",
-                         {"agent_device_id": self._agent_device_id()},
-                         done, "解绑中…")
 
     def test_connection(self):
         host, port, token, secure = self.current_url()

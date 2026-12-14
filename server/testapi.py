@@ -124,7 +124,7 @@ WS_BIND_TTL = 600                # 绑定码 10 分钟
 WS_HANDOVER_TTL = 180            # 交接申请 3 分钟
 WS_BIND_FAIL_LIMIT = 10          # 同 IP 1 分钟内允许的错误次数
 WS_BIND_FAIL_WINDOW = 60
-WS_STATE_LABELS = {"ACTIVE": "占用中", "UNVERIFIED": "临占", "OFFLINE": "离线占用",
+WS_STATE_LABELS = {"ACTIVE": "占用中", "UNVERIFIED": "占用中", "OFFLINE": "离线占用",
                    "STALE": "异常残留", "CLOSED": "已结束", "IDLE": "空闲",
                    "LOCKED": "维修"}
 WS_CLOSE_LABELS = {
@@ -2269,7 +2269,7 @@ def _home(handler, hub):
     running = {r["station_id"]: r for r in hub.store.running_runs()}
     latest = {r["station_id"]: r for r in hub.store.latest_runs_by_station()}
     open_sessions = hub.store.open_sessions_by_station()
-    ws_summary = {"pending_requests": 0, "stale": 0, "unbound": 0, "locked": 0,
+    ws_summary = {"pending_requests": 0, "stale": 0, "locked": 0,
                   "occupied": 0, "offline": 0}
     rows = []
     for st in hub.store.list_stations():
@@ -2286,8 +2286,6 @@ def _home(handler, hub):
             ws_summary["occupied"] += 1
             if sess.get("state") == "STALE":
                 ws_summary["stale"] += 1
-            elif sess.get("state") == "UNVERIFIED":
-                ws_summary["unbound"] += 1
             elif sess.get("state") == "OFFLINE":
                 ws_summary["offline"] += 1
         if pending:
@@ -2502,6 +2500,10 @@ def _ws_out(hub, row, now=None, station=None):
     if station is None:
         station = hub.store.get_station(station_id) or {}
     state = row.get("state") or "CLOSED"
+    # 采集端绑定码入口已下线：没有 agent 绑定的会话也按正常占用处理，
+    # 历史 UNVERIFIED 行统一按 ACTIVE 输出（离线/残留状态照旧）。
+    if state == "UNVERIFIED":
+        state = "ACTIVE"
     agent_bound = bool(row.get("agent_device_id"))
     agent_online = bool(row.get("agent_online"))
     if agent_bound:
@@ -2585,7 +2587,7 @@ def _ws_attach_from_exec(hub, station_id, person_id, device="", now=None):
             return {"conflict": True, "session": _ws_out(hub, sess, now, station)}
         state = None
         if sess.get("state") == "OFFLINE":
-            state = "ACTIVE" if sess.get("agent_device_id") else "UNVERIFIED"
+            state = "ACTIVE"
         store.touch_ws_exec_heartbeat(int(sess["id"]), now, state=state,
                                       clear_offline=bool(state))
         fresh = store.get_workstation_session(int(sess["id"]))
@@ -2601,7 +2603,7 @@ def _ws_attach_from_exec(hub, station_id, person_id, device="", now=None):
     try:
         sid = store.create_workstation_session(
             int(station_id), station.get("name") or "", int(person_id),
-            person.get("name") or "", device, "UNVERIFIED", now)
+            person.get("name") or "", device, "ACTIVE", now)
     except sqlite3.IntegrityError:
         return None
     fresh = store.get_workstation_session(sid)
@@ -2653,7 +2655,7 @@ def _ws_login(handler, hub):
             store.update_workstation_session(int(sess["id"]), {
                 "exec_device_id": device,
                 "exec_heartbeat_at": now,
-                "state": "ACTIVE" if sess.get("agent_device_id") else "UNVERIFIED",
+                "state": "ACTIVE",
                 "offline_since": 0})
             store.add_ws_event(int(sess["id"]), station_id, "设备切换", pid,
                                device, now)
@@ -2689,7 +2691,7 @@ def _ws_login(handler, hub):
         sid = store.create_workstation_session(
             station_id, station.get("name") or "", pid,
             person.get("name") or principal.get("name") or "", device,
-            "UNVERIFIED", now)
+            "ACTIVE", now)
     except sqlite3.IntegrityError:
         raise ApiError(409, "40906", "你已经在其他工位使用中，请先结束那边的使用")
     fresh = store.get_workstation_session(sid)
@@ -2710,7 +2712,7 @@ def _ws_heartbeat(handler, hub):
         raise ApiError(403, "40301", "不能给别人的会话发心跳")
     state = None
     if sess.get("state") == "OFFLINE":
-        state = "ACTIVE" if sess.get("agent_device_id") else "UNVERIFIED"
+        state = "ACTIVE"
     task = body.get("task_running")
     hub.store.touch_ws_exec_heartbeat(
         session_id, now, task_running=task, state=state,
@@ -2721,7 +2723,7 @@ def _ws_heartbeat(handler, hub):
     handler._json({"ok": True, "server_time": now,
                    "state": fresh.get("state"),
                    "agent_bound": bool(fresh.get("agent_device_id")),
-                   "notice": "" if fresh.get("agent_device_id") else "40902",
+                   "notice": "",
                    "session": _ws_out(hub, fresh, now)})
 
 
@@ -3014,7 +3016,7 @@ def _ws_handover(handler, hub, request_id, action):
     person = hub.store.get_person(to_user) or {}
     new_id = hub.store.create_workstation_session(
         int(req["station_id"]), station.get("name") or "", to_user,
-        person.get("name") or "", "", "UNVERIFIED", now)
+        person.get("name") or "", "", "ACTIVE", now)
     hub.store.update_handover_request(
         request_id, {"status": "ACCEPTED", "responded_at": now,
                      "result_session_id": new_id})
@@ -3066,7 +3068,7 @@ def _ws_takeover_after_timeout(handler, hub, station_id):
     person = hub.store.get_person(pid) or {}
     new_id = hub.store.create_workstation_session(
         station_id, station.get("name") or "", pid,
-        person.get("name") or principal.get("name") or "", "", "UNVERIFIED", now)
+        person.get("name") or principal.get("name") or "", "", "ACTIVE", now)
     hub.store.update_handover_request(
         int(req["id"]), {"status": "EXPIRED", "responded_at": now,
                          "result_session_id": new_id})
@@ -3137,7 +3139,7 @@ def _ws_admin_takeover(handler, hub, station_id):
         raise ApiError(409, "40904", "会话已经结束，请刷新")
     new_id = hub.store.create_workstation_session(
         station_id, station.get("name") or "", to_user,
-        person.get("name") or "", "", "UNVERIFIED", now)
+        person.get("name") or "", "", "ACTIVE", now)
     hub.store.clear_pending_handovers(station_id, "AUTO_CLEARED")
     _ws_notify(hub, "EXEC", str(sess.get("user_id") or 0), "SESSION_CLOSED",
                "工位已被接管",
@@ -3185,11 +3187,11 @@ def _ws_candidates(hub):
 
 
 def _ws_board(handler, hub):
-    """看板数据：六状态 + 待处理摘要 + 接管人选（已被占用的标灰）。"""
+    """看板数据：会话状态 + 待处理摘要 + 接管人选（已被占用的标灰）。"""
     now = time.time()
     open_map = hub.store.open_sessions_by_station()
     rows = []
-    summary = {"pending_requests": 0, "stale": 0, "unbound": 0, "locked": 0,
+    summary = {"pending_requests": 0, "stale": 0, "locked": 0,
                "occupied": 0, "offline": 0}
     for station in hub.store.list_stations():
         sid = int(station["id"])
@@ -3215,8 +3217,6 @@ def _ws_board(handler, hub):
             summary["occupied"] += 1
             if sess.get("state") == "STALE":
                 summary["stale"] += 1
-            elif sess.get("state") == "UNVERIFIED":
-                summary["unbound"] += 1
             elif sess.get("state") == "OFFLINE":
                 summary["offline"] += 1
         if pending:
@@ -4003,8 +4003,8 @@ def _ensure_run_session(hub, person, station, device="", app_identified=False):
     旧 App 换工位只是改本地配置，开跑照样能发到新工位；这里补上服务端闸门，
     避免数据记到别人（或空档）工位名下。已经占到别的工位的一律 40906。
 
-    只有带工位身份头的执行端请求才顺手补一条 UNVERIFIED 会话；管理脚本 /
-    自测这类不带身份头的调用保持原样，不凭空制造占用，否则同一工位连续换人
+    只有带工位身份头的执行端请求才顺手补一条会话；管理脚本
+    / 自测这类不带身份头的调用保持原样，不凭空制造占用，否则同一工位连续换人
     跑会被自己刚建的会话挡住。
     """
     sid = int(station["id"])
@@ -4030,7 +4030,7 @@ def _ensure_run_session(hub, person, station, device="", app_identified=False):
     try:
         new_id = hub.store.create_workstation_session(
             sid, station.get("name") or "", pid, person.get("name") or "",
-            device, "UNVERIFIED")
+            device, "ACTIVE")
     except sqlite3.IntegrityError:
         other = hub.store.open_workstation_session_for_user(pid)
         if other and int(other.get("station_id") or 0) != sid:

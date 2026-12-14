@@ -32,7 +32,7 @@
     versionDiff: null, importDigest: "",
     conn: null, connOpen: "",
     home: null, homeFilter: "", homeStation: null, wsFilter: "",
-    wsAction: null, wsSid: 0, wsCode: null,
+    wsAction: null, wsSid: 0,
     onlineDevices: [], rebind: null, rename: null,
     historyResults: [], logCaseId: 0,
     resultPage: 1, resultPageSize: 50, resultTotal: 0,
@@ -2710,8 +2710,8 @@
     return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
   }
 
-  // 工位会话六状态 -> 方块配色。没有会话时沿用原来的运行状态配色。
-  const WS_TILE_CLASS = { ACTIVE: 'active', UNVERIFIED: 'unverified',
+  // 工位会话状态 -> 方块配色。没有会话时沿用原来的运行状态配色。
+  const WS_TILE_CLASS = { ACTIVE: 'active', UNVERIFIED: 'active',
     OFFLINE: 'ws-offline', STALE: 'stale', CLOSED: 'idle' };
 
   function wsTileClass(row) {
@@ -2735,8 +2735,6 @@
       flags = '心跳中断 · 宽限剩余 ' + clockText(s.grace_left);
     } else if (s.state === 'STALE') {
       flags = '未正常结束 / 待回收';
-    } else if (s.state === 'UNVERIFIED') {
-      flags = '采集端未绑定';
     } else if (s.agent_bound && !s.agent_online) {
       flags = '采集端掉线，工位仍归 ' + (s.user_name || '使用者');
     }
@@ -2746,9 +2744,10 @@
       '<span class="ws-tag">' + esc(s.code || '') + '</span></div>' +
       '<div class="tile-session-meta"><span>已用 ' + used + '</span>' +
       (s.task_running ? '<span>有任务在跑</span>' : '') +
-      '<span>' + (s.agent_bound
-        ? (s.agent_online ? '采集端在线' : '采集端掉线') : '采集端未绑定') +
-      '</span></div>' +
+      (s.agent_bound
+        ? '<span>' + (s.agent_online ? '采集端在线' : '采集端掉线') + '</span>'
+        : '') +
+      '</div>' +
       (flags ? '<div class="tile-session-flags' +
         (s.state === 'ACTIVE' ? ' ok' : '') + '">' + esc(flags) + '</div>' : '') +
       '</div>';
@@ -2805,8 +2804,7 @@
          row.recorder_name].filter(Boolean).join(' · ')
       : '这台工位还没有登记录制手机';
     const stateLabel = session
-      ? (session.state_text || '') +
-        (session.state === 'UNVERIFIED' ? ' · 未绑采集端' : '')
+      ? (session.state_text || '')
       : (row.locked ? '维修锁定' : '空闲');
     return '<button class="tile ' + esc(cls) + '" data-station="' + row.station_id + '">' +
       '<div class="tile-head"><span class="tile-name">' + esc(row.name || '未命名工位') + '</span>' +
@@ -2849,10 +2847,10 @@
         unit: '条', sub: '单列，不计失败 →' });
     }
     const ws = data.workstation || {};
-    const wsPending = (ws.pending_requests || 0) + (ws.stale || 0) + (ws.unbound || 0);
+    const wsPending = (ws.pending_requests || 0) + (ws.stale || 0);
     cards.push({ key: 'ws_pending', label: '工位待处理', value: wsPending,
       unit: '条', sub: (ws.pending_requests || 0) + ' 条申请 · ' +
-        (ws.stale || 0) + ' 个异常 · ' + (ws.unbound || 0) + ' 个待补绑' });
+        (ws.stale || 0) + ' 个异常' });
     $('home-ledger').innerHTML = cards.map((c) =>
       '<button class="ledger-card ' + c.key +
       (c.key === 'ws_pending' ? (state.wsFilter === 'pending' ? ' on' : '')
@@ -2887,10 +2885,10 @@
 
     const r = data.rules || {};
     $('home-legend').innerHTML =
-      '<span class="rule"><b>工位会话：</b>绿 = 占用中（执行端在线、采集端已绑定）；' +
-      '黄 = 临占（采集端未绑定）；橙 = 离线占用（执行端心跳中断 60 秒，宽限 10 分钟）；' +
-      '紫 = 异常残留（超宽限未结束，可回收）；灰蓝 = 维修锁定。左上角红点数字 = 待处理申请 + ' +
-      '异常工位 + 待补绑。</span>' +
+      '<span class="rule"><b>工位会话：</b>绿 = 占用中；' +
+      '橙 = 离线占用（执行端心跳中断 60 秒，宽限 10 分钟）；' +
+      '紫 = 异常残留（超宽限未结束，可回收）；灰蓝 = 维修锁定。左上角红点数字 = ' +
+      '待处理申请 + 异常工位。</span>' +
       '<span class="rule"><b>方块颜色：</b>灰 = 空闲（没有会话占用，采集端是否在线看下面的灯）；' +
       '蓝 = 正在跑；橙 = 在录但没在采集，或会话离线占用；' +
       '红 = 采集端掉线，或最近一次跑成异常。</span>' +
@@ -2907,10 +2905,9 @@
   function wsFilterMatch(row, filter) {
     const s = row.session;
     if (filter === 'pending') {
-      return !!row.request || (s && (s.state === 'UNVERIFIED' || s.state === 'STALE'));
+      return !!row.request || (s && s.state === 'STALE');
     }
     if (filter === 'occupied') return !!s;
-    if (filter === 'unbound') return !!s && s.state === 'UNVERIFIED';
     if (filter === 'offline') return !!s && s.state === 'OFFLINE';
     if (filter === 'stale') return !!s && s.state === 'STALE';
     if (filter === 'locked') return !!row.locked;
@@ -2928,7 +2925,7 @@
     return ((state.home || {}).stations || []).find((s) => s.station_id === sid) || null;
   }
 
-  // 抽屉里的「使用会话」：六状态、宽限、交接申请，以及按角色给出的操作入口。
+  // 抽屉里的「使用会话」：会话状态、宽限、交接申请，以及按角色给出的操作入口。
   // 强制类操作前端只是入口，服务端仍按管理员权限再校验一次。
   function wsSectionHtml(row, data) {
     const s = row.session;
@@ -2949,12 +2946,14 @@
       inner = '<div class="drawer-row"><span>使用者</span><span>' +
         esc(s.user_name || '未知使用者（历史数据）') + ' · ' + esc(s.code) + '</span></div>' +
         '<div class="drawer-row"><span>状态</span><span>' + esc(s.state_text || '') +
-        (s.agent_bound ? ' · 采集端已绑定' : ' · 采集端未绑定') + '</span></div>' +
+        '</span></div>' +
         '<div class="drawer-row"><span>已用</span><span>' + used + '（' +
         fmtTime(s.started_at) + ' 开始）</span></div>' +
-        '<div class="drawer-row"><span>采集端</span><span>' +
-        (s.agent_bound ? esc(s.agent_device_id) + (s.agent_online ? ' · 在线' : ' · 掉线')
-          : '未绑定') + '</span></div>' +
+        (s.agent_bound
+          ? '<div class="drawer-row"><span>采集端</span><span>' +
+            esc(s.agent_device_id) + (s.agent_online ? ' · 在线' : ' · 掉线') +
+            '</span></div>'
+          : '') +
         '<div class="drawer-row"><span>任务</span><span>' +
         (s.task_running ? '有任务在跑' : '没有在跑的任务') + '</span></div>' +
         (s.state === 'OFFLINE'
@@ -2964,7 +2963,6 @@
           ? '<div class="drawer-row"><span>处理</span><span>未正常结束 / 待回收</span></div>'
           : '');
       if (s.user_id === myId && s.state !== 'STALE') {
-        actions += btn('bind-code', '生成采集端绑定码');
         actions += btn('logout', '结束我的会话');
       } else if (s.user_id === myId && s.state === 'STALE') {
         actions += btn('reclaim', '结束它并占用', 'primary');
@@ -2993,11 +2991,6 @@
       }
       actions += btn(row.locked ? 'unlock' : 'lock',
                      row.locked ? '解除维修' : '设为维修');
-    }
-    const code = state.wsCode && s && state.wsCode.sid === s.id ? state.wsCode : null;
-    if (code) {
-      inner += '<div class="ws-code">绑定码 <b>' + esc(code.code) + '</b><br>' +
-        '在采集端输入这个码，一码一次，' + fmtTime(code.expires_at) + ' 前有效。</div>';
     }
     return '<div class="drawer-sec"><h3>使用会话</h3>' + inner +
       (actions ? '<div class="drawer-actions">' + actions + '</div>' : '') + '</div>';
@@ -3107,19 +3100,10 @@
     const s = row.session || {};
     const req = row.request || {};
     try {
-      if (act === 'bind-code') {
-        const data = await api('/api/test/workstation/bind-code',
-                               { method: 'POST', body: '{}' });
-        state.wsCode = { sid: s.id, code: data.code, expires_at: data.expires_at };
-        toast('绑定码 ' + data.code + '，10 分钟内有效');
-        openStationDrawer(sid, true);
-        return;
-      }
       if (act === 'logout') {
         if (!confirm('结束这次工位使用？结束后工位变为空闲，需要重新登录才能再用。')) return;
         await api('/api/test/workstation/logout',
                   { method: 'POST', body: JSON.stringify({ session_id: s.id }) });
-        state.wsCode = null;
         toast('已结束本次使用');
         await loadHome();
         return;

@@ -829,6 +829,11 @@ class Store:
                     "closed_at=?, close_reason='abnormal', operator_note='数据迁移', "
                     "updated_at=? WHERE id=?", (now, now, int(row["id"])))
         self.db.executescript(WORKSTATION_UNIQUE_INDEXES)
+        # 绑定码入口已下线：没有采集端绑定的会话不再算「临占」，统一按
+        # 正常占用处理；离线 / 异常残留状态不受影响。
+        self.db.execute(
+            "UPDATE workstation_sessions SET state='ACTIVE' "
+            "WHERE state='UNVERIFIED' AND open_flag=1")
 
     # ---- global meta / skip cutoff (scheme B) ------------------------------
     def meta_get(self, key, default=None):
@@ -2635,7 +2640,7 @@ class Store:
 
     def create_workstation_session(self, station_id, station_name, user_id,
                                    user_name, exec_device_id="",
-                                   state="UNVERIFIED", now=None):
+                                   state="ACTIVE", now=None):
         now = time.time() if now is None else float(now)
         with self.lock:
             cur = self.db.execute(
@@ -2768,8 +2773,7 @@ class Store:
         sess = self.get_workstation_session(session_id)
         if not sess or not sess.get("open_flag"):
             return False
-        state = "UNVERIFIED" if sess.get("state") == "ACTIVE" \
-            else sess.get("state")
+        state = sess.get("state") or ""
         with self.lock:
             self.db.execute(
                 "UPDATE workstation_sessions SET agent_device_id='', agent_online=0, "

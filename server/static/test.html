@@ -286,14 +286,12 @@
   .tile.running { border-top-color: #2563eb; background: #f5f9ff; }
   .tile.recording { border-top-color: #ea580c; background: #fff8f1; }
   .tile.offline, .tile.error { border-top-color: #dc2626; background: #fff7f7; }
-  /* 工位会话六状态（V1）：占用中 / 临占（未绑采集端）/ 离线 / 残留 / 维修 */
+  /* 工位会话状态：占用中 / 离线 / 残留 / 维修 */
   .tile.ws-offline { border-top-color: #ea580c; background: #fff7ed; }
   .tile.ws-offline .tile-state { background: #ffedd5; color: #c2410c; }
   .tile.active { border-top-color: #15803d; background: #f4fcf7; }
-  .tile.unverified { border-top-color: #d97706; background: #fffaf0; }
   .tile.stale { border-top-color: #7c3aed; background: #f8f5ff; }
   .tile.locked { border-top-color: #64748b; background: #f1f5f9; }
-  .tile.unverified .tile-state { background: #fef3c7; color: #b45309; }
   .tile.active .tile-state { background: #dcfce7; color: #15803d; }
   .tile.stale .tile-state { background: #ede9fe; color: #6d28d9; }
   .tile.locked .tile-state { background: #e2e8f0; color: #475569; }
@@ -316,10 +314,6 @@
   .ws-confirm span { display: flex; align-items: center; gap: 7px; color: #334155;
     font-size: 12.5px; }
   .ws-confirm input { width: auto; }
-  .ws-code { margin-top: 8px; padding: 10px 12px; border-radius: 9px;
-    background: #eff6ff; border: 1px solid #bfdbfe; color: #1d4ed8;
-    font-size: 13px; line-height: 1.6; }
-  .ws-code b { font-size: 22px; letter-spacing: 3px; font-variant-numeric: tabular-nums; }
   .drawer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
   .drawer-row .ws-warn { color: #b91c1c; }
   .tile-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
@@ -518,7 +512,6 @@
         <select id="home-ws-filter" class="map-filter" title="按工位会话状态筛选">
           <option value="">全部会话状态</option>
           <option value="occupied">占用中</option>
-          <option value="unbound">采集端未绑定</option>
           <option value="offline">离线占用</option>
           <option value="stale">异常残留</option>
           <option value="locked">维修锁定</option>
@@ -1490,6 +1483,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/test.js?v=20261214-05"></script>
+<script src="/test.js?v=20261214-06"></script>
 </body>
 </html>
