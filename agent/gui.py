@@ -75,6 +75,20 @@ STAT_COLOR = {
     "mock": "#854F0B", "sys": "#2C2C2A",
     "errlog": "#B3261E", "upd": "#633806",
 }
+# 表单口径（与看板表单对齐）：标签列 86px、输入框高 28px、按钮高 30px。
+FORM_LABEL_W = 86
+BIND_CODE_LEN = 6
+# 绑定码弹窗：输入框 190×50、字号 20、宽度固定 380px。
+CODE_BOX_W, CODE_BOX_H = 190, 50
+
+
+def mid_ellipsis(text, limit=18):
+    """中间省略：agent_id 这类前后都有信息的长串，只留头尾。"""
+    text = str(text or "-")
+    if len(text) <= limit:
+        return text
+    keep = max(2, (limit - 1) // 2)
+    return text[:keep] + "…" + text[-keep:]
 
 
 # ---------------------------------------------------------------- config ----
@@ -260,10 +274,15 @@ class ExecutorApp:
         self.labels = {}
         self.secure = False       # wss:// + https:// when the operator pasted one
         self._closing = False
+        self._bind_win = None
+        self._bind_ent = None
+        self._tip = None
+        self._wrap_hints = []
+        self.var_bind_code = tk.StringVar()
 
         root.title("PerfBox 执行端 · Android 性能采集")
-        root.geometry("860x780")
-        root.minsize(780, 680)
+        root.geometry("900x820")
+        root.minsize(820, 700)
 
         style = ttk.Style()
         for theme in ("vista", "winnative", "clam"):
@@ -277,21 +296,33 @@ class ExecutorApp:
         style.configure("Key.TLabel", foreground="#6B7280",
                         font=("Microsoft YaHei UI", 9))
         style.configure("Val.TLabel", font=("Microsoft YaHei UI", 10))
+        # 输入框/按钮统一同一套 style：ttk 的高度由字体 + 内边距决定，
+        # padding 取 (6,5)/(10,6)，Windows 9pt 下正好 28px / 30px。
+        style.configure("Form.TEntry", padding=(6, 5))
+        style.configure("Code.TEntry", padding=(4, 8), font=("Consolas", 20))
+        style.configure("Form.TButton", padding=(10, 6))
+        style.configure("Primary.TButton", padding=(12, 6),
+                        font=("Microsoft YaHei UI", 10))
+        style.map("Primary.TButton",
+                  foreground=[("disabled", "#9AA0A6")])
 
         self._build()
         self._load_into_form()
-        # 布局自然需要的高度通常在 1000 像素以上。窗口如果固定 780，差额会全部
+        # 布局自然需要的高度通常在 1000 像素以上。窗口如果固定 820，差额会全部
         # 从「采集日志」那一行扣掉，日志框被压成 1 像素高，报错等于看不见。
-        # 这里按内容增高，同时用屏幕可用高度封顶并摆回屏幕内，避免窗口下沿跑到
-        # 屏幕外面（那样日志又看不见了）。
+        # 宽度按内容取 max(860, 需要值)，高度按内容增高，再用屏幕可用空间封顶，
+        # 并摆回屏幕内，避免窗口下沿跑到屏幕外面（那样日志又看不见了）。
         root.update_idletasks()
         need = root.winfo_reqheight()
+        needw = root.winfo_reqwidth()
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        width = min(860, max(780, sw - 40))
-        height = min(need, max(640, sh - 120))
+        width = max(860, needw)
+        if sw > 0:
+            width = min(width, max(640, sw - 40))
+        height = min(need, max(700, sh - 120))
         root.geometry("%dx%d+%d+%d" % (
             width, height, max(0, (sw - width) // 2), max(0, (sh - height) // 4)))
-        root.minsize(width, min(height, 680))
+        root.minsize(820, 700)
         if self.cfg.get("needs_pair"):
             self._set_state("stopped", "等待登录",
                             "把管理员给的工位账号填到「工位账号」再点账号登录；本机 IP %s" % lan_ip())
@@ -305,6 +336,13 @@ class ExecutorApp:
         root.after(600, self._refresh_local)
 
     # ---- layout ---------------------------------------------------------
+    def _form_entry(self, parent, var, width=None, **kw):
+        from tkinter import ttk
+        ent = ttk.Entry(parent, textvariable=var, style="Form.TEntry", **kw)
+        if width is not None:
+            ent.configure(width=width)
+        return ent
+
     def _build(self):
         tk = self.tk
         from tkinter import ttk
@@ -319,7 +357,7 @@ class ExecutorApp:
         ttk.Label(head, text="Android 性能采集 · 数据回传到本机 Server 的看板",
                   style="Hint.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 0))
         self.lbl_ver = ttk.Label(head, text="版本 …", style="Hint.TLabel",
-                                 anchor="e", justify="right")
+                                 anchor="e", justify="right", wraplength=300)
         self.lbl_ver.grid(row=0, column=1, rowspan=2, sticky="ne")
 
         card = ttk.LabelFrame(root, text="运行状态", style="Card.TLabelframe")
@@ -331,96 +369,124 @@ class ExecutorApp:
         self.lbl_state = ttk.Label(card, text="未启动",
                                    font=("Microsoft YaHei UI", 14, "bold"))
         self.lbl_state.grid(row=0, column=1, sticky="w")
-        self.lbl_detail = ttk.Label(card, text="", style="Hint.TLabel")
+        self.lbl_detail = ttk.Label(card, text="", style="Hint.TLabel",
+                                    justify="left")
         self.lbl_detail.grid(row=1, column=1, sticky="w", pady=(2, 0))
+        card.bind("<Configure>", lambda e: self.lbl_detail.configure(
+            wraplength=max(240, e.width - 260)))
         btns = ttk.Frame(card)
         btns.grid(row=0, column=2, rowspan=2, sticky="e")
-        self.btn_start = tk.Button(btns, text="启动采集", width=12, relief="flat",
-                                   bg="#185FA5", fg="#FFFFFF", activebackground="#0C447C",
-                                   activeforeground="#FFFFFF", cursor="hand2",
-                                   font=("Microsoft YaHei UI", 10), command=self.start)
-        self.btn_start.pack(side="left", padx=(0, 8), ipady=4)
-        self.btn_stop = tk.Button(btns, text="停止", width=7, relief="flat",
-                                  bg="#F1EFE8", fg="#2C2C2A", activebackground="#D3D1C7",
-                                  cursor="hand2", font=("Microsoft YaHei UI", 10),
-                                  command=self.stop, state="disabled")
-        self.btn_stop.pack(side="left", ipady=4)
+        self.btn_start = ttk.Button(btns, text="启动采集", width=12,
+                                    style="Primary.TButton", command=self.start)
+        self.btn_start.pack(side="left", padx=(0, 8))
+        self.btn_stop = ttk.Button(btns, text="停止", width=7,
+                                   style="Form.TButton", command=self.stop,
+                                   state="disabled")
+        self.btn_stop.pack(side="left")
+
+        # 采集端绑定（V1）：状态一栏看，绑定码收进弹窗；采集端只认会话，
+        # 换人后数据自动归新会话，不需要在这里改配置。
+        bindf = ttk.LabelFrame(root, text="采集端绑定", style="Card.TLabelframe")
+        bindf.grid(row=2, column=0, sticky="ew", padx=14, pady=6)
+        bindf.columnconfigure(1, weight=1)
+        self.lbl_bind_state = ttk.Label(bindf, text="未绑定",
+                                        font=("Microsoft YaHei UI", 10, "bold"),
+                                        foreground="#B45309")
+        self.lbl_bind_state.grid(row=0, column=0, sticky="w")
+        self.lbl_bind_meta = ttk.Label(bindf, text="绑定人 - · 工位 - · 会话 -",
+                                       style="Val.TLabel")
+        self.lbl_bind_meta.grid(row=0, column=1, sticky="w", padx=(12, 8))
+        bindbtns = ttk.Frame(bindf)
+        bindbtns.grid(row=0, column=2, sticky="e")
+        ttk.Button(bindbtns, text="输入绑定码", style="Form.TButton",
+                   command=self.open_bind_dialog).pack(side="left", padx=(0, 8))
+        self.btn_unbind = ttk.Button(bindbtns, text="解绑", style="Form.TButton",
+                                     command=self.agent_unbind, state="disabled")
+        self.btn_unbind.pack(side="left")
+        self.lbl_bind_hint = ttk.Label(
+            bindf, text="绑定码在执行端「工位看板」生成，一码一次、10 分钟内有效；"
+                        "绑定后采集数据自动归到该会话。",
+            style="Hint.TLabel", justify="left")
+        self.lbl_bind_hint.grid(row=1, column=0, columnspan=3, sticky="w",
+                                pady=(6, 0))
+        bindf.bind("<Configure>", lambda e: self.lbl_bind_hint.configure(
+            wraplength=max(240, e.width - 28)))
 
         conf = ttk.LabelFrame(
             root, text="服务端配置（在 Server 那台电脑上双击 server\\start.bat）",
             style="Card.TLabelframe")
-        conf.grid(row=2, column=0, sticky="ew", padx=14, pady=6)
-        for col, weight in ((1, 1), (5, 0)):
-            conf.columnconfigure(col, weight=weight)
+        conf.grid(row=3, column=0, sticky="ew", padx=14, pady=6)
+        conf.columnconfigure(0, minsize=FORM_LABEL_W)
+        conf.columnconfigure(1, weight=1)
+
+        def hint(text, row, columnspan=6):
+            lbl = ttk.Label(conf, text=text, style="Hint.TLabel", justify="left")
+            lbl.grid(row=row, column=0, columnspan=columnspan, sticky="w",
+                     pady=(4, 10))
+            self._wrap_hints.append(lbl)
+            return lbl
+
+        def rewrap(event):
+            for lbl in self._wrap_hints:
+                lbl.configure(wraplength=max(240, event.width - 150))
+            self.lbl_test.configure(wraplength=max(240, event.width - 150))
 
         # 地址单字段：预置包已带地址；内网回落可填 IP[:端口] 或整段 ws:// 地址。
         # 端口/Token/配对码输入全部退场——设备身份只靠工位账号登录。
         ttk.Label(conf, text="服务器地址").grid(row=0, column=0, sticky="w")
         self.var_addr = tk.StringVar()
-        ttk.Entry(conf, textvariable=self.var_addr).grid(
+        self._form_entry(conf, self.var_addr).grid(
             row=0, column=1, columnspan=5, sticky="ew", padx=(8, 0))
-        ttk.Label(conf, text="预置包已带地址；内网可填 192.168.1.20[:端口] 或整段 ws://… 地址",
-                  style="Hint.TLabel").grid(row=1, column=0, columnspan=6,
-                                            sticky="w", pady=(4, 10))
+        hint("预置包已带地址；内网可填 192.168.1.20[:端口] 或整段 ws://… 地址", 1)
         # 登录换到的设备 token 藏在内部变量里；界面不再提供口令输入。
         self.var_token = tk.StringVar()
 
-        ttk.Label(conf, text="被测设备").grid(row=3, column=0, sticky="w")
+        ttk.Label(conf, text="被测设备").grid(row=2, column=0, sticky="w")
         self.var_device = tk.StringVar()
-        ttk.Entry(conf, textvariable=self.var_device).grid(
-            row=3, column=1, sticky="ew", padx=(8, 12))
-        ttk.Label(conf, text="留空 = 自动选 adb 第一台；WiFi 盒子填 192.168.20.91:5555",
-                  style="Hint.TLabel").grid(row=3, column=2, columnspan=4, sticky="w")
+        self._form_entry(conf, self.var_device).grid(
+            row=2, column=1, columnspan=5, sticky="ew", padx=(8, 0))
+        hint("留空 = 自动选 adb 第一台；WiFi 盒子填 192.168.20.91:5555", 3)
 
         # 工位账号：每工位一个、三端共用；同用途新登录踢掉旧设备。
-        ttk.Label(conf, text="工位账号").grid(row=2, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(conf, text="工位账号").grid(row=4, column=0, sticky="w",
+                                            pady=(6, 0))
         self.var_acct_user = tk.StringVar()
-        ttk.Entry(conf, textvariable=self.var_acct_user, width=14).grid(
-            row=2, column=1, sticky="ew", padx=(8, 12), pady=(10, 0))
+        self._form_entry(conf, self.var_acct_user, width=14).grid(
+            row=4, column=1, sticky="ew", padx=(8, 12), pady=(6, 0))
         self.var_acct_pass = tk.StringVar()
-        ttk.Entry(conf, textvariable=self.var_acct_pass, width=14, show="*").grid(
-            row=2, column=2, sticky="ew", padx=(8, 12), pady=(10, 0))
+        self._form_entry(conf, self.var_acct_pass, width=14, show="*").grid(
+            row=4, column=2, sticky="ew", padx=(8, 12), pady=(6, 0))
         self.btn_acct = ttk.Button(conf, text="账号登录", width=8,
+                                   style="Form.TButton",
                                    command=self.device_login)
-        self.btn_acct.grid(row=2, column=3, sticky="w", pady=(10, 0))
-        ttk.Label(conf, text="管理员建一次，三端共用；登录即换 token 并绑工位",
-                  style="Hint.TLabel").grid(row=2, column=4, columnspan=2,
-                                            sticky="w", pady=(10, 0))
-
-        # 采集端绑定码（V1）：执行端出 6 位码，采集端输码挂到当前使用会话。
-        ttk.Label(conf, text="绑定码").grid(row=5, column=0, sticky="w", pady=(8, 0))
-        self.var_bind_code = tk.StringVar()
-        ttk.Entry(conf, textvariable=self.var_bind_code, width=10).grid(
-            row=5, column=1, sticky="w", padx=(8, 12), pady=(8, 0))
-        ttk.Button(conf, text="绑定", width=6,
-                   command=self.agent_bind).grid(row=5, column=2, sticky="w",
-                                                 pady=(8, 0))
-        ttk.Button(conf, text="解绑", width=6,
-                   command=self.agent_unbind).grid(row=5, column=3, sticky="w",
-                                                   pady=(8, 0))
-        ttk.Label(conf, text="在执行端生成 6 位码；一码一次，10 分钟内有效",
-                  style="Hint.TLabel").grid(row=5, column=4, columnspan=2,
-                                            sticky="w", pady=(8, 0))
+        self.btn_acct.grid(row=4, column=3, sticky="w", pady=(6, 0))
+        w = ttk.Label(conf, text="管理员建一次，三端共用；登录即换 token 并绑工位",
+                      style="Hint.TLabel", justify="left")
+        w.grid(row=4, column=4, columnspan=2, sticky="w", pady=(6, 0))
+        self._wrap_hints.append(w)
 
         self.var_mock = tk.BooleanVar(value=False)
         ttk.Checkbutton(conf, text="模拟设备（无真机也能验证链路）",
                         variable=self.var_mock).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            row=5, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
         actions = ttk.Frame(conf)
-        actions.grid(row=4, column=2, columnspan=4, sticky="e", pady=(10, 0))
-        ttk.Button(actions, text="测试连接", width=10,
+        actions.grid(row=5, column=2, columnspan=4, sticky="e", pady=(12, 0))
+        ttk.Button(actions, text="测试连接", width=10, style="Form.TButton",
                    command=self.test_connection).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="保存配置", width=10,
+        ttk.Button(actions, text="保存配置", width=10, style="Form.TButton",
                    command=self.save_config).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="打开看板", width=10,
+        ttk.Button(actions, text="打开看板", width=10, style="Form.TButton",
                    command=self.open_dashboard).pack(side="left")
 
-        self.lbl_test = ttk.Label(conf, text="", style="Hint.TLabel")
-        self.lbl_test.grid(row=6, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        self.lbl_test = ttk.Label(conf, text="", style="Hint.TLabel",
+                                  justify="left")
+        self.lbl_test.grid(row=6, column=0, columnspan=6, sticky="w",
+                           pady=(8, 0))
+        conf.bind("<Configure>", rewrap)
 
         info = ttk.LabelFrame(root, text="实时信息", style="Card.TLabelframe")
-        info.grid(row=3, column=0, sticky="nsew", padx=14, pady=6)
+        info.grid(row=4, column=0, sticky="nsew", padx=14, pady=6)
         for col in (1, 3, 5):
             info.columnconfigure(col, weight=1)
         self.val_labels = {}
@@ -430,26 +496,35 @@ class ExecutorApp:
             r, c = divmod(idx, 3)
             ttk.Label(info, text=name, style="Key.TLabel").grid(
                 row=r * 2, column=c * 2, sticky="w", pady=(6 if r else 0, 0))
-            lbl = ttk.Label(info, text="-", style="Val.TLabel")
+            lbl = ttk.Label(info, text="-", style="Val.TLabel", anchor="w",
+                            font=("Microsoft YaHei UI", 10))
             lbl.grid(row=r * 2 + 1, column=c * 2, columnspan=2, sticky="w",
                      pady=(0, 6 if r == 0 else 0))
+            # 动态值不换行：超宽单行省略，悬停看全。
+            lbl.bind("<Configure>", lambda e, k=key: self._fit_value(k))
+            lbl.bind("<Enter>", lambda e, k=key: self._show_tip(k, e))
+            lbl.bind("<Leave>", lambda e: self._hide_tip())
             self.val_labels[key] = lbl
 
         # 本地数据不再自动滚动覆盖：越过预警线只提示，由操作员导出后手动删。
-        self.lbl_local = ttk.Label(info, text="本地数据：计算中…", style="Hint.TLabel")
+        self.lbl_local = ttk.Label(info, text="本地数据：计算中…", style="Hint.TLabel",
+                                   justify="left")
         self.lbl_local.grid(row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        ttk.Button(info, text="打开数据目录", width=13,
+        info.bind("<Configure>", lambda e: self.lbl_local.configure(
+            wraplength=max(240, e.width - 170)))
+        ttk.Button(info, text="打开数据目录", width=13, style="Form.TButton",
                    command=self.open_data_dir).grid(row=4, column=5, sticky="e",
                                                     pady=(8, 0))
 
         logf = ttk.LabelFrame(root, text="采集日志", style="Card.TLabelframe")
-        logf.grid(row=4, column=0, sticky="nsew", padx=14, pady=(6, 12))
-        root.rowconfigure(4, weight=1)
+        logf.grid(row=5, column=0, sticky="nsew", padx=14, pady=(6, 12))
+        root.rowconfigure(5, weight=1)
         logf.columnconfigure(0, weight=1)
         logf.rowconfigure(1, weight=1)
         bar = ttk.Frame(logf)
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        ttk.Button(bar, text="清空", width=6, command=self.clear_log).pack(side="left")
+        ttk.Button(bar, text="清空", width=6, style="Form.TButton",
+                   command=self.clear_log).pack(side="left")
         self.var_follow = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text="自动滚动", variable=self.var_follow).pack(
             side="left", padx=(10, 0))
@@ -465,7 +540,10 @@ class ExecutorApp:
         self.log.grid(row=0, column=0, sticky="nsew")
         ybar = ttk.Scrollbar(wrap, orient="vertical", command=self.log.yview)
         ybar.grid(row=0, column=1, sticky="ns")
-        self.log.configure(yscrollcommand=ybar.set)
+        # 日志不折行，横向内容靠这条滚动条看全，避免一行被截断后误判。
+        xbar = ttk.Scrollbar(wrap, orient="horizontal", command=self.log.xview)
+        xbar.grid(row=1, column=0, sticky="ew")
+        self.log.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
         for tag, color in STAT_COLOR.items():
             self.log.tag_configure(tag, foreground=color)
         self.log.tag_configure("err", foreground="#F09595")
@@ -473,12 +551,14 @@ class ExecutorApp:
         self.log.configure(state="disabled")
 
         foot = ttk.Frame(root, padding=(14, 0, 14, 10))
-        foot.grid(row=5, column=0, sticky="ew")
+        foot.grid(row=6, column=0, sticky="ew")
         foot.columnconfigure(0, weight=1)
+        agent_id = (os.environ.get("PERFBOX_AGENT_ID")
+                    or os.environ.get("COMPUTERNAME", "?"))
         self.lbl_foot = ttk.Label(
-            foot, text="本机 %s · agent_id %s · 配置 %s"
-            % (lan_ip(), os.environ.get("PERFBOX_AGENT_ID") or os.environ.get("COMPUTERNAME", "?"),
-               CONFIG_PATH.name), style="Hint.TLabel")
+            foot, text="本机 %s · agent %s · %s" % (
+                lan_ip(), mid_ellipsis(agent_id), CONFIG_PATH.name),
+            style="Hint.TLabel")
         self.lbl_foot.grid(row=0, column=0, sticky="w")
 
     # ---- form <-> config -------------------------------------------------
@@ -495,6 +575,8 @@ class ExecutorApp:
         # 否则一台早就离网的 Wi-Fi 盒子会一直顶在输入框里。
         self.var_device.set(self.cfg.get("device", ""))
         self.var_mock.set(bool(self.cfg.get("mock", False)))
+        # 绑定信息随配置落盘：重启 GUI 不用重新输码，解绑/换绑时再刷新。
+        self._set_bind_card(self.cfg.get("bind") or {})
 
     def current_url(self):
         """地址栏支持 IP / IP:端口 / 整段 ws:// 或 wss:// 地址。"""
@@ -605,17 +687,118 @@ class ExecutorApp:
                 or os.environ.get("COMPUTERNAME", "")
                 or socket.gethostname())
 
-    def _agent_post(self, path, payload, on_ok, busy_text):
+    def _set_bind_card(self, info=None):
+        """卡片一行：状态 + 已绑定人 + 工位 + 会话；没绑时解绑按钮置灰。"""
+        info = info or {}
+        user = str(info.get("user_name") or "")
+        station = str(info.get("station_name") or "")
+        code = str(info.get("session") or "")
+        bound = bool(user or station or code)
+        self.lbl_bind_state.configure(
+            text="已绑定" if bound else "未绑定",
+            foreground="#0F6E56" if bound else "#B45309")
+        self.lbl_bind_meta.configure(
+            text="绑定人 %s · 工位 %s · 会话 %s"
+                 % (user or "-", station or "-", code or "-"))
+        self.btn_unbind.configure(state="normal" if bound else "disabled")
+
+    def open_bind_dialog(self):
+        """380px 弹窗收绑定码：只收数字，Enter 提交、Esc 取消，不自动提交。"""
+        tk = self.tk
+        from tkinter import ttk
+        if self._bind_win is not None:
+            self._bind_win.deiconify()
+            self._bind_win.lift()
+            self._bind_ent.focus_set()
+            return
+        win = tk.Toplevel(self.root)
+        self._bind_win = win
+        win.title("采集端绑定")
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", self.close_bind_dialog)
+        body = ttk.Frame(win, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="输入 6 位绑定码",
+                  font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(body, text="在执行端「工位看板」生成，10 分钟内有效，一码一次",
+                  style="Hint.TLabel", justify="left",
+                  wraplength=340).pack(anchor="w", pady=(4, 12))
+        box = tk.Frame(body, width=CODE_BOX_W, height=CODE_BOX_H)
+        box.pack(anchor="center")
+        box.pack_propagate(False)
+        self.var_bind_code.set("")
+        self._bind_ent = ttk.Entry(box, textvariable=self.var_bind_code,
+                                   justify="center", font=("Consolas", 20),
+                                   style="Code.TEntry")
+        self._bind_ent.place(x=0, y=0, width=CODE_BOX_W, height=CODE_BOX_H)
+        vcmd = (win.register(self._bind_code_ok), "%P")
+        self._bind_ent.configure(validate="key", validatecommand=vcmd)
+        self.lbl_bind_err = ttk.Label(body, text="", foreground="#A32D2D",
+                                      justify="left", wraplength=340)
+        self.lbl_bind_err.pack(anchor="w", pady=(10, 0))
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=(10, 0))
+        ttk.Button(row, text="取消", style="Form.TButton",
+                   command=self.close_bind_dialog).pack(side="right")
+        ttk.Button(row, text="绑定", style="Form.TButton",
+                   command=self.submit_bind_code).pack(side="right", padx=(0, 8))
+        win.bind("<Return>", lambda _e: self.submit_bind_code())
+        win.bind("<Escape>", lambda _e: self.close_bind_dialog())
+        win.update_idletasks()
+        win.geometry("380x%d" % max(200, win.winfo_reqheight()))
+        self._bind_ent.focus_set()
+
+    def close_bind_dialog(self):
+        win, self._bind_win = self._bind_win, None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:  # noqa: BLE001 - 已关闭的窗口再 destroy 会报错
+                pass
+        self.var_bind_code.set("")
+
+    def _bind_code_ok(self, proposed):
+        """只允许 6 位数字：多余字符和字母直接拒绝，不做满 6 位自动提交。"""
+        return proposed == "" or (len(proposed) <= BIND_CODE_LEN
+                                  and proposed.isdigit())
+
+    def _bind_failed(self, message):
+        """失败不关弹窗，把服务端文案留在原地（41001/41002/40905/40401/42901）。"""
+        text = message or "绑定失败，请重试"
+        if self._bind_win is not None:
+            self.lbl_bind_err.configure(text=text)
+        else:
+            self._set_flash("绑定失败：%s" % text, ok=False)
+
+    def submit_bind_code(self):
+        self.agent_bind(on_error=self._bind_failed)
+
+    def _agent_post(self, path, payload, on_ok, busy_text, on_error=None):
         """用设备 token 调工位会话接口；失败只提示，不改本地配置。"""
         host, port, token, secure = self.current_url()
         if not token:
-            self._set_flash("请先用工位账号登录，再绑定采集端", ok=False)
+            message = "请先用工位账号登录，再绑定采集端"
+            if on_error is not None:
+                on_error(message)
+            else:
+                self._set_flash(message, ok=False)
             return
         if not host:
-            self._set_flash("请先填写服务端地址", ok=False)
+            message = "请先填写服务端地址"
+            if on_error is not None:
+                on_error(message)
+            else:
+                self._set_flash(message, ok=False)
             return
         origin = http_origin(host, port, secure)
         self._set_flash(busy_text)
+
+        def fail(message):
+            if on_error is not None:
+                on_error(message)
+            else:
+                self._set_flash("操作失败：%s" % message, ok=False)
 
         def work():
             try:
@@ -635,36 +818,48 @@ class ExecutorApp:
                     message = body.get("message") or body.get("error") or ""
                 except Exception:  # noqa: BLE001
                     message = "HTTP %d" % exc.code
-                self.root.after(0, lambda m=message: self._set_flash(
-                    "操作失败：%s" % m, ok=False))
+                self.root.after(0, lambda m=message: fail(m))
             except Exception as exc:  # noqa: BLE001
-                self.root.after(0, lambda m=str(exc): self._set_flash(
-                    "操作失败：%s" % m, ok=False))
+                self.root.after(0, lambda m=str(exc): fail(m))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def agent_bind(self):
+    def agent_bind(self, on_error=None):
         code = self.var_bind_code.get().strip()
-        if len(code) != 6 or not code.isdigit():
-            self._set_flash("请输入执行端给出的 6 位绑定码", ok=False)
+        if len(code) != BIND_CODE_LEN or not code.isdigit():
+            message = "请输入 6 位数字绑定码"
+            if on_error is not None:
+                on_error(message)
+            else:
+                self._set_flash(message, ok=False)
             return
 
         def done(data):
             sess = data.get("session") or {}
+            info = {"user_name": sess.get("user_name") or "",
+                    "station_name": sess.get("station_name") or "",
+                    "session": sess.get("code") or ""}
             self.var_bind_code.set("")
+            self.close_bind_dialog()
+            self.cfg["bind"] = info
+            self.save_config(silent=True)
+            self._set_bind_card(info)
             self._set_flash("已绑定 %s · 工位 %s · 会话 %s" % (
-                sess.get("user_name") or "-", sess.get("station_name") or "-",
-                sess.get("code") or "-"), ok=True)
+                info["user_name"] or "-", info["station_name"] or "-",
+                info["session"] or "-"), ok=True)
             self._log("[bind] 采集端已绑定 工位 %s 会话 %s" % (
-                sess.get("station_name") or "-", sess.get("code") or "-"))
+                info["station_name"] or "-", info["session"] or "-"))
 
         self._agent_post("/api/test/workstation/agent/bind",
                          {"code": code,
                           "agent_device_id": self._agent_device_id()},
-                         done, "绑定中…")
+                         done, "绑定中…", on_error=on_error)
 
     def agent_unbind(self):
         def done(_data):
+            self.cfg.pop("bind", None)
+            self.save_config(silent=True)
+            self._set_bind_card({})
             self._set_flash("已解绑，采集数据将不再上传", ok=True)
             self._log("[bind] 已解绑采集端")
 
@@ -790,10 +985,58 @@ class ExecutorApp:
             text=text, foreground="#0F6E56" if ok else ("#A32D2D" if ok is False
                                                         else "#6B7280"))
 
+    def _value_full(self, key):
+        val = self.info.get(key, "-")
+        return str(val) if val not in ("", None) else "-"
+
+    def _fit_value(self, key):
+        """动态值单行显示：超出列宽就省略，完整值放进悬停提示。"""
+        lbl = self.val_labels.get(key)
+        if lbl is None:
+            return
+        full = self._value_full(key)
+        text = full
+        try:
+            from tkinter import font as tkfont
+            font = tkfont.Font(font=lbl.cget("font") or "TkDefaultFont")
+            avail = max(40, lbl.winfo_width() - 2)
+            if font.measure(full) > avail:
+                while text and font.measure(text + "…") > avail:
+                    text = text[:-1]
+                text = (text + "…") if text else "…"
+        except Exception:  # noqa: BLE001 - 字体不可用时退回原文，不挡刷新
+            text = full
+        if lbl.cget("text") != text:
+            lbl.configure(text=text)
+
+    def _show_tip(self, key, event):
+        text = self._value_full(key)
+        if not text or text == "-":
+            return
+        self._hide_tip()
+        tip = self.tk.Toplevel(self.root)
+        tip.wm_overrideredirect(True)
+        try:
+            tip.attributes("-topmost", True)
+        except Exception:  # noqa: BLE001 - 个别平台没有该属性
+            pass
+        self.tk.Label(tip, text=text, background="#2C2C2A", foreground="#FFFFFF",
+                      font=("Microsoft YaHei UI", 9), justify="left",
+                      wraplength=520, padx=8, pady=4).pack()
+        tip.geometry("+%d+%d" % (event.x_root + 12, event.y_root + 16))
+        self._tip = tip
+
+    def _hide_tip(self):
+        tip, self._tip = self._tip, None
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _update_detail(self):
-        for key, lbl in self.val_labels.items():
-            val = self.info.get(key, "-")
-            lbl.configure(text=str(val) if val not in ("", None) else "-")
+        for key in self.val_labels:
+            self._fit_value(key)
         if self.state != "connected":
             return
         host, port, _token, _secure = self.current_url()
