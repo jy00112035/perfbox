@@ -1552,6 +1552,11 @@ def main():
     srv.hub.warn_video_bytes = max(0.0, args.warn_video_gb) * 1024 ** 3
     srv.hub.warn_log_bytes = max(0.0, args.warn_log_gb) * 1024 ** 3
     srv.hub.warn_free_bytes = max(0.0, args.warn_disk_free_gb) * 1024 ** 3
+    # 存储页要按实际参数显示清理状态，别再把「自动清理关闭」写死。
+    srv.hub.artifact_days = max(0.0, float(args.artifact_days))
+    srv.hub.artifact_gb = max(0.0, float(args.artifact_gb))
+    srv.hub.log_days = max(0.0, float(args.log_days))
+    srv.hub.log_gb = max(0.0, float(args.log_gb))
     ip = lan_ip()
     print("PerfBox server listening on %s:%d" % (args.host, args.port))
     # The banner is pasted into chats and tickets, so it shows <token> as a

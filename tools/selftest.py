@@ -3572,9 +3572,15 @@ def main():
         st_status, _, st_raw = api("GET", "/api/test/storage")
         st = json.loads(st_raw.decode("utf-8")) if st_status == 200 else {}
         keys = [i.get("key") for i in st.get("items", [])]
-        check("storage report is warning-only (auto_delete=false, 3 lines)",
-              st.get("auto_delete") is False and keys == ["videos", "logs", "disk_free"],
-              "keys=%s warn=%s" % (keys, st.get("warn")))
+        # 清理口径按启动参数返回（这里没传 --artifact-days，默认 30 天），
+        # 不再是写死的 auto_delete=false。
+        check("storage report mirrors real retention flags (auto_delete=true, 3 lines)",
+              st.get("auto_delete") is True
+              and (st.get("retention") or {}).get("videos", {}).get("days") == 30
+              and "保留 30 天" in (st.get("hint") or "")
+              and keys == ["videos", "logs", "disk_free"],
+              "keys=%s warn=%s auto=%s hint=%s" % (
+                  keys, st.get("warn"), st.get("auto_delete"), st.get("hint")))
 
         # --- 回归任务 station_id=0（BUG-000005 线上情况）必须下发给本人 ------
         # 放在所有 connections 用例之后：带 station_id 的 tasks 请求会记 app 心跳。

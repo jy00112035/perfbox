@@ -185,7 +185,8 @@
   }
 
   // ---- storage warning ----------------------------------------------------
-  // 服务端不再自动删除视频/日志；越过预警线只在这里提示「导出后手动删」。
+  // 清理口径由服务端按启动参数返回（--artifact-days / --artifact-gb 等），
+  // 越过预警线仍然只是提示导出，不会因为这条提示删文件。
   const fmtCap = (bytes) => {
     const b = bytes || 0;
     return b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB'
@@ -211,7 +212,9 @@
     const lines = hit.map((i) => i.key === 'disk_free'
       ? i.label + '：剩 ' + fmtCap(i.bytes) + '（预警线 ' + fmtCap(i.warn_bytes) + '）'
       : i.label + '：已占用 ' + fmtCap(i.bytes) + '（预警线 ' + fmtCap(i.warn_bytes) + '）· ' + i.action);
-    lines.push('自动清理已关闭：不会自动删除任何视频或日志，请先下载/导出，再在本机手动删除旧文件。');
+    lines.push(data.hint || (data.auto_delete
+      ? '自动清理已开启：超过保留期的视频/日志会按服务端参数自动删除。'
+      : '自动清理已关闭：不会自动删除任何视频或日志，请先下载/导出，再在本机手动删除旧文件。'));
     $('storage-body').innerHTML = lines
       .map((t) => '<div class="sa-line">' + esc(t) + '</div>').join('');
     box.hidden = false;

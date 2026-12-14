@@ -5423,11 +5423,22 @@ def _dir_bytes(root, pattern):
     return total
 
 
+def _retention_brief(label, days, gb):
+    """一条清理口径：天数、容量上限都来自启动参数，没开就是「不自动删除」。"""
+    parts = []
+    if days > 0:
+        parts.append("保留 %.0f 天" % days)
+    if gb > 0:
+        parts.append("总量上限 %.1f GB（超出按最旧优先删）" % gb)
+    return "%s：%s" % (label, "；".join(parts) if parts else "不自动删除")
+
+
 def storage_report(hub, now=None):
     """Read-only sizes plus the warning state; nothing here deletes a file.
 
-    The warning lines are the old automatic-deletion quotas: crossing them
-    only tells the operator to export and delete by hand.
+    The retention summary mirrors the real startup flags (--artifact-days /
+    --artifact-gb / --log-days / --log-gb) instead of a hardcoded "off".
+    Crossing a warning line still only tells the operator to export by hand.
     """
     videos = _dir_bytes(ARTIFACTS, "*.mp4")
     logs = _dir_bytes(LOG_DIR, "*.log.gz")
@@ -5444,6 +5455,22 @@ def storage_report(hub, now=None):
     video_warn = float(getattr(hub, "warn_video_bytes", 0) or 0)
     log_warn = float(getattr(hub, "warn_log_bytes", 0) or 0)
     free_warn = float(getattr(hub, "warn_free_bytes", 0) or 0)
+    video_days = float(getattr(hub, "artifact_days", 0) or 0)
+    video_gb = float(getattr(hub, "artifact_gb", 0) or 0)
+    log_days = float(getattr(hub, "log_days", 0) or 0)
+    log_gb = float(getattr(hub, "log_gb", 0) or 0)
+    retention = {
+        "videos": {"enabled": bool(video_days > 0 or video_gb > 0),
+                   "days": video_days, "gb": video_gb},
+        "logs": {"enabled": bool(log_days > 0 or log_gb > 0),
+                 "days": log_days, "gb": log_gb},
+    }
+    auto_delete = any(cfg["enabled"] for cfg in retention.values())
+    hint = ("自动清理已开启：" + "；".join([
+        _retention_brief("视频", video_days, video_gb),
+        _retention_brief("日志", log_days, log_gb)]) + "。"
+        if auto_delete else
+        "自动清理已关闭：不会自动删除任何视频或日志，请导出后手动删除。")
     items = [
         {"key": "videos", "label": "测试视频", "bytes": videos,
          "warn_bytes": video_warn, "warn": bool(video_warn and videos >= video_warn),
@@ -5464,8 +5491,9 @@ def storage_report(hub, now=None):
         "disk_total": disk_total,
         "paths": {"videos": str(ARTIFACTS), "logs": str(LOG_DIR),
                   "database": str(db_path)},
-        "auto_delete": False,
-        "hint": "自动清理已关闭：达到预警线不会删除任何文件，请导出后手动删除。",
+        "auto_delete": auto_delete,
+        "retention": retention,
+        "hint": hint,
     }
 
 
