@@ -172,12 +172,12 @@
 
 <header class="hero">
   <h1>PerfBox 缺陷管理流程设计</h1>
-  <p>把现在“三段脱节”的缺陷流程（提交审核 → 导出到客户系统 → 回来回归）收敛成 PerfBox 内可追溯的闭环。本文只做方案与原型，不改业务代码、不提交、不推送。</p>
+  <p>把现在“三段脱节”的缺陷流程（提交审核 → 导出到客户系统 → 回来回归）收敛成 PerfBox 内可追溯的闭环。<b>本期范围：审核 + 手动导出/回填 + 回归分配</b>；客户系统 API 只留扩展位。本文只做方案与原型，不改业务代码、不提交、不推送。</p>
   <div class="chips">
-    <span class="chip">版本 <b>v1.0 方案稿</b></span>
+    <span class="chip">版本 <b>v1.1 V1 手动闭环</b></span>
     <span class="chip">日期 <b>2026-12-15</b></span>
     <span class="chip">基线 <b>public-https</b></span>
-    <span class="chip">范围 <b>缺陷 / 回归 / 权限 / 对接</b></span>
+    <span class="chip">范围 <b>V1 手动闭环 / 权限 / 验收</b></span>
     <span class="chip">交付 <b>设计文档 + 页面原型</b></span>
   </div>
 </header>
@@ -194,10 +194,10 @@
     <li><a href="#s2">目标流程与状态机</a></li>
     <li><a href="#s3">数据模型（增量、兼容）</a></li>
     <li><a href="#s4">页面与操作（含原型）</a></li>
-    <li><a href="#s5">外部系统对接：手动 / API</a></li>
+    <li><a href="#s5">外部系统对接：本期手动闭环</a></li>
     <li><a href="#s6">权限矩阵</a></li>
     <li><a href="#s7">指标与边界</a></li>
-    <li><a href="#s8">分阶段落地 V1 / V2</a></li>
+    <li><a href="#s8">分阶段落地：V1 交付 / V2 扩展位</a></li>
     <li><a href="#s9">待确认问题</a></li>
     <li><a href="#sa">附录：接口 / 错误码 / 枚举 / 代码索引</a></li>
   </ol>
@@ -220,7 +220,7 @@
     </div>
     <div class="card">
       <h4>先做什么</h4>
-      <p>V1 只做“审核 + 手动导出/回填 + 回归分配”闭环，客户系统有 API 后再上 V2 自动推送/拉状态。</p>
+      <p>本期只做“审核 + 手动导出/回填 + 回归分配”闭环；客户系统 API 未定，V2 只留扩展位、不排期。</p>
     </div>
   </div>
   <div class="callout">
@@ -638,7 +638,7 @@ CREATE TABLE IF NOT EXISTS bug_reviews (
 );
 CREATE INDEX IF NOT EXISTS idx_bug_reviews_bug ON bug_reviews(bug_id, created_at);
 
--- ③ 送客户批次（一次导出/推送 = 一个批次）
+-- ③ 送客户批次（V1：一次导出 = 一个批次；V2 可复用为一次推送）
 CREATE TABLE IF NOT EXISTS bug_external_batches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_no TEXT NOT NULL DEFAULT '',  -- SND-20261215-01
@@ -667,7 +667,7 @@ CREATE TABLE IF NOT EXISTS bug_external_links (
     customer_id INTEGER DEFAULT 0,
     issue_no TEXT DEFAULT '',           -- 客户单号，可先空后补
     issue_url TEXT DEFAULT '',          -- 客户系统直达链接（V2 自动生成）
-    state TEXT NOT NULL DEFAULT 'pending', -- pending/sent/fixed/rejected/unfixable
+    state TEXT NOT NULL DEFAULT 'pending', -- pending/sent/fixed/rejected/superseded
     round_no INTEGER NOT NULL DEFAULT 1,
     sent_at REAL DEFAULT 0,
     customer_status TEXT DEFAULT '',    -- 客户系统原始状态文本
@@ -710,7 +710,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_push_idem
       <tr><td class="mono">review_state</td><td class="mono">''</td><td>最近一次审核结论（pending/approved/rejected），避免列表页每行子查询</td></tr>
       <tr><td class="mono">customer_id</td><td class="mono">0</td><td>主客户（多客户时取最近一次送出的客户），列表筛选用</td></tr>
       <tr><td class="mono">external_issue_no</td><td class="mono">''</td><td>主客户单号（冗余展示，详情以 links 为准）</td></tr>
-      <tr><td class="mono">external_status</td><td class="mono">''</td><td>客户结论：sent/fixed/rejected/unfixable</td></tr>
+      <tr><td class="mono">external_status</td><td class="mono">''</td><td>客户结论：sent/fixed/rejected</td></tr>
       <tr><td class="mono">reopened_count</td><td class="mono">0</td><td>重开次数，用于识别“反复复现”的缺陷</td></tr>
       <tr><td rowspan="3" class="mono">bug_events</td><td class="mono">stage</td><td class="mono">''</td><td>事件发生后所处阶段，时间线按阶段分组</td></tr>
       <tr><td class="mono">ref_type</td><td class="mono">''</td><td>review / batch / link / run / assignment</td></tr>
@@ -970,7 +970,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
         <span class="mock-input">状态：全部 ▾</span>
         <span class="mock-btn">查询</span>
         <span class="mock-btn primary">新建批次</span>
-        <span class="dim">提示：一个批次对应客户系统的一次导入/推送，不要重复导出同一条缺陷</span>
+        <span class="dim">提示：一个批次对应客户系统的一次导入（V1 手动），不要重复导出同一条缺陷</span>
       </div>
       <table>
         <thead><tr><th>批次号</th><th>客户</th><th>版本</th><th>条数</th><th>已回填</th><th>状态</th><th>导出人</th><th>导出时间</th><th>操作</th></tr></thead>
@@ -1106,6 +1106,53 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
     </tbody>
   </table>
 
+  <h3>4.5.1 回归任务规则（入口 / 关联 / 结论 / 关闭）</h3>
+  <table>
+    <thead><tr><th style="width:120px">环节</th><th>规则</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>从哪进入</td>
+        <td>三个入口：① 缺陷详情「回归」区「分配回归」；② 回归看板「待回归」列批量分配；③ 缺陷列表行操作「分配回归」。三处调同一个接口 <code>POST /api/test/bugs/{id}/regression</code>，行为一致。</td>
+      </tr>
+      <tr>
+        <td>前置条件</td>
+        <td>缺陷阶段必须是 <b>⑥ 待回归</b>（客户已修复）。为兼容现有用法，<code>fixing/⑨</code> 也允许分配，但页面必须提示“该缺陷尚未标记客户修复，确认客户已修复再分配”；其余阶段按钮置灰并说明原因。</td>
+      </tr>
+      <tr>
+        <td>关联用例与执行</td>
+        <td>回归任务写 <code>assignments(kind='regression', bug_id, case_id=bug.case_id, version_id=bug.version_id, round_no)</code>；缺陷没有原用例时 <code>case_id=0</code>，任务卡只显示缺陷信息（沿用现有约定）。执行时建 <code>runs(kind='regression', assignment_id)</code>，可看原用例步骤、原执行录像与日志；回归 run 不计入用例执行数、不影响用例“最新一次”。</td>
+      </tr>
+      <tr>
+        <td>分配给谁</td>
+        <td>默认回归人 = <b>缺陷提交人</b>（已拍板）；lead/admin 可改派给任何人（含自己）。工位默认取“缺陷来源 run 的工位 → 该人最近任务工位 → 0”，<code>due_at</code> 选填。同一缺陷同一时刻只允许一条进行中任务，改派把旧任务置为已取消并保留历史。</td>
+      </tr>
+      <tr>
+        <td>开始执行</td>
+        <td>执行端“开始回归”或服务端建 regression run 时，缺陷阶段 ⑥ → ⑦ 回归中；任务从“待回归”列进入“回归中”列。不建 run 的纯验证回归也允许（直接回写结论）。</td>
+      </tr>
+      <tr>
+        <td>回归通过</td>
+        <td>缺陷 ⑥/⑦ → <b>⑧ 已关闭</b>；任务 <code>finish_kind='done'</code>；时间线记 <code>regression:pass</code>（带执行记录 id）；关闭时间取回归结论时间。<b>这是唯一的自动关闭路径。</b></td>
+      </tr>
+      <tr>
+        <td>回归不通过</td>
+        <td>缺陷 ⑥/⑦ → <b>⑨ 回归不通过</b>（映射 state=fixing）；<b>原因必填</b>，写时间线与回归 run 备注；任务 <code>finish_kind='done'</code>，不自动挂子缺陷。下一步默认“重新送客户”（新建第 N+1 轮批次），也允许 lead 判“不修”作废。</td>
+      </tr>
+      <tr>
+        <td>回归失败后重开</td>
+        <td>重新送客户成功后 ⑨ → ④；客户再次修复后 ④ → ⑥，再分配新一轮回归（<code>round_no</code> 递增）。同一缺陷的历史回归按轮次保留，详情里可逐轮查看结论与执行记录。</td>
+      </tr>
+      <tr>
+        <td>取消 / 超时</td>
+        <td>取消任务：<code>finish_kind='cancelled'</code>，缺陷回 ⑥ 待回归，不产生回归结论。<code>due_at</code> 只用于看板标红与统计，<b>不阻断执行、不自动关闭</b>。</td>
+      </tr>
+      <tr>
+        <td>什么时候关闭</td>
+        <td>只有两种：① 回归结论 pass（自动）；② lead/admin「免回归关闭」并填原因（客户自测通过 / 不涉及复现路径 / 重复缺陷）。<b>“客户说修好了”不直接关闭</b>，必须先进入待回归。</td>
+      </tr>
+    </tbody>
+  </table>
+
   <h3>4.6 缺陷详情：加三块</h3>
   <table>
     <thead><tr><th>区块</th><th>内容</th><th>数据来源</th></tr></thead>
@@ -1169,135 +1216,315 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
 </section>
 
 <section id="s5">
-  <h2 class="sec"><span class="no">5</span>外部系统对接：手动 / API 两条路</h2>
-  <p class="lead">同一套数据模型支撑两种对接方式：V1 先用“导出文件 + 回填单号”，V2 有 API 后再切自动。切换时页面和阶段不变，只是“送出去”和“修好了”这两个动作从人点变成系统推。</p>
+  <h2 class="sec"><span class="no">5</span>外部系统对接：本期手动闭环</h2>
+  <p class="lead">客户系统是否有 API 未定，<b>本期只做手动对接</b>：导出固定 12 列模板 → 人工导入客户系统 → 回填客户单号与结论。V2 的 API 能力只在数据模型和路由命名上留扩展位，不排进本期。</p>
 
-  <h3>5.1 方案 A：手动导出 Excel / CSV + 回填客户单号（V1）</h3>
+  <h3>5.1 导出模板（V1 写死，12 列不变）<span class="tag t-violet">默认口径，可改</span></h3>
+  <p class="small">客户系统暂时不确定有没有 API，所以本期只保留手动闭环：<b>生成批次 → 下载固定模板 → 人工导入客户系统 → 回填单号与结论</b>。模板一旦发出就按列位置识别，<b>不追加、不调序、不改表头文字</b>；客户有自己模板时，由 lead 在导入前手工搬列，PerfBox 不为此加配置。</p>
   <h4>操作步骤</h4>
   <ol>
-    <li>lead 在「缺陷管理 → 待送客户」勾选缺陷（或点「生成送客户批次」）。</li>
-    <li>选客户 → 预览导出列（见下表）→ 生成批次 <code>SND-YYYYMMDD-NN</code>。</li>
-    <li>下载 Excel/CSV，人工导入客户系统（或发给客户对接人）。</li>
-    <li>客户系统生成单号后，lead 在「送客户批次 → 回填单号」粘贴两列或上传回填表格。</li>
-    <li>系统按 PerfBox 编号匹配、写入客户单号；若还没标记过“已送出”，这一步也会把阶段推进到 ④（已送客户）。</li>
-    <li>客户修好后，lead 批量「标记客户已修复」→ 阶段 ⑥（待回归）。</li>
+    <li>lead 在「缺陷管理 → 待送客户」勾选缺陷（或点「生成送客户批次」），支持跨页全选筛选结果。</li>
+    <li>选客户 → 预览 12 列内容（预览即最终导出内容）→ 生成批次 <code>SND-YYYYMMDD-NN</code>。</li>
+    <li>下载 Excel（或 CSV），人工导入客户系统 / 发给客户对接人。</li>
+    <li>回到批次点「标记已送出」；也可以跳过，等回填单号时自动视为已送出。</li>
+    <li>拿到客户单号后回填（单条或批量，见 5.3）。</li>
+    <li>客户修好后批量「标记客户已修复」→ 阶段 ⑥（待回归）。</li>
+    <li>回归不通过时新建下一轮批次，旧批次保留可查。</li>
   </ol>
 
-  <h4>导出字段映射（固定 12 列，顺序不可变）</h4>
+  <h4>12 列定义（列名、来源、格式、空值规则）</h4>
   <table>
-    <thead><tr><th style="width:36px">列</th><th>表头</th><th>来源</th><th>规则</th></tr></thead>
+    <thead><tr><th style="width:30px">列</th><th style="width:96px">表头（固定）</th><th>来源字段</th><th>格式</th><th>空值 / 缺省</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td>1</td><td>客户单号</td><td>—</td><td><b>留空</b>，由客户/回填填写；也允许导入前手工填</td></tr>
-      <tr><td>2</td><td>缺陷标题</td><td><code>bugs.title</code></td><td>原样</td></tr>
-      <tr><td>3</td><td>问题描述</td><td><code>bugs.description</code></td><td>含执行端模板正文与复现步骤；保留换行</td></tr>
-      <tr><td>4</td><td>严重程度</td><td><code>bugs.severity</code></td><td>按客户配置映射：致命/严重/一般/轻微/提示，默认同名</td></tr>
-      <tr><td>5</td><td>出现概率</td><td><code>probability + probability_detail</code></td><td>“必现”“偶现（10 次 3 次）”这种拼法</td></tr>
-      <tr><td>6</td><td>所属模块</td><td><code>module_snapshot</code></td><td>空则填“未分类”</td></tr>
-      <tr><td>7</td><td>项目版本</td><td><code>project_versions.name</code></td><td>批次选定版本优先，否则取缺陷快照</td></tr>
-      <tr><td>8</td><td>测试环境</td><td><code>bugs.environment</code></td><td>工位/设备/包名/版本</td></tr>
-      <tr><td>9</td><td>期望结果</td><td><code>cases.expected</code></td><td>关联用例时带；无用例留空</td></tr>
-      <tr><td>10</td><td>提交人</td><td><code>reporter_person_id</code></td><td>姓名</td></tr>
-      <tr><td>11</td><td>提交时间</td><td><code>created_at</code></td><td><code>YYYY-MM-DD HH:MM</code></td></tr>
-      <tr><td>12</td><td>PerfBox 编号</td><td><code>bugs.bug_no</code></td><td><b>匹配键，表头注明“内部编号，请勿修改”</b>；放最后一列，避免客户导入时被当主键</td></tr>
+      <tr>
+        <td>1</td><td>客户单号</td><td>—（不回填 <code>bug_external_links.issue_no</code>）</td>
+        <td>文本，建议 ≤64 字符，不设公式</td><td><b>固定空串</b>（导出时永远不填）</td>
+        <td>留给客户/回填使用；导出时即使已有旧单号也不写，避免客户误以为已建单</td>
+      </tr>
+      <tr>
+        <td>2</td><td>缺陷标题</td><td><code>bugs.title</code></td>
+        <td>单行文本，≤200 字；去首尾空格、换行替换为空格</td><td>空 → <code>（未填写标题）</code></td>
+        <td>标题必填，正常不会为空；占位只防御脏数据</td>
+      </tr>
+      <tr>
+        <td>3</td><td>问题描述</td><td><code>bugs.description</code></td>
+        <td>多行文本，≤8000 字，<b>保留原始换行</b></td><td>空 → <code>（未填写描述）</code></td>
+        <td>含执行端模板正文、复现步骤；不截断、不加前缀</td>
+      </tr>
+      <tr>
+        <td>4</td><td>严重程度</td><td><code>bugs.severity</code></td>
+        <td>中文枚举：致命 / 严重 / 一般 / 轻微 / 提示</td><td>空或未知 → <code>一般</code></td>
+        <td>与 PerfBox 一一对应；客户等级不同由 lead 导入前手工改，不自动映射</td>
+      </tr>
+      <tr>
+        <td>5</td><td>出现概率</td><td><code>bugs.probability</code> + <code>probability_detail</code></td>
+        <td>文字：必现 / 高概率 / 偶现 / 极低 / 仅遇到一次 / 未标注；有次数时写成 <code>偶现（10 次 3 次）</code></td><td>空 → <code>未标注</code></td>
+        <td>具体次数放在括号里，客户一眼能看懂</td>
+      </tr>
+      <tr>
+        <td>6</td><td>所属模块</td><td><code>bugs.module_snapshot</code></td>
+        <td>文本，形如 <code>首页 / 列表 / 下拉刷新</code></td><td>空 → <code>未分类</code></td>
+        <td>用例快照，用例改名后仍显示提交时模块</td>
+      </tr>
+      <tr>
+        <td>7</td><td>项目版本</td><td><code>project_versions.name</code></td>
+        <td>文本，如 <code>V2.3.1</code></td><td>空 → <code>未指定版本</code></td>
+        <td>批次选定版本优先；否则取缺陷提交时的版本快照</td>
+      </tr>
+      <tr>
+        <td>8</td><td>测试环境</td><td><code>bugs.environment</code></td>
+        <td>多行文本，≤500 字，保留换行</td><td>空 → <code>未填写环境</code></td>
+        <td>工位 / 设备 / 包名 / 版本，执行端提交时已自动拼好</td>
+      </tr>
+      <tr>
+        <td>9</td><td>期望结果</td><td><code>cases.expected</code>（关联用例时）</td>
+        <td>多行文本，≤2000 字</td><td><b>无用例或无期望 → 空串</b>（不写占位）</td>
+        <td>客户判断“是不是 bug”的关键；没有就留空，不臆造</td>
+      </tr>
+      <tr>
+        <td>10</td><td>提交人</td><td><code>persons.name</code>（<code>reporter_person_id</code>）</td>
+        <td>姓名文本</td><td>查不到 → <code>未知</code></td>
+        <td>方便客户侧对人对事，不是登录名</td>
+      </tr>
+      <tr>
+        <td>11</td><td>提交时间</td><td><code>bugs.created_at</code></td>
+        <td><b>文本</b> <code>YYYY-MM-DD HH:MM</code>（本地时区），不写成 Excel 日期序列</td><td>空 → 空串</td>
+        <td>写成文本避免客户 Excel 自动转格式</td>
+      </tr>
+      <tr>
+        <td>12</td><td>PerfBox 编号</td><td><code>bugs.bug_no</code></td>
+        <td>固定 <code>BUG-000000</code>（6 位补零）</td><td><b>不可为空</b>（为空的行拒绝进批次）</td>
+        <td><b>匹配键，表头加批注“内部编号，请勿修改”</b>；放最后，避免客户导入时被当主键</td>
+      </tr>
     </tbody>
   </table>
-  <p class="small muted">可选第 13 列「附件说明」：写“运行日志 + 录像已打包，见 PerfBox BUG-000130 打包下载”。真正的视频包（几百 MB）不进 Excel，也不建议走客户系统附件，按需人工传。</p>
-
-  <h4>导出实现</h4>
+  <h4>整表格式约定</h4>
   <ul>
-    <li>Excel 复用 <code>xlsxout.build_xlsx</code>（现有缺陷导出已在用），列宽固定、表头冻结不需要额外库。</li>
-    <li>CSV 用 UTF-8 with BOM，客户 Excel 直接双击不乱码。</li>
-    <li>文件名：<code>{客户短码}_缺陷清单_{批次号}.xlsx</code>，例 <code>CUSTA_缺陷清单_SND-20261215-01.xlsx</code>。</li>
+    <li>第 1 行表头，第 2 行起数据；<b>不合并单元格、不加筛选、不写公式</b>；sheet 名固定「缺陷清单」。</li>
+    <li>全部按文本写出；数字型客户单号（如 <code>20261215001</code>）不会被转成科学计数法。</li>
+    <li>冻结首行、列宽按现有导出预设；空值规则如上，不留 <code>None</code> / <code>null</code> 字样。</li>
+    <li>不做第 13 列。证据（日志/录像）通过缺陷详情「打包下载」单独提供，Excel 里不塞链接。</li>
   </ul>
 
-  <h4>回填规则（幂等与失败处理）</h4>
+  <h3>5.2 批次号、文件命名、重复导出与部分失败</h3>
   <table>
-    <thead><tr><th>规则</th><th>处理</th></tr></thead>
+    <thead><tr><th style="width:130px">项</th><th>规则</th></tr></thead>
     <tbody>
-      <tr><td>匹配键</td><td>PerfBox 编号（<code>BUG-000121</code>），大小写/空格自动规范化；也接受纯数字 id 作为兜底</td></tr>
-      <tr><td>幂等</td><td><code>UNIQUE(customer_id, issue_no)</code>：同一单号重复回填视为成功；同一单号绑到第二条缺陷 → 409 并列出冲突行</td></tr>
-      <tr><td>找不到编号</td><td>不中断整批，返回“成功 N / 未找到 M / 冲突 K”清单，可复制</td></tr>
-      <tr><td>单号格式</td><td>客户可配正则（如 <code>^CUS-\d{5}$</code>），不匹配的行标黄但不阻断</td></tr>
-      <tr><td>重复导出</td><td>同一批次重复导出覆盖同一文件，不产生新批次；要重新送就新建批次（轮次 +1）</td></tr>
-      <tr><td>回填后阶段</td><td>只回填单号不改客户结论时：③→④；若回填表同时带“客户状态”，按状态直接推进（已修复→⑥，拒绝→⑤）</td></tr>
-      <tr><td>无单号线下修复</td><td>允许“标记已修复（无单号）”，link 的 <code>issue_no=''</code>、<code>state='unfixable'</code> 不适用，用 note 说明</td></tr>
+      <tr>
+        <td>批次号</td>
+        <td><code>SND-YYYYMMDD-NN</code>，如 <code>SND-20261215-01</code>；<code>NN</code> 为当天两位序号，从 <code>01</code> 起、按创建顺序递增；<b>作废批次仍占号</b>，不复用；跨天重新从 01 开始；<code>batch_no</code> 建唯一索引，并发生成时重试取下一个号。</td>
+      </tr>
+      <tr>
+        <td>文件命名</td>
+        <td><code>{客户短码}_{版本}_{批次号}.xlsx</code>，例 <code>CUSTA_V2.3.1_SND-20261215-01.xlsx</code>。短码为空用 <code>CUST{id}</code>；版本为空省略该段；CSV 同前缀换 <code>.csv</code>；同一批次 Excel/CSV 是两个文件，内容一致。</td>
+      </tr>
+      <tr>
+        <td>重复导出</td>
+        <td>同一批次再点导出 → <b>覆盖同一文件</b>（服务端只更新 <code>exported_at</code> 与次数），<b>不新建批次、不重复计入送出</b>。已标记送出的批次再次导出 → 文件名追加 <code>_reprint</code>，仅打印用途，不改任何状态。</td>
+      </tr>
+      <tr>
+        <td>导出内容变了</td>
+        <td>批次生成后缺陷又被编辑：默认导出<b>当前最新内容</b>（导出时实时取），批次详情标注“内容已变更，建议重新确认”；不改批次成员。</td>
+      </tr>
+      <tr>
+        <td>部分行导入失败</td>
+        <td>客户系统只吃进去一部分：在批次详情勾选失败行 →「移出批次」；这些缺陷回到 ③ 待送客户，进入下一批次重送。已成功的行保持“已送出”。移出操作写时间线，不删历史。</td>
+      </tr>
+      <tr>
+        <td>客户已建单但没回填</td>
+        <td>不算失败：正常走 5.3 回填即可；批次里显示“未回填”并计入超期提醒。</td>
+      </tr>
+      <tr>
+        <td>批次作废</td>
+        <td>误导出时作废：状态 <code>cancelled</code>，批次内未回填的缺陷回到 ③；已回填/已修复的缺陷<b>不受影响</b>，避免误伤已推进的流程。</td>
+      </tr>
     </tbody>
   </table>
 
-  <h3>5.2 方案 B：有 API 时自动推送 / 拉状态（V2）</h3>
+  <h3>5.3 客户单号回填（单条 / 批量）</h3>
+  <p class="small">回填是 V1 里最容易出错的环节，规则一次说死：<b>只认 PerfBox 编号匹配，单号只做“同一客户内唯一”校验，不猜、不覆盖、不静默丢行</b>。三个入口都要能用：缺陷详情、批次详情行内、批量弹窗。</p>
   <table>
-    <thead><tr><th>能力</th><th>接口形态（按客户实际调整）</th><th>本期是否做</th></tr></thead>
+    <thead><tr><th style="width:150px">入口</th><th>操作</th><th>适用场景</th><th>落库与状态</th></tr></thead>
     <tbody>
-      <tr><td>推送缺陷</td><td><code>POST {base}/issues</code>，body 按 <code>field_map</code> 生成，返回 <code>{issue_no, issue_url}</code></td><td><b>V2 必做</b></td></tr>
-      <tr><td>查询单条</td><td><code>GET {base}/issues/{issue_no}</code>，返回状态与更新时间</td><td>V2 必做</td></tr>
-      <tr><td>增量拉取</td><td><code>GET {base}/issues?updated_since=...</code>，用于批量同步</td><td>V2 必做（有则用）</td></tr>
-      <tr><td>回写评论</td><td><code>POST {base}/issues/{issue_no}/comments</code></td><td>V2.2 可选（默认不做，见 §5.3）</td></tr>
-      <tr><td>上传附件</td><td><code>POST {base}/issues/{issue_no}/attachments</code></td><td>V2.2 可选（大文件，默认不做）</td></tr>
-      <tr><td>Webhook</td><td>客户主动回调 <code>POST /api/test/webhooks/bug-status</code>（HMAC 校验）</td><td>V2.2 可选；没有就用轮询</td></tr>
+      <tr>
+        <td>缺陷详情 → 客户信息 →「回填单号」</td>
+        <td>输入客户单号 → 保存；可同时选客户状态（修复中 / 已修复 / 拒绝）</td>
+        <td>只回来一两条，或客户在群里单独回</td>
+        <td>写 link（无 link 时按“当前客户 + 当前轮次”新建）；只填单号 → ③→④；选“已修复” → 直接 ⑥</td>
+      </tr>
+      <tr>
+        <td>批次详情 → 行内「单号」单元格</td>
+        <td>双击变输入框，回车保存；Tab 跳下一行，适合连续录入</td>
+        <td>客户给了一张对照表，人工逐条敲</td>
+        <td>同上；行内显示校验结果（绿勾 / 黄叹号 / 红叉）</td>
+      </tr>
+      <tr>
+        <td>批次详情 →「回填单号」批量弹窗</td>
+        <td>方式一：粘贴两列 <code>BUG-000121  CUS-88190</code>；方式二：上传回填后的 xlsx/csv</td>
+        <td>一批十几条，客户返回了回填表</td>
+        <td>先解析预览，确认后一次性事务写入；失败行不影响成功行</td>
+      </tr>
     </tbody>
   </table>
 
-  <h4>配置项（存在 <code>bug_customers</code>，仅 admin 可改）</h4>
+  <h4>校验规则（按顺序执行，任一不过只影响该行）</h4>
   <table>
-    <thead><tr><th>配置</th><th>示例</th><th>说明</th></tr></thead>
+    <thead><tr><th style="width:120px">校验</th><th>规则</th><th>不通过时的表现</th></tr></thead>
     <tbody>
-      <tr><td class="mono">api_enabled</td><td>1</td><td>关闭时按方案 A 手动走</td></tr>
-      <tr><td class="mono">api_kind</td><td>generic / jira / zentao</td><td>决定请求体与鉴权方式</td></tr>
-      <tr><td class="mono">api_base</td><td>http://10.0.8.21:8080/api</td><td>只允许内网地址或白名单域名</td></tr>
-      <tr><td class="mono">api_token</td><td>••••••</td><td>前端只回显掩码；落库建议加密或读环境变量</td></tr>
-      <tr><td class="mono">field_map</td><td><code>{"title":"summary","description":"detail",...}</code></td><td>字段名不一致时不用改代码</td></tr>
-      <tr><td class="mono">status_map</td><td><code>{"Resolved":"fixed","Closed":"fixed","Rejected":"rejected"}</code></td><td>客户状态 → 我们的 4 个结论</td></tr>
-      <tr><td class="mono">severity_map</td><td><code>{"blocker":"P0","critical":"P1"}</code></td><td>严重级映射</td></tr>
+      <tr><td>编号格式</td><td>必须是 <code>BUG-\d{6}</code> 或纯数字 id；自动去空格、统一大写</td><td>该行标红“编号格式不对”，不写入</td></tr>
+      <tr><td>编号存在</td><td>必须能在 PerfBox 找到且未删除；<b>必须在当前批次内</b>（批量弹窗时）</td><td>“找不到该缺陷 / 不在本批次”，列在结果清单</td></tr>
+      <tr><td>当前阶段</td><td>缺陷阶段必须是 ③待送客户 / ④客户修复中 / ⑨回归不通过；<b>已关闭、已作废、待审核、待回归不允许回填</b></td><td>“当前阶段不可回填”，需要先重开或改阶段</td></tr>
+      <tr><td>单号非空</td><td>粘贴/上传时空单号跳过，不报错（允许只回填一部分）</td><td>显示“跳过 N 行（空单号）”</td></tr>
+      <tr><td>单号格式</td><td><b>默认不校验格式</b>（客户规则未定）；只做长度 ≤64、去首尾空格、禁止换行</td><td>超长/含换行 → “单号格式异常”，不写入</td></tr>
+      <tr><td>唯一性</td><td><code>UNIQUE(customer_id, issue_no)</code>：同一客户下同一单号只能绑一条缺陷</td><td>见下方“重复单号”处理</td></tr>
     </tbody>
   </table>
 
-  <h4>推送（createIssue）</h4>
-  <ol>
-    <li>lead 在批次上点「推送到客户系统」（替代“导出并标记”）。</li>
-    <li>服务端逐条 POST，成功则写 <code>bug_external_links(issue_no)</code>，阶段 ③→④；失败的条目留在批次里显示原因，可单独重试。</li>
-    <li>幂等键：<code>Idempotency-Key: perfbox:{customer_code}:{bug_no}:{round_no}</code>，同时写 <code>bug_push_logs.idem_key</code> 唯一索引。重复点击或超时重试不会在客户系统建出两张单。</li>
-    <li>返回 2xx 但没给单号 → 视为失败（`issue_no_required`），避免后续无法回写。</li>
-  </ol>
-
-  <h4>拉状态 / 回写</h4>
+  <h4>重复单号怎么处理</h4>
   <table>
-    <thead><tr><th>我们的结论</th><th>客户常见状态</th><th>阶段变化</th><th>备注</th></tr></thead>
+    <thead><tr><th>情况</th><th>处理</th></tr></thead>
     <tbody>
-      <tr><td><span class="tag t-amber">sent 已送出</span></td><td>Open / New / Assigned / In Progress / Reopened</td><td>④（不变或从 ⑤/⑨ 回到 ④）</td><td>Reopened 会把已修复的缺陷拉回“客户修复中”</td></tr>
-      <tr><td><span class="tag t-green">fixed 已修复</span></td><td>Resolved / Fixed / Closed / Done</td><td>④→⑥（待回归）</td><td>是否把 Closed 算“已修复”按客户配置</td></tr>
-      <tr><td><span class="tag t-red">rejected 拒绝</span></td><td>Rejected / Won't Fix / Duplicate / Cancelled</td><td>④→⑤</td><td>拒绝原因原文写 <code>customer_status</code> 与时间线</td></tr>
+      <tr><td>同一条缺陷、同一个单号重复回填</td><td><b>幂等成功</b>，不新增记录、不重复写时间线，只更新 <code>updated_at</code></td></tr>
+      <tr><td>同一条缺陷、换了新单号（客户拆单/改单）</td><td>旧 link 置为 <code>superseded</code>（备注“被新单号替代”），新单号建新 link；缺陷主单号更新为新单号</td></tr>
+      <tr><td>两条缺陷回填了同一个单号</td><td>第二条<b>拒绝写入</b>并提示“单号已绑定 BUG-000121”，列出冲突行；人工确认后可用「标记重复缺陷」把第二条作废，note 里写主单号</td></tr>
+      <tr><td>同一缺陷跨批次出现同一单号</td><td>视为同一客户单延续：复用原 link，不新建；批次归属保留最早一次</td></tr>
     </tbody>
   </table>
+
+  <h4>一个 bug 对应多个客户单（默认口径，可改）</h4>
   <ul>
-    <li><b>触发方式</b>：定时任务每 10 分钟拉一次（只拉 links 里 <code>issue_no</code> 非空的）；页面提供「立即同步」按钮；可选 Webhook 实时。</li>
-    <li><b>冲突策略</b>：人工回填的 24 小时内不被 API 覆盖（防止刚填完被旧数据打回）；API 只“向前推进”，除非客户明确 Reopened。</li>
-    <li><b>失败可见</b>：同步失败在批次和缺陷详情显示红色“同步失败 + 原因”与「重试」，不静默吞掉。</li>
-    <li><b>安全</b>：请求 10 秒超时；只允许配置内的 host；token 不回显；所有调用写 <code>bug_push_logs</code>（请求/响应各截断 4KB）。</li>
+    <li>本期按<b>允许</b>设计：<code>bug_external_links</code> 一对多，每条客户单独立记录单号、状态、轮次、批次。</li>
+    <li>列表「客户/单号」列显示<b>主单号</b>（最近一次未关闭的）；详情页“客户信息”列出全部单号及各自状态。</li>
+    <li>缺陷阶段取<b>最靠后</b>的一条：任一客户单“已修复” → 缺陷进 ⑥ 待回归；全部“拒绝” → ⑤；一条修复一条拒绝 → 按修复走，拒绝单在详情里保留。</li>
+    <li>回归不通过时，<b>只给“已修复但回归失败”的那条客户单</b>建新一轮 link，不牵连其他客户单。</li>
   </ul>
 
-  <h4>重试策略</h4>
+  <h4>回填后状态怎么变</h4>
   <table>
-    <thead><tr><th>情况</th><th>是否重试</th><th>节奏</th><th>最终状态</th></tr></thead>
+    <thead><tr><th>回填内容</th><th>缺陷阶段</th><th>link 状态</th><th>时间线</th></tr></thead>
     <tbody>
-      <tr><td>网络超时 / 5xx</td><td>是</td><td>30s → 2min → 10min，共 3 次</td><td>仍失败 → <code>sync_state='failed'</code>，等人工点重试</td></tr>
-      <tr><td>401 / 403</td><td>否</td><td>—</td><td>提示“客户系统凭证失效”，阻断该客户的推送</td></tr>
-      <tr><td>400 参数错误</td><td>否</td><td>—</td><td>记录响应体，通常是字段映射要调</td></tr>
-      <tr><td>429 限流</td><td>是</td><td>按 <code>Retry-After</code></td><td>—</td></tr>
+      <tr><td>只填单号</td><td>③ → ④（已是 ④ 则不变）</td><td><code>sent</code></td><td><code>external:issue_no</code>，备注单号</td></tr>
+      <tr><td>单号 + 状态“修复中”</td><td>保持 ④</td><td><code>sent</code></td><td>同上</td></tr>
+      <tr><td>单号 + 状态“已修复”</td><td>④ → ⑥（待回归）</td><td><code>fixed</code></td><td><code>external:fixed</code></td></tr>
+      <tr><td>状态“拒绝 / 不修复 / 重复”</td><td>④ → ⑤（客户拒绝）</td><td><code>rejected</code></td><td><code>external:rejected</code>，原因必填</td></tr>
+      <tr><td>标记已修复但无单号（线下）</td><td>④ → ⑥</td><td><code>fixed</code>（note 写“无单号线下修复”）</td><td><code>external:fixed</code>，备注“无单号”</td></tr>
+      <tr><td>回归不通过后重新送</td><td>⑨ → ④（新批次）</td><td>新 link <code>round_no+1</code></td><td><code>external:resend</code></td></tr>
     </tbody>
   </table>
+  <p class="small muted">回填只影响“客户单号 / 客户结论”，<b>不会自动关闭缺陷</b>；关闭只由回归通过或 lead 手工关闭触发，避免“客户说修好了”直接跳过回归。</p>
 
-  <h3>5.3 两条路共同的边界</h3>
-  <ul>
-    <li><b>不复制客户系统的评论、附件、开发流转</b>：PerfBox 只存“单号 + 链接 + 结论”。想看细节点单号跳过去。</li>
-    <li><b>客户系统不可用不阻塞 PerfBox</b>：导出、审核、回归都能继续；只是“已送出/已修复”需要人工确认。</li>
-    <li><b>一个缺陷多个客户单</b>：<code>bug_external_links</code> 一对多；列表显示“主单号”，详情列出全部；阶段取最靠后的一条（有 fixed 就算待回归）。</li>
-    <li><b>一条客户单只对应一条缺陷</b>：客户把两条合并成一张单时，允许在第二条上填同一个单号吗？<b>不允许</b>（唯一索引会拦）；正确做法是第二条标记“重复缺陷”作废，并在 note 里写主单号。</li>
-  </ul>
+  <h3>5.4 异常分支与出口</h3>
+  <p class="small">下面每种情况都要有明确出口，不能靠“改数据库”或“让 lead 手工改状态”解决。所有分支都允许在缺陷详情的时间线里看到“谁、什么时候、为什么”。</p>
+  <table>
+    <thead><tr><th style="width:150px">场景</th><th>怎么识别</th><th>出口（阶段）</th><th>页面操作</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>客户拒绝 <span class="tag t-violet">默认口径，可改</span></td>
+        <td>回填状态选“拒绝”；客户回复“不是 bug / 不认”</td>
+        <td>④ → ⑤ 客户拒绝；lead 三选一：<b>作废</b>（⑩）、<b>转内部处理</b>（保持 ⑤ 并写处理说明）、<b>换客户/换单重送</b>（→③）</td>
+        <td>详情「回填」选拒绝 + 原因；批量用「标记客户拒绝」</td>
+      </tr>
+      <tr>
+        <td>客户不修复（Won't Fix）</td>
+        <td>回填状态选“不修复”；客户明确说“本版本不修”</td>
+        <td>④ → ⑤；默认<b>不自动关闭</b>，由 lead 决定作废或挂到下个版本（重开 → ③）</td>
+        <td>「标记不修复」+ 说明；作废时「作废缺陷」填原因</td>
+      </tr>
+      <tr>
+        <td>重复单（客户合并）</td>
+        <td>客户把两条并成一张单；第二条回填冲突</td>
+        <td>保留一张主单的 link；第二条 → ⑩ 作废（原因“重复缺陷”），note 写主单号与 BUG 编号</td>
+        <td>第二条「作废」→ 原因选“重复”；时间线互相关联</td>
+      </tr>
+      <tr>
+        <td>单号填错</td>
+        <td>客户反馈“这个号不是你们的”；或回填后发现串行</td>
+        <td>不删记录：旧 link 标记 <code>superseded</code> → 重新回填正确单号；缺陷阶段保持不变，重新按新单状态推进</td>
+        <td>详情「修正单号」→ 填新号 + 备注；批次里同步显示新号</td>
+      </tr>
+      <tr>
+        <td>回归不通过，需要重送</td>
+        <td>回归结论 fail（原因必填）</td>
+        <td>⑦/⑥ → ⑨；lead 新建下一轮批次 → ④（<code>round_no+1</code>，可关联原单号）</td>
+        <td>⑨ 卡片上「送入新批次」；批次页显示“第 2 轮”</td>
+      </tr>
+      <tr>
+        <td>客户把单关了但没修复</td>
+        <td>客户状态显示 Closed/Resolved，但回归不通过</td>
+        <td>⑨ → ④ 重开客户单（同轮次新建 link 或联系客户 Reopen）；若客户拒绝再修 → ⑤ → ⑩</td>
+        <td>详情「客户关了但未修复」按钮：记录说明 + 重新送</td>
+      </tr>
+      <tr>
+        <td>客户长期不回复</td>
+        <td>④ 停留超过 7 天且无状态变化</td>
+        <td>不改阶段，标红提醒；lead 可备注“已催”，或按商务决定作废</td>
+        <td>列表「超期」筛选；详情写跟进备注</td>
+      </tr>
+      <tr>
+        <td>导出后缺陷内容被改</td>
+        <td>批次详情提示“内容已变更”</td>
+        <td>不自动重送；由 lead 判断：重新导出覆盖 / 移出批次后新建</td>
+        <td>批次详情「重新导出」或「移出批次」</td>
+      </tr>
+      <tr>
+        <td>批次误导出</td>
+        <td>批次作废</td>
+        <td>未回填的缺陷回到 ③；已回填/已修复的不动</td>
+        <td>批次「作废」+ 原因</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="callout warn">
+    <b>统一原则：</b>任何异常都<b>不物理删除</b>客户单记录，只用状态（<code>superseded / rejected / fixed</code>）+ 备注表达；缺陷阶段只由明确动作推进，不做“时间到了自动改”。</div>
+
+  <h3>5.5 V2 扩展位（本期不做，只留位置）</h3>
+  <p class="small">客户系统是否有 API 尚未确定，所以 <b>V1 不实现任何 HTTP 调用、不做定时同步、不做字段映射配置界面</b>。只在数据模型和接口命名上留好位置，等确认后再加一层适配，不改现有表和页面。</p>
+  <table>
+    <thead><tr><th style="width:170px">预留位</th><th>现在已有的</th><th>V2 才补的</th></tr></thead>
+    <tbody>
+      <tr><td>客户配置</td><td><code>bug_customers.api_enabled / api_base / api_kind / field_map / status_map / severity_map</code> 列已建，默认关闭、界面不展示</td><td>配置页 + 连接测试</td></tr>
+      <tr><td>数据关联</td><td><code>bug_external_links.issue_url / last_sync_at / sync_state / sync_error</code> 与 <code>bug_push_logs</code> 表已建</td><td>推送 / 拉取 / 重试 / 幂等键</td></tr>
+      <tr><td>接口</td><td>路由命名已预留：<code>POST bug-batches/{id}/push</code>、<code>POST .../sync</code>、<code>POST webhooks/bug-status</code></td><td>按客户实际协议实现</td></tr>
+      <tr><td>状态回写</td><td>阶段机与 <code>external_status</code> 已能表达 sent/fixed/rejected</td><td>客户状态映射表 + 冲突策略（人工优先 24h、API 只前进）</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">边界不变：不复制客户系统的评论、附件、开发流转；客户系统不可用不阻塞 PerfBox；一个缺陷多个客户单按 5.3 的“默认口径”处理。</p>
 </section>
 
 <section id="s6">
   <h2 class="sec"><span class="no">6</span>权限矩阵</h2>
   <p class="lead">沿用现有三档角色：tester 测试员 / lead 测试负责人 / admin 管理员。原则：<b>谁执行谁提交，谁负责谁审核和送客户，管理员兜底配置</b>。</p>
+
+  <h3>6.1 三个角色分别能做什么</h3>
+  <div class="grid3">
+    <div class="card">
+      <h4>tester 测试员</h4>
+      <p>提交缺陷（执行端 / 网页）；修改自己「待审核 / 审核驳回」的缺陷并重新提交；查看自己提交、负责、被派回归的缺陷；执行派给自己的回归并回写结论；不能审核、不能送客户、不能回填、不能分配回归、不能关闭别人的缺陷。</p>
+    </div>
+    <div class="card">
+      <h4>lead 测试负责人</h4>
+      <p>审核通过/驳回（含批量）；生成送客户批次、导出、标记已送出；回填客户单号与客户状态；标记已修复/拒绝；分配/改派/取消回归；免回归关闭、重开、作废；查看全部缺陷与指标。不能维护客户系统配置、不能删除缺陷（建议收回）。</p>
+    </div>
+    <div class="card">
+      <h4>admin 管理员</h4>
+      <p>拥有 lead 的全部操作；另外负责客户维护、删除缺陷（软删）、强制改状态（处理历史脏数据）、账号与权限；不代替 tester 执行回归（可代操作但会记录为 admin）。</p>
+    </div>
+  </div>
+
+  <h3>6.2 五个关键动作归谁（唯一负责人）</h3>
+  <table>
+    <thead><tr><th style="width:130px">动作</th><th>归谁</th><th>前置条件</th><th>兜底</th></tr></thead>
+    <tbody>
+      <tr><td><b>审核</b>（通过/驳回）</td><td>lead</td><td>缺陷阶段 = 待审核</td><td>其他 lead 可审；admin 可代审；tester 不可</td></tr>
+      <tr><td><b>送客户</b>（生成批次/导出/标记送出）</td><td>lead</td><td>缺陷阶段 = 待送客户或回归不通过</td><td>admin 可代做；同一缺陷只允许一个未关闭批次</td></tr>
+      <tr><td><b>回填</b>（单号/客户状态）</td><td>lead</td><td>已有批次或 link；缺陷在 ③/④/⑨</td><td>admin 可改；填错走“修正单号”，不删记录</td></tr>
+      <tr><td><b>回归分配</b>（分配/改派/取消）</td><td>lead</td><td>缺陷阶段 = 待回归（客户已修复）</td><td>admin 可代分配；<b>tester 不能自领</b>（沿用已拍板规则）</td></tr>
+      <tr><td><b>关闭</b></td><td>回归通过时自动关闭，触发人是任务执行人；免回归关闭只有 lead</td><td>回归结论 pass，或 lead 填了免回归原因</td><td>admin 可手工关闭并留原因；tester 不能关别人的</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">“归谁”指业务责任；系统校验仍按角色 + 数据归属双条件，前端按钮显隐只做提示。</p>
+
+  <h3>6.3 完整动作矩阵</h3>
   <table>
     <thead>
       <tr><th>动作</th><th>tester</th><th>lead</th><th>admin</th><th>接口 / 校验</th></tr>
@@ -1322,7 +1549,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
       <tr><td>重开缺陷</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bugs/{id}/reopen</td></tr>
       <tr><td>作废缺陷</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bugs/{id}/cancel</td></tr>
       <tr><td>删除缺陷（软删）</td><td>—</td><td>—（建议收回）</td><td>✓</td><td class="mono">DELETE bugs/{id}</td></tr>
-      <tr><td>客户系统配置（API / 字段映射）</td><td>—</td><td>—</td><td>✓</td><td class="mono">/api/test/bug-customers</td></tr>
+      <tr><td>客户维护（名称/短码/V2 的接口配置）</td><td>—</td><td>—</td><td>✓</td><td class="mono">/api/test/bug-customers</td></tr>
       <tr><td>查看流转指标</td><td>仅自己的待办数</td><td>✓</td><td>✓</td><td class="mono">GET bug-metrics</td></tr>
     </tbody>
   </table>
@@ -1344,6 +1571,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
   <h2 class="sec"><span class="no">7</span>指标与边界</h2>
 
   <h3>7.1 指标定义（全部可从新表算出，不加统计表）</h3>
+  <p class="small">V1 先上 5 个：待审核数、平均审核时长、平均送客户时长、平均客户修复时长、回归通过率；“审核一次通过率 / 重送率”有数据就一起显示，没有就留空，不显示 0% 误导。</p>
   <table>
     <thead><tr><th>指标</th><th>定义</th><th>数据来源</th><th>注意</th></tr></thead>
     <tbody>
@@ -1386,12 +1614,12 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
     <tbody>
       <tr>
         <td>数据</td>
-        <td>新增 5 张表（<code>bug_customers / bug_reviews / bug_external_batches / bug_external_links / bug_push_logs</code>，其中 push_logs 仅 V2 用，可延后）；<code>bugs</code> 加 7 列、<code>bug_events</code> 加 3 列、<code>assignments</code> 加 2 列；历史 stage 一次性回填</td>
+        <td>新增 4 张 V1 表（<code>bug_customers / bug_reviews / bug_external_batches / bug_external_links</code>）+ 1 张 V2 预留表 <code>bug_push_logs</code>（建表不使用）；<code>bugs</code> 加 7 列、<code>bug_events</code> 加 3 列、<code>assignments</code> 加 2 列；历史 stage 一次性回填</td>
         <td>全部走 <code>SCHEMA</code> + <code>_ensure_column</code>，无停机</td>
       </tr>
       <tr>
         <td>后端</td>
-        <td><code>set_bug_stage</code> 单写入口；审核（单条/批量）；批次创建/导出/送出；回填单号（粘贴 + 上传）；标记客户已修复/拒绝；<code>stage</code> 筛选与阶段计数；<code>bug-metrics</code> 基础四项</td>
+        <td><code>set_bug_stage</code> 单写入口；审核（单条/批量）；批次创建/导出/送出；回填单号（单条 + 粘贴 + 上传）；标记客户已修复/拒绝；<code>stage</code> 筛选与阶段计数；<code>bug-metrics</code>（审核/送客户/客户修复时长 + 回归通过率）</td>
         <td>回归分配/结论复用现有接口，只补轮次与 <code>finish_kind</code></td>
       </tr>
       <tr>
@@ -1412,39 +1640,81 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
     </tbody>
   </table>
 
-  <h4>V1 验收标准（可逐条验收）</h4>
-  <ol>
-    <li>tester 提交缺陷后，列表「待审核」计数 +1，其他角色登录能看到该条；tester 只能看到自己的。</li>
-    <li>lead 审核驳回必须选原因；tester 修改后可重新提交，时间线出现「驳回 → 重新提交」两条记录。</li>
-    <li>lead 多选 5 条 → 生成批次 → 下载 Excel；<b>同一批次重复下载不产生新批次、不重复计入送出</b>。</li>
-    <li>回填 5 个客户单号后，列表「客户/单号」列显示单号，阶段变「客户修复中」；再次回填同一单号不报错，绑到第二条缺陷时报冲突。</li>
-    <li>标记 3 条客户已修复 → 阶段「待回归」→ 分配给提交人 → 执行端任务页出现回归卡（老版本 App 也正常）→ 通过后缺陷关闭；不通过后缺陷进入「回归不通过」，可新建第 2 轮批次。</li>
-    <li>统计页能显示平均审核/送客户/客户修复时长与回归通过率，且数值只统计上线后的数据。</li>
-    <li>用旧库启动：所有历史缺陷 stage 正确回填，页面无报错，原有导出结果与升级前一致。</li>
-    <li>现有回归列表里已完成的回归不再显示「已取消」（<code>finish_kind</code> 生效）。</li>
-  </ol>
+  <h4>V1 验收清单（逐条可勾，建议照此提单）</h4>
+  <p class="small muted">前置：准备 tester / lead / admin 各一个账号，准备 6 条覆盖不同阶段的缺陷；执行端装当前线上版本（验证兼容）。</p>
 
-  <h3>8.2 V2：对接 API / 状态同步</h3>
+  <h4>A. 审核（6 条）</h4>
   <table>
-    <thead><tr><th style="width:90px">层</th><th>交付内容</th></tr></thead>
+    <thead><tr><th style="width:52px">编号</th><th>操作</th><th>预期结果</th></tr></thead>
     <tbody>
-      <tr><td>配置</td><td>客户系统配置页（仅 admin）：base/token/字段映射/状态映射/严重级映射；连接测试按钮</td></tr>
-      <tr><td>推送</td><td>批次「推送到客户系统」；逐条结果、失败重试、幂等键、调用日志</td></tr>
-      <tr><td>拉取</td><td>定时同步 + 手动「立即同步」；状态映射推进阶段；失败标记与重试</td></tr>
-      <tr><td>可选</td><td>Webhook 回调、评论回写、附件上传（按客户实际能力再评估）</td></tr>
-      <tr><td>指标增强</td><td>同步延迟、推送失败率、单号回填及时率</td></tr>
+      <tr><td>A1</td><td>tester 用网页提交一条缺陷</td><td>列表「待审核」+1；tester 只看到自己的；lead 能看到该条</td></tr>
+      <tr><td>A2</td><td>lead 打开审核抽屉，点「通过」</td><td>阶段变「待送客户」；时间线出现“审核通过 + 操作人 + 时间”；审核记录 1 条 approve</td></tr>
+      <tr><td>A3</td><td>lead 点「驳回」但不填原因</td><td>按钮不可提交（或后端 400）；填原因后阶段变「审核驳回」，tester 能在详情看到原因</td></tr>
+      <tr><td>A4</td><td>tester 修改被驳回的缺陷并重新提交</td><td>阶段回「待审核」；其他 tester 改同一条被 403；lead 能看到“修改后重新提交”时间线</td></tr>
+      <tr><td>A5</td><td>两个 lead 同时审同一条（两个浏览器）</td><td>后提交者收到 409“已被某人审核”，页面自动刷新；不会产生两条审核记录</td></tr>
+      <tr><td>A6</td><td>lead 勾选 3 条 →「批量审核」通过</td><td>3 条全部进入「待送客户」；每条各一条时间线；计数与列表一致</td></tr>
     </tbody>
   </table>
 
-  <h4>V2 验收标准</h4>
-  <ol>
-    <li>配置好客户 API 后，批次一键推送，客户系统生成单号并回写到 PerfBox，缺陷阶段自动变「客户修复中」。</li>
-    <li>重复点推送 / 超时重试，客户系统里只有一张单（幂等键生效）。</li>
-    <li>客户把状态改为 Resolved，10 分钟内 PerfBox 自动变「待回归」并出现在回归看板。</li>
-    <li>客户状态改回 Reopened，PerfBox 回到「客户修复中」并提示。</li>
-    <li>客户系统 500 / 超时，界面显示同步失败原因与重试按钮，不影响其他客户与手动流程。</li>
-    <li>人工回填的单号与状态，在 24 小时内不被旧 API 数据覆盖。</li>
-  </ol>
+  <h4>B. 送客户与回填（8 条）</h4>
+  <table>
+    <thead><tr><th style="width:52px">编号</th><th>操作</th><th>预期结果</th></tr></thead>
+    <tbody>
+      <tr><td>B1</td><td>勾选 5 条「待送客户」→ 选客户 → 生成批次</td><td>批次号 <code>SND-{当天}-01</code>；批次详情 5 条；文件名符合 5.2 规则</td></tr>
+      <tr><td>B2</td><td>下载 Excel 检查</td><td>12 列表头与顺序完全符合 5.1；第 1 列客户单号为空；第 12 列 PerfBox 编号在最右；空值按规则占位；无公式/合并单元格</td></tr>
+      <tr><td>B3</td><td>同一批次再点导出</td><td>不新建批次、不重复计入送出；文件被覆盖；批次“导出时间”更新</td></tr>
+      <tr><td>B4</td><td>点「标记已送出」</td><td>5 条阶段变「客户修复中」；同一缺陷若已有未关闭批次，再次送出被 409 拦住</td></tr>
+      <tr><td>B5</td><td>在缺陷详情回填 1 个客户单号</td><td>列表「客户/单号」显示单号；阶段「已送出」；时间线出现“回填单号”</td></tr>
+      <tr><td>B6</td><td>批量粘贴 3 行（2 条正确、1 条编号不存在）</td><td>结果“成功 2 / 未找到 1”；成功行已写入；失败行不被静默丢弃</td></tr>
+      <tr><td>B7</td><td>把已用过的单号回填给第二条缺陷</td><td>拒绝写入并提示“单号已绑定 BUG-0001xx”；第一条数据不变</td></tr>
+      <tr><td>B8</td><td>标记 3 条「客户已修复」；再试一条不填单号</td><td>3 条变「待回归」；无单号时要求勾选“线下修复”并填说明，否则拒绝</td></tr>
+    </tbody>
+  </table>
+
+  <h4>C. 回归（6 条）</h4>
+  <table>
+    <thead><tr><th style="width:52px">编号</th><th>操作</th><th>预期结果</th></tr></thead>
+    <tbody>
+      <tr><td>C1</td><td>「待回归」点「分配回归」，不选人</td><td>默认回归人 = 缺陷提交人；执行端该人任务页出现「回归」卡（线上旧版 App 也正常显示）</td></tr>
+      <tr><td>C2</td><td>执行端开始执行这条回归</td><td>阶段变「回归中」；服务端回归列表/看板显示进行中；用例完成率不变</td></tr>
+      <tr><td>C3</td><td>回写「通过」</td><td>缺陷变「已关闭」；时间线“回归通过”；回归任务不再显示「已取消」</td></tr>
+      <tr><td>C4</td><td>回写「不通过」但不填原因；再填原因提交</td><td>第一次被拒；第二次成功，阶段「回归不通过」，原因在详情可见</td></tr>
+      <tr><td>C5</td><td>对「回归不通过」新建第 2 轮批次并送出</td><td>轮次显示第 2 轮、关联原单号；阶段回「客户修复中」；旧批次仍可查</td></tr>
+      <tr><td>C6</td><td>lead 取消一条进行中的回归</td><td>任务列表显示「已取消」；缺陷回「待回归」；不产生回归结论事件</td></tr>
+    </tbody>
+  </table>
+
+  <h4>D. 权限（5 条）</h4>
+  <table>
+    <thead><tr><th style="width:52px">编号</th><th>操作</th><th>预期结果</th></tr></thead>
+    <tbody>
+      <tr><td>D1</td><td>tester 直接调审核 / 批次 / 回填接口</td><td>全部 403；页面也不显示这些按钮</td></tr>
+      <tr><td>D2</td><td>tester 尝试分配回归 / 改别人的缺陷</td><td>403；只能执行派给自己的回归</td></tr>
+      <tr><td>D3</td><td>lead 尝试改客户配置 / 删除缺陷</td><td>403（删除建议只给 admin）；admin 可以</td></tr>
+      <tr><td>D4</td><td>tester 查列表与详情</td><td>只看到自己提交/负责/被派回归的；被派回归后能看到该条全文</td></tr>
+      <tr><td>D5</td><td>用共享 token（legacy）访问 bugs 接口</td><td>403，与现状一致（LEGACY_DENY_PREFIXES 不改）</td></tr>
+    </tbody>
+  </table>
+
+  <h4>E. 兼容与数据（5 条）</h4>
+  <table>
+    <thead><tr><th style="width:52px">编号</th><th>操作</th><th>预期结果</th></tr></thead>
+    <tbody>
+      <tr><td>E1</td><td>用升级前的库启动新版本</td><td>新表/新列自动创建；6 种历史状态抽样回填 stage 正确；无报错</td></tr>
+      <tr><td>E2</td><td>线上旧版执行端登录，看“我提的 bug”和任务页</td><td>状态文案与升级前一致；回归卡正常；无空白/崩溃</td></tr>
+      <tr><td>E3</td><td>用升级前的筛选条件导出 Excel</td><td>与原导出结果一致（现有 21 列导出不动）</td></tr>
+      <tr><td>E4</td><td>对比统计页执行数/通过率/完成率</td><td>与升级前一致；回归仍不计入用例口径</td></tr>
+      <tr><td>E5</td><td>查看新增指标</td><td>只统计 cutoff 之后的数据；页面有“自 xxxx-xx-xx 起”标注</td></tr>
+    </tbody>
+  </table>
+
+  <h3>8.2 本期明确不做（V2 扩展位，不排期）</h3>
+  <p class="small">客户系统 API 未确定，本期<b>不交付任何自动推送 / 拉取 / 同步</b>。已经预留的扩展位见 5.5：数据列、<code>bug_push_logs</code> 表、路由命名。等确认 API 后再单独立项，原则上只加适配层，不改现有表和页面。</p>
+  <ul>
+    <li>不做：推送缺陷、拉取状态、Webhook 回调、定时任务。</li>
+    <li>不做：字段映射 / 状态映射配置页、连接测试、重试与同步日志展示。</li>
+    <li>不做：评论与附件同步（V2 也不默认做）。</li>
+  </ul>
 
   <h3>8.3 涉及文件（供开发估工，本文不改）</h3>
   <table>
@@ -1455,7 +1725,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td class="mono">server/static/test.html</td><td>阶段标签、批量条、审核抽屉、批次页、回填弹窗、回归看板、详情页三块、统计卡；新增约 200 行结构 + 120 行 CSS</td></tr>
       <tr><td class="mono">server/static/test.js</td><td>列表渲染改阶段化；批量选择；抽屉交互；批次与回填；看板渲染；详情时间线；权限显隐</td></tr>
       <tr><td class="mono">server/xlsxout.py</td><td>无需改；客户模板复用 <code>build_xlsx</code></td></tr>
-      <tr><td class="mono">apps/</td><td><b>V1 不改</b>；V2 可选：记录页显示客户单号与阶段文案</td></tr>
+      <tr><td class="mono">apps/</td><td><b>本期不改</b>；V2 若做同步，可选在记录页显示客户单号</td></tr>
     </tbody>
   </table>
 
@@ -1466,7 +1736,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td>stage 与 state 漂移</td><td>新老界面显示不一致</td><td>单写入口 + 启动时一致性巡检（不一致按 stage 重算 state，记日志）</td></tr>
       <tr><td>客户不配合回填单号</td><td>流程卡在“客户修复中”</td><td>允许“无单号标记已修复”；超期标红；不阻断回归</td></tr>
       <tr><td>一个缺陷对应多张客户单</td><td>状态互相覆盖</td><td>links 一对多；阶段取最靠后；列表只显示主单号，详情列全部</td></tr>
-      <tr><td>客户导入格式与模板不一致</td><td>回填匹配不上</td><td>匹配只认 PerfBox 编号列；字段映射可配；提供“解析预览”再确认</td></tr>
+      <tr><td>客户导入格式与 12 列不一致</td><td>回填匹配不上</td><td>匹配只认 PerfBox 编号列（可人工搬列）；批量回填先“解析预览”再确认；失败行逐条列出不静默丢</td></tr>
       <tr><td>历史数据没有审核记录</td><td>指标失真</td><td>cutoff 时间 + 页面标注；不补假记录</td></tr>
       <tr><td>改动碰坏现有回归下发</td><td>执行端收不到任务</td><td>回归接口只加字段；老版本按 <code>client_version</code> 过滤的逻辑不动</td></tr>
     </tbody>
@@ -1474,23 +1744,32 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
 </section>
 
 <section id="s9">
-  <h2 class="sec"><span class="no">9</span>待确认问题（需要你/客户拍板）</h2>
-  <p class="lead">下面每一条都会影响实现细节。已给出<b>默认建议</b>，不确认就按默认做，但最好在开发前定掉 1、2、5、6 这四条。</p>
+  <h2 class="sec"><span class="no">9</span>待确认问题（已收敛到 V1）</h2>
+  <p class="lead">本期范围已按“手动闭环”确定；下面把已确认的决策和还需要你点头的点分开列。标 <span class="tag t-violet">默认口径</span> 的表示“先按这个做，要改说一声即可”。</p>
+
+  <h3>9.1 已确认，本期按此执行</h3>
   <table>
-    <thead><tr><th style="width:36px">#</th><th>问题</th><th>影响</th><th>默认建议</th></tr></thead>
+    <thead><tr><th style="width:36px">#</th><th>决策点</th><th>结论</th><th>影响</th></tr></thead>
     <tbody>
-      <tr><td>1</td><td>客户系统是否有 API？还是只能导入 Excel/CSV？</td><td>决定 V1 要不要一次做到 V2</td><td><b>先按“只有手动导入”做 V1</b>；有 API 再上 V2</td></tr>
-      <tr><td>2</td><td>客户导入是否有固定模板/字段顺序？</td><td>决定导出列与表头</td><td>用本文 12 列模板；客户有模板则按客户模板配置列映射</td></tr>
-      <tr><td>3</td><td>客户单号规则（前缀/位数/是否全客户唯一）</td><td>决定回填校验正则与唯一索引范围</td><td>先按“同一客户内唯一”做，不写死格式；需要校验时按客户配置</td></tr>
-      <tr><td>4</td><td>是否需要同步评论/附件？</td><td>V2 工作量与两处维护成本</td><td><b>V1/V2 都不同步</b>，只存单号跳转；确有需要再单独立项</td></tr>
-      <tr><td>5</td><td>一个 bug 会不会对应多个客户单？</td><td>数据模型是否一对多</td><td><b>按会</b>设计（links 一对多）；列表显示主单，详情列全部</td></tr>
-      <tr><td>6</td><td>客户拒绝 / 不修复怎么处理？</td><td>是关闭、作废还是转内部</td><td>进「客户拒绝/不修」，由 lead 选：作废 / 转内部 / 换客户重送</td></tr>
-      <tr><td>7</td><td>回归失败后是否必须重新送客户？</td><td>阶段 ⑨ 的出口</td><td><b>默认重新送</b>（轮次+1、关联原单号），允许 lead 判“不修”作废</td></tr>
-      <tr><td>8</td><td>审核人是否分项目？多个 lead 时谁能审？</td><td>权限粒度</td><td>V1 所有 lead 都能审所有项目；需要隔离再按项目加 lead 归属</td></tr>
-      <tr><td>9</td><td>提交人是否允许修改被驳回的缺陷？</td><td>驳回后怎么回到审核</td><td><b>允许</b>（仅本人、仅待审核/已驳回），否则驳回无意义</td></tr>
-      <tr><td>10</td><td>是否需要审核/送客户超时提醒（站内/邮件）？</td><td>V1 是否含提醒</td><td>V1 只在列表标红并显示超期数，不做推送；V2 再考虑</td></tr>
-      <tr><td>11</td><td>现在“已确认/修复中/待验证”手工按钮是否保留？</td><td>会不会两个入口打架</td><td>保留为 admin 的“高级强制改状态”，日常隐藏</td></tr>
-      <tr><td>12</td><td>是否需要把“客户”做成项目维度（一个项目固定一个客户）？</td><td>批次默认值</td><td>客户独立维护，批次默认选项目最近用过的客户</td></tr>
+      <tr><td>1</td><td>客户系统有没有 API</td><td><b>暂不确定，本期只做手动闭环</b></td><td>V2 只留数据与路由扩展位，不排期、不写调用代码</td></tr>
+      <tr><td>2</td><td>导出模板</td><td><b>固定 12 列</b> <span class="tag t-violet">默认口径，可改</span></td><td>客户有自己模板时由 lead 手工搬列；PerfBox 不加映射配置</td></tr>
+      <tr><td>3</td><td>一个 bug 对应多个客户单</td><td><b>允许</b> <span class="tag t-violet">默认口径，可改</span></td><td>links 一对多，列表显示主单号，阶段取最靠后</td></tr>
+      <tr><td>4</td><td>客户拒绝 / 不修复</td><td><b>作废 / 转内部 / 换客户重送</b> 三选一 <span class="tag t-violet">默认口径，可改</span></td><td>进 ⑤ 客户拒绝，不自动关闭；由 lead 决定出口</td></tr>
+    </tbody>
+  </table>
+
+  <h3>9.2 还需要确认（不确认就按默认做）</h3>
+  <table>
+    <thead><tr><th style="width:36px">#</th><th>问题</th><th>默认做法</th><th>影响面</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>客户导入模板是否就是这 12 列、这个顺序？</td><td>按 12 列做；客户有模板则人工搬列，不改系统</td><td>导出与回填匹配方式</td></tr>
+      <tr><td>2</td><td>客户单号有固定格式吗（前缀 / 位数）？</td><td><b>不校验格式</b>，只限长 ≤64、去空格；同一客户内唯一</td><td>回填校验与错误提示</td></tr>
+      <tr><td>3</td><td>多个 lead 时是否按项目分工审核？</td><td>所有 lead 都能审所有项目</td><td>权限粒度；需要再按项目加归属</td></tr>
+      <tr><td>4</td><td>是否需要审核 / 送客户超时提醒（站内、邮件）？</td><td>V1 只在列表标红 + 指标卡显示超期数，不推送</td><td>是否加消息通道</td></tr>
+      <tr><td>5</td><td>现有“已确认 / 修复中 / 待验证”手工按钮还留吗？</td><td>收敛为 admin 的「高级：强制改状态」，日常隐藏</td><td>避免两套入口打架</td></tr>
+      <tr><td>6</td><td>客户长期不回复（超 7 天）默认怎么办？</td><td>只标红不自动改阶段；由 lead 决定继续等或作废</td><td>流程是否会被“挂死”</td></tr>
+      <tr><td>7</td><td>“客户”是否绑定到项目（一个项目固定一个客户）？</td><td>客户独立维护；建批次时默认选该项目最近用过的客户</td><td>批次默认值与筛选</td></tr>
+      <tr><td>8</td><td>回归不通过后，是必须重新送客户，还是允许直接再回归？</td><td>默认<b>重新送客户</b>（轮次 +1、关联原单号）；若客户只是口头说已修好，lead 可跳过重送直接再分配回归</td><td>阶段 ⑨ 的出口与轮次统计</td></tr>
     </tbody>
   </table>
 </section>
@@ -1512,16 +1791,16 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td>POST</td><td class="mono">/api/test/bugs/{id}/reopen</td><td>重开</td><td>lead/admin</td><td><code>{to:'to_send'|'to_regress', reason}</code></td></tr>
       <tr><td>POST</td><td class="mono">/api/test/bugs/{id}/cancel</td><td>作废</td><td>lead/admin</td><td><code>{reason}</code></td></tr>
       <tr><td>GET</td><td class="mono">/api/test/bug-customers</td><td>客户列表</td><td>登录</td><td>token 字段掩码</td></tr>
-      <tr><td>POST / PUT</td><td class="mono">/api/test/bug-customers[/{id}]</td><td>客户配置</td><td>admin</td><td>字段映射 JSON 非法 → 400</td></tr>
+      <tr><td>POST / PUT</td><td class="mono">/api/test/bug-customers[/{id}]</td><td>客户维护（V1 只维护名称/短码/是否启用）</td><td>admin</td><td>名称必填；短码用于批次文件名</td></tr>
       <tr><td>GET</td><td class="mono">/api/test/bug-batches</td><td>批次列表</td><td>lead/admin</td><td><code>customer_id/state/page</code></td></tr>
       <tr><td>POST</td><td class="mono">/api/test/bug-batches</td><td>新建批次</td><td>lead/admin</td><td><code>{customer_id, bug_ids:[], version_id?, note?}</code> → <code>batch_no</code></td></tr>
       <tr><td>GET</td><td class="mono">/api/test/bug-batches/{id}/export</td><td>下载客户模板</td><td>lead/admin</td><td><code>format=xlsx|csv</code>，附件下载</td></tr>
       <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/submit</td><td>标记已送出</td><td>lead/admin</td><td>批次→sent，缺陷 ③→④</td></tr>
       <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/issues</td><td>回填单号（批量）</td><td>lead/admin</td><td><code>{pairs:[{bug_no, issue_no}], status?}</code> → 成功/未找到/冲突</td></tr>
-      <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/push</td><td>推送到客户系统</td><td>lead/admin</td><td>V2；返回逐条结果</td></tr>
-      <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/sync</td><td>立即同步状态</td><td>lead/admin</td><td>V2；返回推进/失败条数</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/push</td><td>推送到客户系统（<b>V2 预留，本期不实现</b>）</td><td>lead/admin</td><td>—</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/sync</td><td>立即同步状态（<b>V2 预留，本期不实现</b>）</td><td>lead/admin</td><td>—</td></tr>
       <tr><td>GET</td><td class="mono">/api/test/bug-metrics</td><td>流转指标</td><td>lead/admin</td><td><code>project_id/version_id/date_from/date_to</code></td></tr>
-      <tr><td>POST</td><td class="mono">/api/test/webhooks/bug-status</td><td>客户回调</td><td>HMAC</td><td>V2.2 可选</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/webhooks/bug-status</td><td>客户回调（<b>V2 预留，本期不实现</b>）</td><td>HMAC</td><td>—</td></tr>
       <tr><td colspan="5" class="dim">以下为现有接口，不改语义：<code>GET bugs/{id}</code>、<code>GET bugs/{id}/regression</code>、<code>POST bugs/{id}/regression</code>、<code>POST bugs/{id}/regression/result</code>、<code>DELETE assignments/{id}</code>、<code>GET regressions</code>、<code>GET bugs/export</code></td></tr>
     </tbody>
   </table>
@@ -1539,10 +1818,10 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td class="mono">bug_already_submitted</td><td>409</td><td>同一缺陷已有未关闭批次</td></tr>
       <tr><td class="mono">issue_no_required</td><td>400</td><td>标记客户已修复但既无单号也未勾选“无单号”</td></tr>
       <tr><td class="mono">issue_no_conflict</td><td>409</td><td>单号已绑到另一条缺陷</td></tr>
-      <tr><td class="mono">issue_no_invalid</td><td>400</td><td>不匹配客户配置的正则（不阻断时可只警告）</td></tr>
+      <tr><td class="mono">issue_no_invalid</td><td>400</td><td>单号超长（&gt;64）、含换行或明显异常</td></tr>
       <tr><td class="mono">customer_not_found / customer_required</td><td>404 / 400</td><td>客户不存在 / 未选客户</td></tr>
-      <tr><td class="mono">customer_api_disabled</td><td>400</td><td>该客户未配置 API 却点了推送</td></tr>
-      <tr><td class="mono">external_sync_failed</td><td>502</td><td>客户系统不可用，message 带原因</td></tr>
+      <tr><td class="mono">customer_api_disabled</td><td>400</td><td><b>V2 预留</b>：该客户未配置 API 却点了推送</td></tr>
+      <tr><td class="mono">external_sync_failed</td><td>502</td><td><b>V2 预留</b>：客户系统不可用</td></tr>
     </tbody>
   </table>
 
@@ -1571,7 +1850,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
         <tbody>
           <tr><td class="mono">review.decision</td><td>approve / reject</td></tr>
           <tr><td class="mono">review.reason_code</td><td>duplicate / not_reproducible / info_missing / not_a_bug / out_of_scope / other</td></tr>
-          <tr><td class="mono">link.state</td><td>pending / sent / fixed / rejected / unfixable</td></tr>
+          <tr><td class="mono">link.state</td><td>pending / sent / fixed / rejected / superseded</td></tr>
           <tr><td class="mono">batch.state</td><td>draft / sent / partial / done / cancelled</td></tr>
           <tr><td class="mono">event_type</td><td>state / submit / resubmit / review / external / regression / close / reopen / cancel</td></tr>
           <tr><td class="mono">assignments.finish_kind</td><td>done / cancelled</td></tr>
