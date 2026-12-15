@@ -1,0 +1,1612 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PerfBox 缺陷管理流程设计（v1.0 方案稿）</title>
+<style>
+  :root{
+    --ink:#0f172a; --ink2:#334155; --muted:#64748b; --line:#e2e8f0;
+    --bg:#f5f7fa; --panel:#ffffff; --blue:#1d4ed8; --blue-bg:#eff6ff;
+    --amber:#b45309; --amber-bg:#fffbeb; --red:#b91c1c; --red-bg:#fef2f2;
+    --green:#15803d; --green-bg:#f0fdf4; --violet:#6d28d9; --violet-bg:#f5f3ff;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:15px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1180px; margin:0 auto; padding:32px 24px 80px}
+  header.hero{
+    background:linear-gradient(135deg,#0f172a 0%,#1e3a5f 55%,#1d4ed8 100%);
+    color:#fff; border-radius:16px; padding:30px 32px 26px; margin-bottom:22px;
+    box-shadow:0 12px 30px rgba(15,23,42,.16);
+  }
+  header.hero h1{margin:0 0 8px; font-size:27px; letter-spacing:.5px}
+  header.hero p{margin:0; color:#cbd5e1; font-size:14px; max-width:900px}
+  .chips{display:flex; flex-wrap:wrap; gap:8px; margin-top:16px}
+  .chip{
+    font-size:12px; padding:3px 10px; border-radius:999px;
+    background:rgba(255,255,255,.12); border:1px solid rgba(255,255,255,.22); color:#e2e8f0;
+  }
+  .chip b{color:#fff; font-weight:600}
+  .notice{
+    background:#fffbeb; border:1px solid #fde68a; color:#7c2d12;
+    border-radius:10px; padding:12px 16px; font-size:13px; margin-bottom:22px;
+  }
+  .notice b{color:#9a3412}
+  nav.toc{
+    background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    padding:16px 20px; margin-bottom:26px;
+  }
+  nav.toc h2{margin:0 0 10px; font-size:13px; color:var(--muted); letter-spacing:1px; font-weight:600}
+  nav.toc ol{margin:0; padding-left:20px; columns:2; column-gap:32px; font-size:13.5px}
+  nav.toc li{margin:4px 0}
+  nav.toc a{color:var(--ink2); text-decoration:none}
+  nav.toc a:hover{color:var(--blue); text-decoration:underline}
+  section{
+    background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    padding:26px 30px; margin-bottom:20px;
+  }
+  h2.sec{
+    margin:0 0 6px; font-size:21px; letter-spacing:.4px;
+    padding-bottom:10px; border-bottom:2px solid #eef2f7;
+  }
+  h2.sec span.no{
+    display:inline-block; min-width:30px; margin-right:8px; color:var(--blue);
+    font-variant-numeric:tabular-nums;
+  }
+  h3{margin:24px 0 8px; font-size:16px}
+  h3:first-of-type{margin-top:16px}
+  h4{margin:16px 0 6px; font-size:14px; color:var(--ink2)}
+  p{margin:8px 0}
+  ul,ol{margin:8px 0; padding-left:22px}
+  li{margin:4px 0}
+  .lead{color:var(--ink2); font-size:14.5px}
+  code{
+    font:12.5px/1.6 ui-monospace,SFMono-Regular,Consolas,"Courier New",monospace;
+    background:#f1f5f9; border:1px solid #e2e8f0; border-radius:4px; padding:1px 5px;
+    color:#0f172a;
+  }
+  pre{
+    background:#0f172a; color:#e2e8f0; border-radius:10px; padding:14px 16px;
+    overflow:auto; font:12.5px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;
+    margin:10px 0;
+  }
+  pre code{background:none; border:0; padding:0; color:inherit}
+  table{border-collapse:collapse; width:100%; margin:10px 0; font-size:13px}
+  th,td{border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top}
+  th{background:#f8fafc; color:var(--ink2); font-weight:600; white-space:nowrap}
+  tbody tr:nth-child(even){background:#fcfdff}
+  td.mono,th.mono{font-family:ui-monospace,Consolas,monospace; font-size:12px; white-space:nowrap}
+  .tag{
+    display:inline-block; padding:0 7px; border-radius:999px; font-size:11px;
+    border:1px solid; white-space:nowrap; line-height:18px;
+  }
+  .t-blue{background:var(--blue-bg); color:var(--blue); border-color:#bfdbfe}
+  .t-amber{background:var(--amber-bg); color:var(--amber); border-color:#fde68a}
+  .t-red{background:var(--red-bg); color:var(--red); border-color:#fecaca}
+  .t-green{background:var(--green-bg); color:var(--green); border-color:#bbf7d0}
+  .t-violet{background:var(--violet-bg); color:var(--violet); border-color:#ddd6fe}
+  .t-gray{background:#f8fafc; color:#94a3b8; border-color:#e2e8f0}
+  .grid2{display:grid; grid-template-columns:1fr 1fr; gap:16px}
+  .grid3{display:grid; grid-template-columns:repeat(3,1fr); gap:14px}
+  .card{border:1px solid var(--line); border-radius:10px; padding:14px 16px; background:#fbfdff}
+  .card h4{margin:0 0 6px; font-size:13.5px; color:var(--ink)}
+  .card p{margin:4px 0; font-size:13px; color:var(--ink2)}
+  .callout{
+    border-left:3px solid var(--blue); background:#f8fbff; padding:10px 14px;
+    border-radius:0 8px 8px 0; margin:12px 0; font-size:13.5px; color:var(--ink2);
+  }
+  .callout.warn{border-left-color:#f59e0b; background:#fffdf5}
+  .callout.danger{border-left-color:#ef4444; background:#fffafa}
+  .callout b{color:var(--ink)}
+  .flow{background:#fbfdff; border:1px solid var(--line); border-radius:12px; padding:14px 10px 6px; overflow-x:auto}
+  .flow svg{display:block; width:100%; height:auto; min-width:880px}
+  .flow .legend{display:flex; flex-wrap:wrap; gap:16px; font-size:12px; color:var(--muted); padding:4px 10px 10px}
+  .flow .legend i{display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:5px; vertical-align:-1px}
+  .muted{color:var(--muted)}
+  .small{font-size:12.5px}
+  .nowrap{white-space:nowrap}
+  .kpi{display:inline-block; border:1px solid var(--line); border-radius:8px; padding:6px 12px; margin:2px 6px 2px 0; font-size:12px; background:#fff}
+  .kpi b{display:block; font-size:18px; color:var(--ink); font-variant-numeric:tabular-nums}
+  /* ---- 页面示意（静态线框，不是真实前端） ---- */
+  .mock{border:1px solid #cbd5e1; border-radius:10px; background:#fff; overflow:hidden; margin:12px 0; font-size:12px}
+  .mock-bar{background:#f1f5f9; border-bottom:1px solid #cbd5e1; padding:5px 10px; display:flex; gap:6px; align-items:center; color:#64748b; font-size:11px}
+  .mock-bar i{width:8px; height:8px; border-radius:50%; background:#cbd5e1; display:inline-block}
+  .mock-body{padding:10px 12px}
+  .mock-controls{display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:8px}
+  .mock-btn{border:1px solid #cbd5e1; background:#fff; border-radius:6px; padding:2px 9px; color:#334155; white-space:nowrap}
+  .mock-btn.primary{background:#1d4ed8; border-color:#1d4ed8; color:#fff}
+  .mock-btn.ghost{background:#eff6ff; border-color:#bfdbfe; color:#1d4ed8}
+  .mock-input{border:1px solid #cbd5e1; border-radius:6px; padding:2px 8px; color:#94a3b8; min-width:88px; background:#fff}
+  .mock-tabs{display:flex; border:1px solid #cbd5e1; border-radius:7px; overflow:hidden; margin-bottom:8px}
+  .mock-tab{flex:1; text-align:center; padding:5px 4px; border-right:1px solid #e2e8f0; color:#475569; white-space:nowrap}
+  .mock-tab:last-child{border-right:0}
+  .mock-tab.on{background:#eff6ff; color:#1d4ed8; font-weight:600}
+  .mock-tab b{margin-left:4px; font-variant-numeric:tabular-nums}
+  .mock-bulk{background:#f8fbff; border:1px dashed #bfdbfe; border-radius:6px; padding:4px 9px; display:flex; gap:8px; align-items:center; margin-bottom:8px; color:#1d4ed8}
+  .mock table{margin:0; font-size:11.5px}
+  .mock th{background:#f8fafc; padding:5px 7px; font-size:11px; white-space:nowrap}
+  .mock td{padding:5px 7px}
+  .mock .dim{color:#94a3b8}
+  .mock .link{color:#1d4ed8; text-decoration:underline}
+  .mock-split{display:grid; grid-template-columns:1fr 360px; gap:0}
+  .mock-list{border-right:1px solid #e2e8f0; padding:10px 12px}
+  .mock-drawer{padding:10px 12px; background:#fcfdff}
+  .mock-sec{border-top:1px dashed #e2e8f0; padding-top:7px; margin-top:8px}
+  .mock-sec:first-child{border-top:0; margin-top:0; padding-top:0}
+  .mock-label{color:#64748b; font-size:10.5px; letter-spacing:.4px; margin-bottom:3px}
+  .mock-radio{border:1px solid #cbd5e1; border-radius:6px; padding:5px 8px; margin:4px 0; background:#fff}
+  .mock-radio.on{border-color:#1d4ed8; background:#eff6ff; color:#1d4ed8}
+  .mock-kpis{display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-bottom:10px}
+  .mock-kpi{border:1px solid #e2e8f0; border-radius:8px; padding:7px 10px; background:#fff}
+  .mock-kpi b{display:block; font-size:17px}
+  .mock-kpi span{color:#94a3b8; font-size:10.5px}
+  .mock-cols{display:grid; grid-template-columns:repeat(3,1fr); gap:9px}
+  .mock-col{border:1px solid #e2e8f0; border-radius:8px; background:#f8fafc; padding:7px}
+  .mock-col h5{margin:0 0 6px; font-size:11px; color:#475569; display:flex; justify-content:space-between}
+  .mock-card{border:1px solid #e2e8f0; border-left:3px solid #f59e0b; border-radius:6px; background:#fff; padding:6px 8px; margin-bottom:6px; line-height:1.5}
+  .mock-card.ok{border-left-color:#15803d}
+  .mock-card.bad{border-left-color:#b91c1c}
+  footer{color:#94a3b8; font-size:12px; text-align:center; padding:18px 0 0}
+  @media (max-width:860px){
+    .grid2,.grid3,.mock-kpis,.mock-cols{grid-template-columns:1fr}
+    .mock-split{grid-template-columns:1fr}
+    .mock-list{border-right:0; border-bottom:1px solid #e2e8f0}
+    nav.toc ol{columns:1}
+    section{padding:20px 18px}
+  }
+  @media print{
+    body{background:#fff}
+    .wrap{max-width:none; padding:0}
+    section{break-inside:avoid; border-color:#ddd; box-shadow:none}
+    header.hero{box-shadow:none}
+    nav.toc{break-after:page}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <h1>PerfBox 缺陷管理流程设计</h1>
+  <p>把现在“三段脱节”的缺陷流程（提交审核 → 导出到客户系统 → 回来回归）收敛成 PerfBox 内可追溯的闭环。本文只做方案与原型，不改业务代码、不提交、不推送。</p>
+  <div class="chips">
+    <span class="chip">版本 <b>v1.0 方案稿</b></span>
+    <span class="chip">日期 <b>2026-12-15</b></span>
+    <span class="chip">基线 <b>public-https</b></span>
+    <span class="chip">范围 <b>缺陷 / 回归 / 权限 / 对接</b></span>
+    <span class="chip">交付 <b>设计文档 + 页面原型</b></span>
+  </div>
+</header>
+
+<div class="notice">
+  <b>基线说明：</b>任务给出的提交 <code>d4dec8e</code> 在仓库中不存在；<code>public-https</code> 分支实际 HEAD 为 <code>1bf0997</code>（比 <code>main</code> 的 <code>270a683</code> 多了公网接入、设备账号等提交）。已逐行比对：<b>缺陷、回归相关的代码与 main 完全一致</b>，本文结论对两个分支都成立。文中代码位置按工作区（main）文件标注。
+</div>
+
+<nav class="toc">
+  <h2>目录</h2>
+  <ol>
+    <li><a href="#s0">摘要：一句话结论</a></li>
+    <li><a href="#s1">现状盘点：能用的与缺的</a></li>
+    <li><a href="#s2">目标流程与状态机</a></li>
+    <li><a href="#s3">数据模型（增量、兼容）</a></li>
+    <li><a href="#s4">页面与操作（含原型）</a></li>
+    <li><a href="#s5">外部系统对接：手动 / API</a></li>
+    <li><a href="#s6">权限矩阵</a></li>
+    <li><a href="#s7">指标与边界</a></li>
+    <li><a href="#s8">分阶段落地 V1 / V2</a></li>
+    <li><a href="#s9">待确认问题</a></li>
+    <li><a href="#sa">附录：接口 / 错误码 / 枚举 / 代码索引</a></li>
+  </ol>
+</nav>
+
+<section id="s0">
+  <h2 class="sec"><span class="no">0</span>摘要：一句话结论</h2>
+  <p class="lead">
+    现在的 PerfBox 只记住了“缺陷当前是 6 个状态里的哪一个”，但<b>没有记住审核是谁、什么时候、因为什么过的；也没有记住这条缺陷送给了哪个客户、客户单号是多少、客户修好了没有</b>。
+    所以回归任务只能靠人脑记“这条可以回归了”，回归列表里已完成的还会显示成“已取消”。
+  </p>
+  <div class="grid3">
+    <div class="card">
+      <h4>不改什么</h4>
+      <p>不改 <code>bugs.state</code> 的 6 个值，不动执行端已发布的 0.3.x（App 继续按老状态显示）。</p>
+    </div>
+    <div class="card">
+      <h4>加什么</h4>
+      <p>加一层“业务阶段 stage” + 审核记录 + 送客户批次 + 客户单号绑定 + 统一时间线，全部增量。</p>
+    </div>
+    <div class="card">
+      <h4>先做什么</h4>
+      <p>V1 只做“审核 + 手动导出/回填 + 回归分配”闭环，客户系统有 API 后再上 V2 自动推送/拉状态。</p>
+    </div>
+  </div>
+  <div class="callout">
+    <b>核心判断：</b>客户系统是修复主战场，PerfBox 不复制它的工单、评论、附件、开发流转。PerfBox 只负责四件事：<b>缺陷提交与审核、送出去的凭据（批次 + 客户单号）、客户修没修好的结论、回归分配与结论</b>。
+  </div>
+</section>
+
+<section id="s1">
+  <h2 class="sec"><span class="no">1</span>现状盘点：能用的与缺的</h2>
+
+  <h3>1.1 三张核心表（缺陷 / 回归任务 / 执行）</h3>
+  <p><code>bugs</code>（storage.py L332-L362）：</p>
+  <table>
+    <thead><tr><th>字段</th><th>现在的含义</th><th>与目标流程的关系</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">id / bug_no</td><td>自增 id；<code>BUG-%06d</code> 编号</td><td><b>可直接当客户导出表的匹配键</b></td></tr>
+      <tr><td class="mono">title / description</td><td>标题、问题描述（执行端提交时带模板正文）</td><td>导出客户系统的主体内容</td></tr>
+      <tr><td class="mono">severity</td><td>blocker / critical / major / minor / trivial</td><td>需要按客户系统等级映射</td></tr>
+      <tr><td class="mono">probability / probability_detail</td><td>必现 / 高 / 偶现 / 极低 / 仅一次 + 具体次数</td><td>导出必带（客户最关心）</td></tr>
+      <tr><td class="mono">state</td><td>6 个状态，见 1.2</td><td><b>兼容层，不改值</b>；新流程另有 stage</td></tr>
+      <tr><td class="mono">source / run_id</td><td>manual（网页新建）/ run（执行端结单提交）</td><td>回归时能跳回原执行、原录像、原日志</td></tr>
+      <tr><td class="mono">case_id / case_no_snapshot / case_title_snapshot / module_snapshot</td><td>来源用例快照（用例改名/删除后仍显示原貌）</td><td>客户导出要带“所属模块 / 原用例步骤”</td></tr>
+      <tr><td class="mono">version_id / project_id</td><td>来源版本、项目（快照语义）</td><td>批次、看板、指标都按版本收敛</td></tr>
+      <tr><td class="mono">reporter_person_id</td><td>提交人（执行端提交时=执行人）</td><td><b>回归默认负责人</b>（已拍板）</td></tr>
+      <tr><td class="mono">assignee_person_id</td><td>处理人，<b>不是</b>回归人</td><td>与客户系统对接时可存客户侧处理人（可选）</td></tr>
+      <tr><td class="mono">environment</td><td>测试环境文本（工位/设备/包名/版本自动拼）</td><td>导出必带</td></tr>
+      <tr><td class="mono">resolution</td><td>处理说明 / 结论</td><td>回归不通过原因目前混在这里，需要拆开</td></tr>
+      <tr><td class="mono">closed_at / deleted_at</td><td>关闭时间、软删除</td><td>指标与列表沿用</td></tr>
+      <tr><td class="mono">client_uid</td><td>执行端幂等键（同一 run 内防重复提交）</td><td>与本文无关，保留</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">结论：<b>缺陷主体的字段足够支撑送客户</b>，缺的是“流程凭据”（谁审的、送给谁、客户单号、修没修好）。</p>
+
+  <p><code>bug_events</code>（storage.py L365-L372）：<code>bug_id / from_state / to_state / actor_person_id / comment / created_at / event_type('state'|'regression') / run_id</code>。
+  <b>它已经是时间线的雏形</b>，缺点是没有阶段、没有关联对象（哪次审核/哪个批次/哪个客户单），且“评论”事件没地方落。</p>
+
+  <p><code>assignments</code>（storage.py L184-L194）+ <code>runs</code>（L196-L275）：回归任务复用用例分配表，靠 <code>kind='regression' + bug_id</code> 区分；回归执行复用 <code>runs</code>，靠 <code>kind='regression'</code> 与用例统计隔离。这部分<b>设计合理，直接沿用</b>。</p>
+
+  <h3>1.2 现有状态机</h3>
+  <pre><code>pending 待确认 ──确认──> confirmed 已确认 ──开始修复──> fixing 修复中 ──改为待验证──> verifying 待验证 ──关闭──> closed 已关闭
+    │                        │                          │                            │
+    └──拒绝──> rejected      └──拒绝──> rejected         └──拒绝──> rejected           └──重新修复──> fixing
+closed ──重新打开──> confirmed          rejected ──重新打开──> pending</code></pre>
+  <p class="small muted">
+    位置：<code>storage.py L435-L440</code> 定义枚举与中文标签；<code>testapi.py L884-L915</code> 校验合法转换（白名单，非法直接 409）；前端 <code>test.js L3532</code> 另有同样的按钮映射。
+  </p>
+  <div class="callout warn">
+    <b>关键问题：</b>三个“中间态”全靠人手工点。—— 点“确认”不代表审核记录存在；点“开始修复”不代表缺陷真的送到了客户；点“改为待验证”也不知道客户是当天修好的还是三天前修好的。于是：
+    <ul>
+      <li>审核时长、送客户时长、客户修复时长<b>都算不出来</b>；</li>
+      <li>没人知道“还有几条审核通过了但没送给客户”；</li>
+      <li>回归列表分不清“已完成”和“被取消”（见 1.6 G7）。</li>
+    </ul>
+  </div>
+
+  <h3>1.3 现有页面</h3>
+  <table>
+    <thead><tr><th>页面</th><th>位置</th><th>现有能力</th><th>局限</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>缺陷管理</td><td class="mono">test.html L750-L825</td>
+        <td>按状态/严重级/概率/回归/项目/版本/关键字筛选；列表 11 列；上一页/下一页（50 条/页）；导出 Excel（按当前筛选、最多 1 万条）；手工新建缺陷</td>
+        <td>无阶段视角、无复选框、无批量操作、无客户列/单号列、无“已停留多久”</td>
+      </tr>
+      <tr>
+        <td>缺陷详情弹窗</td><td class="mono">test.html L1138-L1207</td>
+        <td>编辑标题/严重级/负责人/概率/环境/描述/结论；关联执行记录（回放/日志/录像/打包下载）；回归区块（分配/改派/取消）；流转记录；状态按钮</td>
+        <td>没有审核区、没有客户信息区、没有阶段进度；tester 只能看不能改</td>
+      </tr>
+      <tr>
+        <td>回归任务</td><td class="mono">test.html L822-L862</td>
+        <td>按状态（进行中/待回归/回归中/已取消）/负责人/项目/版本筛选；列表 10 列</td>
+        <td>只有列表没有看板；<b>完成的回归显示“已取消”</b>；看不到客户单号与轮次</td>
+      </tr>
+      <tr>
+        <td>统计报表</td><td class="mono">test.html L860 起</td>
+        <td>执行数/通过率/完成率/缺陷数/缺陷密度/回归次数与回归通过率</td>
+        <td>没有流程时长、没有“待回填/超期”类指标</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>1.4 现有权限</h3>
+  <table>
+    <thead><tr><th>位置</th><th>规则</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">testapi.py L4464</td><td><code>manage_bugs_state</code> 只给 admin/lead；<code>report_bug</code> 所有人；<code>assign_tasks</code> 只给 lead</td></tr>
+      <tr><td class="mono">testapi.py L4909-L4937</td><td>tester 有 GET/POST 白名单：能看 <code>bugs</code>、<code>bugs/mine</code>、<code>bugs/export</code>、<code>regressions</code>；能 <code>POST bugs</code>、<code>POST bugs/{id}/regression/result</code>；<b>不能 POST state、不能 PUT DELETE 缺陷</b></td></tr>
+      <tr><td class="mono">testapi.py L968-L979</td><td>tester 只能看“自己提交 / 自己负责 / 派给自己回归过”的缺陷（<code>_bug_visible</code>）</td></tr>
+      <tr><td class="mono">testapi.py L1035-L1079</td><td>只有 admin/lead 能分配回归；默认回归人=缺陷提交人；同一缺陷同时只能有一条进行中的回归；改派需显式 <code>reassign</code></td></tr>
+      <tr><td class="mono">testapi.py L1081-L1119</td><td>回归结论只能由任务执行人（或 admin/lead）回写；不通过必须填原因</td></tr>
+    </tbody>
+  </table>
+
+  <h3>1.5 可以直接复用的能力</h3>
+  <table>
+    <thead><tr><th>能力</th><th>位置</th><th>在新流程里的用法</th></tr></thead>
+    <tbody>
+      <tr><td>状态流转留痕</td><td><code>bug_events</code> + <code>store.bug_events()</code></td><td>扩成统一时间线（审核/批次/客户/回归都写这里）</td></tr>
+      <tr><td>回归任务模型</td><td><code>assignments(kind,bug_id)</code></td><td>原样用；补“轮次”“完成/取消”区分</td></tr>
+      <tr><td>回归执行链路</td><td><code>runs(kind='regression')</code>、录像、日志、回放</td><td>原样用；回归通过率从 <code>runs</code> 算</td></tr>
+      <tr><td>Excel 导出</td><td><code>testapi._export_bugs</code>（L685）+ <code>xlsxout.build_xlsx</code></td><td>复用同一套写表能力做“客户模板”</td></tr>
+      <tr><td>Excel 读取</td><td><code>caseimport._read_xlsx</code></td><td>回填客户表格时可复用，不必新写解析器</td></tr>
+      <tr><td>证据打包</td><td><code>_package_bug</code>（L1171 起，日志+录像 ZIP，自动分包）</td><td>客户要证据时，给批次里每条缺陷一个打包入口</td></tr>
+      <tr><td>看板/标签样式</td><td><code>.scope-tabs</code>、<code>.kpi</code>、<code>.board-people</code>、<code>.status-tag</code></td><td>阶段标签、KPI、人员泳道直接沿用视觉</td></tr>
+      <tr><td>统计口径</td><td><code>store.stats_summary</code></td><td>回归指标已单列，不污染用例通过率</td></tr>
+    </tbody>
+  </table>
+
+  <h3>1.6 差距清单（按影响排序）</h3>
+  <table>
+    <thead><tr><th style="width:44px">#</th><th>缺什么</th><th>造成的实际问题</th><th>本方案对应</th></tr></thead>
+    <tbody>
+      <tr><td>G1</td><td>没有审核记录</td><td>谁审的、什么时候审的、是否改过严重级，全查不到；审核时长无法统计</td><td>§3 <code>bug_reviews</code> + 审核抽屉</td></tr>
+      <tr><td>G2</td><td>驳回没原因、没去向</td><td>提交人只看到“已拒绝”，不知道为什么；改完不知道要不要再提交</td><td>阶段 <code>review_rejected</code> + 原因必填</td></tr>
+      <tr><td>G3</td><td>没有“送客户批次”</td><td>这一版送了哪 20 条、谁导出的、什么时候送的，无法回答；重复导出容易漏/重</td><td>§3 <code>bug_external_batches</code></td></tr>
+      <tr><td>G4</td><td>没有客户单号</td><td>客户问“你们那条对应我们哪个单”，只能翻聊天记录</td><td>§3 <code>bug_external_links.issue_no</code></td></tr>
+      <tr><td>G5</td><td>客户状态不可见</td><td>只能靠人问客户“修好没”，PerfBox 里状态靠手点</td><td>阶段 <code>sent → to_regress</code> + 回填/同步</td></tr>
+      <tr><td>G6</td><td>无法区分“审核驳回”和“客户拒绝修复”</td><td>都落在 <code>rejected</code>，看列表以为是同一件事</td><td>两个阶段 + <code>reject_source</code></td></tr>
+      <tr><td>G7</td><td>回归完成与取消都写 <code>state=2</code></td><td><code>list_regressions</code> 把 2 一律显示“已取消”，<b>已通过的回归在列表里是“已取消”</b></td><td>新增 <code>assignments.finish_kind</code>（done/cancelled）</td></tr>
+      <tr><td>G8</td><td>回归没有轮次</td><td>客户修了两轮、回归三次，历史混在一起，看不出“第几轮”</td><td><code>round_no</code> + 时间线</td></tr>
+      <tr><td>G9</td><td>列表没有批量能力</td><td>审核、送客户只能一条条点，20 条缺陷要点 20 次</td><td>复选框 + 批量条 + 批量接口</td></tr>
+      <tr><td>G10</td><td>没有停留时长/超期</td><td>“审核通过 3 天还没送客户”没人发现</td><td><code>stage_since</code> + 指标/提醒</td></tr>
+      <tr><td>G11</td><td>tester 不能改自己的缺陷</td><td>被驳回后无法修改再提交，只能让 lead 代改或重开一条</td><td>放开“本人 + 待审核/已驳回”编辑</td></tr>
+      <tr><td>G12</td><td>没有客户维度</td><td>多个客户时批次、单号、状态混在一起</td><td><code>bug_customers</code> + 客户筛选</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="s2">
+  <h2 class="sec"><span class="no">2</span>目标流程与状态机</h2>
+
+  <h3>2.1 端到端流程图</h3>
+  <div class="flow">
+    <svg viewBox="0 0 1240 470" role="img" aria-label="缺陷流程状态机">
+      <defs>
+        <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"></path>
+        </marker>
+      </defs>
+
+      <g stroke="#94a3b8" stroke-width="1.6" fill="none" marker-end="url(#arw)">
+        <path d="M210,88 H276"></path>
+        <path d="M110,116 V196"></path>
+        <path d="M450,88 H516"></path>
+        <path d="M520,104 H490 V228 H454"></path>
+        <path d="M690,88 H756"></path>
+        <path d="M930,88 H996"></path>
+        <path d="M1085,116 V336"></path>
+        <path d="M1030,116 V270 H845 V336"></path>
+        <path d="M800,340 V288 H620 V118"></path>
+      </g>
+      <g stroke="#94a3b8" stroke-width="1.4" fill="none" stroke-dasharray="5 4" marker-end="url(#arw)">
+        <path d="M185,200 V118"></path>
+        <path d="M365,200 V118"></path>
+      </g>
+
+      <g font-size="11" fill="#475569" stroke="#ffffff" stroke-width="3" style="paint-order:stroke">
+        <text x="216" y="80">审核通过</text>
+        <text x="116" y="158">驳回</text>
+        <text x="192" y="172">修改后重新提交</text>
+        <text x="456" y="80">生成批次</text>
+        <text x="497" y="150">客户拒绝/不修</text>
+        <text x="694" y="80">回填已修复</text>
+        <text x="934" y="80">分配回归</text>
+        <text x="1096" y="240">回归通过</text>
+        <text x="860" y="262">回归不通过</text>
+        <text x="664" y="314">重新送客户（第 N 轮）</text>
+        <text x="372" y="170">重送</text>
+      </g>
+
+      <g text-anchor="middle" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif">
+        <g>
+          <rect x="40" y="60" width="170" height="56" rx="10" fill="#eff6ff" stroke="#bfdbfe"></rect>
+          <text x="125" y="83" font-size="13" font-weight="600" fill="#1d4ed8">① 待审核</text>
+          <text x="125" y="101" font-size="10.5" fill="#64748b">state = pending</text>
+        </g>
+        <g>
+          <rect x="280" y="60" width="170" height="56" rx="10" fill="#eff6ff" stroke="#bfdbfe"></rect>
+          <text x="365" y="83" font-size="13" font-weight="600" fill="#1d4ed8">③ 待送客户</text>
+          <text x="365" y="101" font-size="10.5" fill="#64748b">state = confirmed</text>
+        </g>
+        <g>
+          <rect x="520" y="60" width="170" height="56" rx="10" fill="#fff7ed" stroke="#fed7aa"></rect>
+          <text x="605" y="83" font-size="13" font-weight="600" fill="#b45309">④ 已送客户</text>
+          <text x="605" y="101" font-size="10.5" fill="#64748b">state = fixing</text>
+        </g>
+        <g>
+          <rect x="760" y="60" width="170" height="56" rx="10" fill="#fffbeb" stroke="#fde68a"></rect>
+          <text x="845" y="83" font-size="13" font-weight="600" fill="#b45309">⑥ 待回归</text>
+          <text x="845" y="101" font-size="10.5" fill="#64748b">state = verifying</text>
+        </g>
+        <g>
+          <rect x="1000" y="60" width="170" height="56" rx="10" fill="#f0fdf4" stroke="#bbf7d0"></rect>
+          <text x="1085" y="83" font-size="13" font-weight="600" fill="#15803d">⑦ 回归中</text>
+          <text x="1085" y="101" font-size="10.5" fill="#64748b">verifying + 任务进行中</text>
+        </g>
+        <g>
+          <rect x="40" y="200" width="170" height="56" rx="10" fill="#f8fafc" stroke="#cbd5e1"></rect>
+          <text x="125" y="223" font-size="13" font-weight="600" fill="#475569">② 审核驳回</text>
+          <text x="125" y="241" font-size="10.5" fill="#64748b">state = rejected</text>
+        </g>
+        <g>
+          <rect x="280" y="200" width="170" height="56" rx="10" fill="#fef2f2" stroke="#fecaca"></rect>
+          <text x="365" y="223" font-size="13" font-weight="600" fill="#b91c1c">⑤ 客户拒绝/不修</text>
+          <text x="365" y="241" font-size="10.5" fill="#64748b">state = rejected</text>
+        </g>
+        <g>
+          <rect x="760" y="340" width="170" height="56" rx="10" fill="#fef2f2" stroke="#fecaca"></rect>
+          <text x="845" y="363" font-size="13" font-weight="600" fill="#b91c1c">⑨ 回归不通过</text>
+          <text x="845" y="381" font-size="10.5" fill="#64748b">state = fixing</text>
+        </g>
+        <g>
+          <rect x="1000" y="340" width="170" height="56" rx="10" fill="#f0fdf4" stroke="#bbf7d0"></rect>
+          <text x="1085" y="363" font-size="13" font-weight="600" fill="#15803d">⑧ 回归通过·关闭</text>
+          <text x="1085" y="381" font-size="10.5" fill="#64748b">state = closed</text>
+        </g>
+      </g>
+
+      <g font-size="11" fill="#94a3b8" text-anchor="start">
+        <text x="40" y="46">tester 提交（执行端失败必填 / 网页手工新建）</text>
+      </g>
+    </svg>
+    <div class="legend">
+      <span><i style="background:#bfdbfe"></i>审核段</span>
+      <span><i style="background:#fed7aa"></i>客户段</span>
+      <span><i style="background:#bbf7d0"></i>回归段</span>
+      <span><i style="background:#fecaca"></i>异常/退回</span>
+      <span>实线＝主流程</span>
+      <span>虚线＝驳回重提 / 客户拒绝后重送</span>
+      <span class="muted">（已关闭重开见 2.3 转换表）</span>
+    </div>
+  </div>
+
+  <h3>2.2 阶段定义（谁在什么时候推进它）</h3>
+  <table>
+    <thead><tr><th style="width:36px">#</th><th>阶段（stage）</th><th>中文</th><th>进入条件</th><th>谁能推进</th><th>退出动作</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>①</td><td class="mono">pending_review</td><td><span class="tag t-blue">待审核</span></td>
+        <td>缺陷创建成功（执行端结单提交或网页手工新建）</td>
+        <td>tester 提交；lead 审核</td>
+        <td>通过 → ③；驳回 → ②；提交人修改（仍在 ①）</td>
+      </tr>
+      <tr>
+        <td>②</td><td class="mono">review_rejected</td><td><span class="tag t-gray">审核驳回</span></td>
+        <td>lead 审核驳回且填写原因</td>
+        <td>lead 驳回；tester 修改后重提</td>
+        <td>重新提交 → ①；lead 作废 → ⑩</td>
+      </tr>
+      <tr>
+        <td>③</td><td class="mono">to_send</td><td><span class="tag t-blue">待送客户</span></td>
+        <td>审核通过（可同时修正严重级）</td>
+        <td>lead 生成送客户批次并导出</td>
+        <td>批次标记已送出 → ④；客户拒绝 → ⑤</td>
+      </tr>
+      <tr>
+        <td>④</td><td class="mono">sent</td><td><span class="tag t-amber">客户修复中</span></td>
+        <td>缺陷被加入批次并标记“已送出”（或回填了客户单号）</td>
+        <td>lead 回填/同步客户状态</td>
+        <td>客户已修复 → ⑥；客户拒绝/不修 → ⑤；回归不通过重送 → ④（轮次+1）</td>
+      </tr>
+      <tr>
+        <td>⑤</td><td class="mono">customer_rejected</td><td><span class="tag t-red">客户拒绝/不修</span></td>
+        <td>客户状态回填为“拒绝 / 不修复 / 重复”</td>
+        <td>lead 决定出路</td>
+        <td>转内部处理或作废 → ⑩；重新送 → ③</td>
+      </tr>
+      <tr>
+        <td>⑥</td><td class="mono">to_regress</td><td><span class="tag t-amber">待回归</span></td>
+        <td>lead 标记客户已修复（可带客户单号）</td>
+        <td>lead 分配回归任务</td>
+        <td>分配后保持 ⑥；执行开始 → ⑦；直接关闭 → ⑧（需填原因）</td>
+      </tr>
+      <tr>
+        <td>⑦</td><td class="mono">regressing</td><td><span class="tag t-green">回归中</span></td>
+        <td>回归任务出现执行中的 run（或执行端点开始）</td>
+        <td>tester 执行并回写结论</td>
+        <td>通过 → ⑧；不通过 → ⑨</td>
+      </tr>
+      <tr>
+        <td>⑧</td><td class="mono">closed</td><td><span class="tag t-green">已关闭</span></td>
+        <td>回归通过；或 lead 手工关闭并填原因</td>
+        <td>lead 可重开</td>
+        <td>重开 → ③（再送客户）或 ⑥（直接再回归）</td>
+      </tr>
+      <tr>
+        <td>⑨</td><td class="mono">regress_failed</td><td><span class="tag t-red">回归不通过</span></td>
+        <td>回归结论 fail（原因必填）</td>
+        <td>lead 决定重新送客户</td>
+        <td>新建批次重送 → ④（轮次+1）；判不修 → ⑩</td>
+      </tr>
+      <tr>
+        <td>⑩</td><td class="mono">cancelled</td><td><span class="tag t-gray">已作废</span></td>
+        <td>lead 判定重复/非缺陷/不再修复</td>
+        <td>lead</td>
+        <td>重开 → ①（重新审核）</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="callout">
+    <b>一句话记法：</b>①②是“内部审核段”，③④⑤是“客户段”，⑥⑦⑧⑨是“回归段”，⑩是终点。<b>只有 ④→⑥ 这一步依赖客户</b>，其余全在 PerfBox 内可完成。
+  </div>
+
+  <h3>2.3 阶段转换表（后端校验的唯一依据）</h3>
+  <table>
+    <thead><tr><th>从</th><th>到</th><th>触发动作（按钮）</th><th>角色</th><th>校验</th><th>时间线事件</th></tr></thead>
+    <tbody>
+      <tr><td>—</td><td>①</td><td>提交缺陷 / 重新提交</td><td>tester</td><td>标题、严重级必填；驳回重提必须带修改记录</td><td><code>submit</code></td></tr>
+      <tr><td>①</td><td>③</td><td>审核通过</td><td>lead</td><td>缺陷存在、属于本项目；可顺带改严重级/概率；写一条审核记录</td><td><code>review:approve</code></td></tr>
+      <tr><td>①</td><td>②</td><td>审核驳回</td><td>lead</td><td><b>原因必填</b>（下拉原因码 + 说明）</td><td><code>review:reject</code></td></tr>
+      <tr><td>②</td><td>①</td><td>修改后重新提交</td><td>tester（本人）</td><td>只能改自己提交的；必须有字段变更</td><td><code>resubmit</code></td></tr>
+      <tr><td>③ / ⑨</td><td>④</td><td>生成批次 → 标记已送出</td><td>lead</td><td>批次内至少 1 条；同一缺陷不能同时存在两个未关闭批次</td><td><code>external:send</code>（带批次号）</td></tr>
+      <tr><td>④</td><td>⑥</td><td>回填：客户已修复</td><td>lead</td><td>必须已有客户单号或勾选“无单号（线下修复）”</td><td><code>external:fixed</code></td></tr>
+      <tr><td>④</td><td>⑤</td><td>回填：客户拒绝 / 不修复</td><td>lead</td><td>原因必填</td><td><code>external:rejected</code></td></tr>
+      <tr><td>⑤</td><td>③</td><td>重新送客户</td><td>lead</td><td>清除上一轮“拒绝”标记，批次轮次 +1</td><td><code>external:resend</code></td></tr>
+      <tr><td>⑥</td><td>⑦</td><td>（自动）回归开始</td><td>tester</td><td>回归 run 创建成功</td><td><code>regression:start</code></td></tr>
+      <tr><td>⑥ / ⑦</td><td>⑧</td><td>回归通过</td><td>任务执行人 / lead</td><td>存在 active 回归任务；结论 pass</td><td><code>regression:pass</code></td></tr>
+      <tr><td>⑥ / ⑦</td><td>⑨</td><td>回归不通过</td><td>任务执行人 / lead</td><td>存在 active 回归任务；<b>原因必填</b></td><td><code>regression:fail</code></td></tr>
+      <tr><td>⑥</td><td>⑧</td><td>免回归关闭（例外）</td><td>lead</td><td>必须选择原因：客户自测通过/不涉及复现路径/重复缺陷</td><td><code>close:manual</code></td></tr>
+      <tr><td>⑧</td><td>③ / ⑥</td><td>重开</td><td>lead</td><td>必须填原因；<code>reopened_count + 1</code></td><td><code>reopen</code></td></tr>
+      <tr><td>任意非终态</td><td>⑩</td><td>作废</td><td>lead</td><td>原因必填；有 active 回归任务时先取消任务</td><td><code>cancel</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3>2.4 两层状态：为什么不动 <code>state</code></h3>
+  <p>
+    已发布的执行端（0.3.x）会把缺陷状态画成「待确认 / 已确认 / 修复中 / 待验证 / 已关闭 / 已拒绝」，服务端 <code>BUG_STATES</code> 又是白名单。直接改枚举会让老 App 显示空白、老统计口径失效、旧数据要重写。
+    所以采用<b>“stage 是业务真相，state 是兼容投影”</b>：新界面只看 stage，老接口/老 App 仍看 state，两者由同一个写入函数保证同步。
+  </p>
+  <table>
+    <thead><tr><th>业务阶段 stage</th><th>投影 state</th><th>执行端（老版本）会显示</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">pending_review</td><td class="mono">pending</td><td>待确认</td><td>文字与“待审核”略有差异，功能不受影响；下次 App 版本统一文案</td></tr>
+      <tr><td class="mono">review_rejected</td><td class="mono">rejected</td><td>已拒绝</td><td>“拒绝”来自审核，可在详情看到原因</td></tr>
+      <tr><td class="mono">to_send</td><td class="mono">confirmed</td><td>已确认</td><td>审核通过，尚未送出</td></tr>
+      <tr><td class="mono">sent</td><td class="mono">fixing</td><td>修复中</td><td>已送客户，等待客户修复</td></tr>
+      <tr><td class="mono">customer_rejected</td><td class="mono">rejected</td><td>已拒绝</td><td>来源是客户而非审核，靠 stage / 时间线区分</td></tr>
+      <tr><td class="mono">to_regress</td><td class="mono">verifying</td><td>待验证</td><td>客户已修复，等回归</td></tr>
+      <tr><td class="mono">regressing</td><td class="mono">verifying</td><td>待验证</td><td>App 任务卡仍能正常显示（只认 fixing/verifying）</td></tr>
+      <tr><td class="mono">regress_failed</td><td class="mono">fixing</td><td>修复中</td><td>与“已送客户”同 state，靠 stage 区分</td></tr>
+      <tr><td class="mono">closed</td><td class="mono">closed</td><td>已关闭</td><td>—</td></tr>
+      <tr><td class="mono">cancelled</td><td class="mono">rejected</td><td>已拒绝</td><td>作废原因写时间线与 <code>resolution</code></td></tr>
+    </tbody>
+  </table>
+  <div class="callout warn">
+    <b>实现纪律（必须守住）：</b>任何阶段变化只能走 <code>store.set_bug_stage(bug_id, stage, actor, note, event_type, ref)</code> 一个入口，由它在一个事务里同时更新 <code>bugs.stage</code>、<code>bugs.stage_since</code>、<code>bugs.state</code>、<code>bug_events</code>。
+    禁止业务代码直接 <code>UPDATE bugs SET state=...</code>，否则两套状态必然漂移。
+  </div>
+
+  <h3>2.5 关键规则（先把边界说死）</h3>
+  <table>
+    <thead><tr><th style="width:150px">规则</th><th>结论</th><th>原因</th></tr></thead>
+    <tbody>
+      <tr><td>审核能不能跳</td><td><b>不能跳</b>。任何缺陷必须先过 ①→③ 才能送客户。</td><td>客户系统的单必须能追到“谁批的”，否则出了问题无法回查</td></tr>
+      <tr><td>一条缺陷能不能送多个客户</td><td><b>允许</b>，但每条客户单独立一条 link（不同客户/不同批次）。</td><td>同一问题可能同时报给甲方和集成商；状态按客户单分别回写，缺陷阶段取“最靠后”的一条</td></tr>
+      <tr><td>客户拒绝后怎么办</td><td>进 ⑤，lead 三选一：作废 / 改内部处理 / 重新送（换单号或换客户）。</td><td>客户不修也是有效结论，不能让它卡在“修复中”</td></tr>
+      <tr><td>回归失败后是否重新送</td><td><b>默认重新送</b>（阶段 ⑨→④，轮次+1，关联原单号）；lead 也可判“不修”作废。</td><td>回归失败意味着客户没修好，正常动作是退回客户；但也要允许商务上放弃</td></tr>
+      <tr><td>没有客户单号能不能标记已修复</td><td><b>可以</b>，必须勾选“无单号（线下修复）”并填说明。</td><td>现实里客户可能只在群里回一句“好了”，不能因为这个卡住回归</td></tr>
+      <tr><td>回归任务并行</td><td>沿用现状：同一缺陷同时只允许一条进行中的回归；改派取消旧任务。</td><td>已拍板，避免同一缺陷两套结论</td></tr>
+      <tr><td>超时怎么处理</td><td>只提示不阻断：①超 24h 未审、③超 24h 未送、④超 7 天未回填、⑥超 48h 未回归 → 列表标红 + 指标卡。</td><td>客户节奏不可控，硬卡会把流程卡死</td></tr>
+      <tr><td>已关闭的重开</td><td>重开到 ③（再送一次）或 ⑥（客户已口头确认修好，直接回归）。</td><td>复现类问题常见“又出现了”，需要重新走客户</td></tr>
+    </tbody>
+  </table>
+
+  <h3>2.6 刻意不做的状态</h3>
+  <p class="small">
+    不引入「客户已受理 / 客户已排期 / 客户开发中 / 客户待发版 / 客户已发版」这类客户内部状态。原因：这些状态客户系统里才有，PerfBox 复制一份只会两边不一致。
+    PerfBox 对客户侧只保留 4 个粗粒度结论：<span class="tag t-amber">已送出</span> <span class="tag t-green">已修复</span> <span class="tag t-red">拒绝/不修</span> <span class="tag t-gray">无单号线下修</span>。需要细节时走“客户单号”跳转到客户系统。
+  </p>
+</section>
+
+<section id="s3">
+  <h2 class="sec"><span class="no">3</span>数据模型（增量、兼容）</h2>
+
+  <h3>3.1 设计原则</h3>
+  <ul>
+    <li><b>只加不删</b>：不改 <code>bugs.state</code> 枚举、不重命名现有列、不动历史行语义。</li>
+    <li><b>流程凭据独立成表</b>：审核、批次、客户单号各一张，能一对多（一条缺陷多轮、多个客户）。</li>
+    <li><b>时间线只有一条</b>：全部事件写进 <code>bug_events</code>，不另建“操作日志”表，避免详情页要拼三处数据。</li>
+    <li><b>阶段可缓存、可重算</b>：<code>bugs.stage</code> 是为了筛选和排序，任何时候都能从审核/批次/回归记录重算出来。</li>
+  </ul>
+
+  <h3>3.2 新增表（5 张）</h3>
+  <pre><code>-- ① 客户系统登记（V1 只用于批次归属；V2 存接口配置）
+CREATE TABLE IF NOT EXISTS bug_customers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,                 -- 客户/系统名称，如“XX 客户缺陷平台”
+    code TEXT DEFAULT '',               -- 短码，用于批次号与导出文件名
+    project_id INTEGER DEFAULT 0,       -- 0 = 全项目通用
+    active INTEGER NOT NULL DEFAULT 1,
+    api_enabled INTEGER NOT NULL DEFAULT 0,
+    api_kind TEXT DEFAULT '',           -- '' | 'generic' | 'jira' | 'zentao' ...
+    api_base TEXT DEFAULT '',           -- 例：https://bug.customer.local/api
+    api_token TEXT DEFAULT '',          -- 只存密文/占位，见 §5.2
+    field_map TEXT DEFAULT '',          -- JSON：PerfBox 字段 -> 客户字段
+    status_map TEXT DEFAULT '',         -- JSON：客户状态 -> fixed/rejected/sent
+    severity_map TEXT DEFAULT '',       -- JSON：PerfBox 严重级 -> 客户等级
+    note TEXT DEFAULT '',
+    created_at REAL, updated_at REAL
+);
+
+-- ② 审核记录（一次审核一行，驳回后重提可再产生一行）
+CREATE TABLE IF NOT EXISTS bug_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bug_id INTEGER NOT NULL,
+    reviewer_person_id INTEGER DEFAULT 0,
+    decision TEXT NOT NULL,             -- 'approve' | 'reject'
+    reason_code TEXT DEFAULT '',        -- 见附录 C
+    reason TEXT DEFAULT '',             -- 自由说明，驳回时必填
+    severity_before TEXT DEFAULT '',
+    severity_after TEXT DEFAULT '',
+    created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_bug_reviews_bug ON bug_reviews(bug_id, created_at);
+
+-- ③ 送客户批次（一次导出/推送 = 一个批次）
+CREATE TABLE IF NOT EXISTS bug_external_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_no TEXT NOT NULL DEFAULT '',  -- SND-20261215-01
+    customer_id INTEGER NOT NULL DEFAULT 0,
+    project_id INTEGER DEFAULT 0,
+    version_id INTEGER DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'draft',-- draft/sent/partial/done/cancelled
+    format TEXT DEFAULT 'xlsx',         -- xlsx | csv | api
+    exported_by INTEGER DEFAULT 0,
+    exported_at REAL DEFAULT 0,
+    sent_at REAL DEFAULT 0,
+    item_count INTEGER DEFAULT 0,
+    filled_count INTEGER DEFAULT 0,     -- 已回填客户单号的条数（缓存）
+    file_name TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_bug_batches_state
+    ON bug_external_batches(state, created_at);
+
+-- ④ 客户单号绑定（一条缺陷在一个客户/一轮修复下的一行）
+CREATE TABLE IF NOT EXISTS bug_external_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bug_id INTEGER NOT NULL,
+    batch_id INTEGER DEFAULT 0,
+    customer_id INTEGER DEFAULT 0,
+    issue_no TEXT DEFAULT '',           -- 客户单号，可先空后补
+    issue_url TEXT DEFAULT '',          -- 客户系统直达链接（V2 自动生成）
+    state TEXT NOT NULL DEFAULT 'pending', -- pending/sent/fixed/rejected/unfixable
+    round_no INTEGER NOT NULL DEFAULT 1,
+    sent_at REAL DEFAULT 0,
+    customer_status TEXT DEFAULT '',    -- 客户系统原始状态文本
+    customer_status_at REAL DEFAULT 0,  -- 客户状态最近一次变化时间
+    last_sync_at REAL DEFAULT 0,
+    sync_state TEXT DEFAULT '',         -- '' | 'ok' | 'failed'
+    sync_error TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_links_batch
+    ON bug_external_links(batch_id, bug_id) WHERE batch_id &gt; 0;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_links_issue
+    ON bug_external_links(customer_id, issue_no) WHERE issue_no &lt;&gt; '';
+CREATE INDEX IF NOT EXISTS idx_bug_links_bug ON bug_external_links(bug_id);
+
+-- ⑤ 对接调用日志（V2；V1 手动导出不写本表）
+CREATE TABLE IF NOT EXISTS bug_push_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER DEFAULT 0,
+    link_id INTEGER DEFAULT 0,
+    action TEXT NOT NULL,               -- create_issue / update_status / pull_status
+    attempt INTEGER NOT NULL DEFAULT 1,
+    ok INTEGER NOT NULL DEFAULT 0,
+    idem_key TEXT DEFAULT '',           -- 幂等键，唯一
+    request TEXT DEFAULT '',
+    status_code INTEGER DEFAULT 0,
+    response TEXT DEFAULT '',
+    created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_push_idem
+    ON bug_push_logs(idem_key) WHERE idem_key &lt;&gt; '';</code></pre>
+
+  <h3>3.3 现有表新增列（全部带默认值，老库平滑升级）</h3>
+  <table>
+    <thead><tr><th>表</th><th>新列</th><th>默认</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><td rowspan="7" class="mono">bugs</td><td class="mono">stage</td><td class="mono">''</td><td>业务阶段（§2.2 的 10 个值），列表/看板/指标的直接筛选列</td></tr>
+      <tr><td class="mono">stage_since</td><td class="mono">0</td><td>进入当前阶段的时间；“停留时长”“超期标红”都靠它</td></tr>
+      <tr><td class="mono">review_state</td><td class="mono">''</td><td>最近一次审核结论（pending/approved/rejected），避免列表页每行子查询</td></tr>
+      <tr><td class="mono">customer_id</td><td class="mono">0</td><td>主客户（多客户时取最近一次送出的客户），列表筛选用</td></tr>
+      <tr><td class="mono">external_issue_no</td><td class="mono">''</td><td>主客户单号（冗余展示，详情以 links 为准）</td></tr>
+      <tr><td class="mono">external_status</td><td class="mono">''</td><td>客户结论：sent/fixed/rejected/unfixable</td></tr>
+      <tr><td class="mono">reopened_count</td><td class="mono">0</td><td>重开次数，用于识别“反复复现”的缺陷</td></tr>
+      <tr><td rowspan="3" class="mono">bug_events</td><td class="mono">stage</td><td class="mono">''</td><td>事件发生后所处阶段，时间线按阶段分组</td></tr>
+      <tr><td class="mono">ref_type</td><td class="mono">''</td><td>review / batch / link / run / assignment</td></tr>
+      <tr><td class="mono">ref_id</td><td class="mono">0</td><td>关联对象 id，点击事件可跳到审核记录/批次/客户单/执行</td></tr>
+      <tr><td rowspan="2" class="mono">assignments</td><td class="mono">round_no</td><td class="mono">1</td><td>第几轮回归（同一缺陷多次回归）</td></tr>
+      <tr><td class="mono">finish_kind</td><td class="mono">''</td><td>done / cancelled，<b>修掉“完成显示已取消”的现有问题</b></td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">
+    新增列走现有迁移方式 <code>_ensure_column</code>（storage.py L615，和 <code>bugs.probability</code> 同一套写法）；新表直接写进 <code>SCHEMA</code>，启动时 <code>CREATE TABLE IF NOT EXISTS</code> 自动建，无需手工执行 SQL。
+  </p>
+
+  <h3>3.4 索引与约束（防重复的关键）</h3>
+  <ul>
+    <li><code>UNIQUE(batch_id, bug_id)</code>：同一批次里一条缺陷只能出现一次，重复点“送出”不会产生两条 link。</li>
+    <li><code>UNIQUE(customer_id, issue_no)</code>：同一个客户单号不能绑到两条缺陷上，回填时重复会当场报错。</li>
+    <li><code>UNIQUE(idem_key)</code>（push_logs）：V2 推送重试时用幂等键去重。</li>
+    <li><code>idx_bugs_stage(stage, stage_since)</code>：阶段标签页与“最久未处理”排序。</li>
+  </ul>
+
+  <h3>3.5 唯一写入口：<code>set_bug_stage</code>（伪代码，供开发对照）</h3>
+  <pre><code>STAGE_STATE = {
+  'pending_review': 'pending',  'review_rejected': 'rejected',
+  'to_send': 'confirmed',       'sent': 'fixing',
+  'customer_rejected': 'rejected',
+  'to_regress': 'verifying',    'regressing': 'verifying',
+  'regress_failed': 'fixing',   'closed': 'closed', 'cancelled': 'rejected',
+}
+
+def set_bug_stage(bug_id, stage, actor_person_id, note='',
+                  event_type='stage', ref_type='', ref_id=0):
+    """一个事务里改 stage / state / stage_since，并写一条时间线。"""
+    with lock, db:
+        row = SELECT * FROM bugs WHERE id=?
+        if not row or row['stage'] == stage:      # 幂等：重复点击不重复记事件
+            return row
+        now = time.time()
+        new_state = STAGE_STATE[stage]
+        UPDATE bugs SET stage=?, stage_since=?, state=?, updated_at=?,
+               closed_at = CASE WHEN ?='closed' THEN ? ELSE 0 END
+         WHERE id=?
+        INSERT INTO bug_events(bug_id, from_state, to_state, stage,
+               actor_person_id, comment, created_at, event_type,
+               ref_type, ref_id)
+        VALUES(row.id, row.state, new_state, stage, actor, note, now,
+               event_type, ref_type, ref_id)
+    return get_bug(bug_id)</code></pre>
+  <p class="small">
+    配套的“阶段不变但补字段”的操作（回填单号、更新客户状态、写审核记录）也应在同一事务里更新 <code>bugs.external_issue_no / external_status / review_state</code>，并补一条 <code>event_type='external'/'review'</code> 的时间线，<b>但不改变 stage</b>（除 ④→⑥ 等明确推进）。
+  </p>
+
+  <h3>3.6 迁移与历史数据回填</h3>
+  <table>
+    <thead><tr><th>场景</th><th>处理</th></tr></thead>
+    <tbody>
+      <tr><td>新库</td><td><code>SCHEMA</code> 建表 + 新列，<code>stage</code> 由创建逻辑写入 <code>pending_review</code></td></tr>
+      <tr><td>老库升级</td><td>启动时 <code>_ensure_column</code> 补列（默认为空）；新表自动创建</td></tr>
+      <tr>
+        <td>历史缺陷的 stage</td>
+        <td>一次性回填（用 <code>app_meta</code> 里的 <code>bug_stage_backfill_v1</code> 做幂等开关）：
+          <pre><code>pending   → pending_review
+confirmed → to_send
+fixing    → 最近一条 regression 结论是 fail ? regress_failed : sent
+verifying → 有 active 回归任务 ? regressing : to_regress
+closed    → closed
+rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_rejected</code></pre>
+          <code>stage_since</code> 取 <code>updated_at</code>（closed 取 <code>closed_at</code>），不臆造更早时间。
+        </td>
+      </tr>
+      <tr><td>历史审核/批次/客户单号</td><td><b>不补</b>。没有就是没有，详情页显示“历史缺陷，无审核记录”，避免假数据污染指标。</td></tr>
+      <tr><td>指标基线</td><td>写 <code>app_meta['bug_flow_cutoff']</code> = 上线时间；审核/送客户/修复时长只统计上线后的数据，历史不计入分母。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>3.7 兼容性检查清单</h3>
+  <table>
+    <thead><tr><th>对象</th><th>影响</th><th>结论</th></tr></thead>
+    <tbody>
+      <tr><td>执行端 0.3.x</td><td>只看 <code>state</code>、<code>regression</code> 摘要</td><td><b>零改动</b>；新字段是增量，App 忽略未知字段</td></tr>
+      <tr><td><code>POST bugs/{id}/state</code></td><td>旧的白名单转换</td><td>保留但降级为“高级操作”，内部改为映射到 stage；前端主流程不再直接调</td></tr>
+      <tr><td><code>GET bugs?state=</code></td><td>现有筛选</td><td>保留；新增 <code>stage=</code> 参数，二者可组合</td></tr>
+      <tr><td>导出 Excel</td><td>现有 21 列</td><td>不动现有导出；客户模板是新的独立接口，列更少、有固定顺序</td></tr>
+      <tr><td>统计口径</td><td><code>stats_summary</code></td><td>只加字段（<code>flow</code> 子对象），不改原有数值</td></tr>
+      <tr><td>用例分配完成率</td><td><code>assignment_summary</code></td><td>不受影响：回归行本来就被 <code>kind='case'</code> 排除</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="s4">
+  <h2 class="sec"><span class="no">4</span>页面与操作（含原型）</h2>
+  <p class="lead">所有新界面沿用现有视觉：左侧 <code>.tab</code> 导航、<code>.sheet</code> 分区、<code>.controls</code> 筛选条、<code>.err-table</code> 表格、<code>.status-tag</code> 标签、<code>.kpi</code> 指标卡、<code>.scope-tab</code> 分段、<code>.modal-backdrop</code> 弹窗。下图是<b>静态线框示意</b>，不是真实截图。</p>
+
+  <h3>4.1 导航与信息架构</h3>
+  <table>
+    <thead><tr><th>位置</th><th>变化</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>左侧导航「缺陷管理」</td><td>保留，内部加二级标签</td><td><b>缺陷列表</b> / <b>送客户批次</b> 两个视图，不新增一级菜单</td></tr>
+      <tr><td>左侧导航「回归任务」</td><td>保留，加「列表 / 看板」切换</td><td>看板是新增视图，列表保留（现有筛选仍好用）</td></tr>
+      <tr><td>统计报表</td><td>新增一张「缺陷流转」面板</td><td>不新建页面</td></tr>
+      <tr><td>缺陷详情</td><td>同一弹窗内加区块</td><td>阶段进度、客户信息、回归轮次、时间线</td></tr>
+      <tr><td>审核</td><td>新增右侧抽屉</td><td>不打断列表上下文，可连续审核下一条</td></tr>
+    </tbody>
+  </table>
+
+  <h3>4.2 缺陷列表（阶段化）</h3>
+  <div class="mock">
+    <div class="mock-bar"><i></i><i></i><i></i><span>PerfBox · 缺陷管理</span></div>
+    <div class="mock-body">
+      <div class="mock-controls">
+        <span class="mock-input">客户：全部 ▾</span>
+        <span class="mock-input">批次：全部 ▾</span>
+        <span class="mock-input">版本：全部 ▾</span>
+        <span class="mock-input">关键字：标题 / 描述 / 编号</span>
+        <span class="mock-btn">查询</span>
+        <span class="mock-btn">导出 Excel</span>
+        <span class="mock-btn primary">手工新建缺陷</span>
+        <span class="dim">共 71 条</span>
+      </div>
+      <div class="mock-tabs">
+        <div class="mock-tab on">待审核<b>3</b></div>
+        <div class="mock-tab">待送客户<b>5</b></div>
+        <div class="mock-tab">客户修复中<b>12</b></div>
+        <div class="mock-tab">待回归<b>4</b></div>
+        <div class="mock-tab">回归中<b>2</b></div>
+        <div class="mock-tab">不通过<b>1</b></div>
+        <div class="mock-tab">已关闭<b>44</b></div>
+        <div class="mock-tab">全部</div>
+      </div>
+      <div class="mock-bulk">
+        <span>☑ 已选 3 条</span>
+        <span class="mock-btn ghost">批量审核</span>
+        <span class="mock-btn ghost">驳回</span>
+        <span class="mock-btn ghost">生成送客户批次</span>
+        <span class="mock-btn">清空</span>
+      </div>
+      <table>
+        <thead><tr><th style="width:26px">☐</th><th>编号</th><th>标题</th><th>严重级</th><th>客户 / 单号</th><th>阶段</th><th>回归</th><th>提交人</th><th>停留</th><th>操作</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>☑</td><td class="mono">BUG-000128</td><td>首页下拉刷新偶现白屏</td>
+            <td><span class="tag t-amber">一般</span></td>
+            <td>客户 A<div class="dim mono">CUS-88213</div></td>
+            <td><span class="tag t-amber">待回归</span></td>
+            <td class="dim">未分配</td><td>张三</td><td class="dim">2 天</td>
+            <td><span class="link">详情</span> · <span class="link">分配回归</span></td>
+          </tr>
+          <tr>
+            <td>☑</td><td class="mono">BUG-000127</td><td>详情页返回后崩溃</td>
+            <td><span class="tag t-red">严重</span></td>
+            <td>客户 A<div class="dim mono">CUS-88201</div></td>
+            <td><span class="tag t-amber">客户修复中</span></td>
+            <td class="dim">—</td><td>李四</td><td class="dim">5 天</td>
+            <td><span class="link">详情</span> · <span class="link">回填</span></td>
+          </tr>
+          <tr>
+            <td>☑</td><td class="mono">BUG-000125</td><td>埋点重复上报</td>
+            <td><span class="tag t-amber">一般</span></td>
+            <td>客户 B<div class="dim mono">未送</div></td>
+            <td><span class="tag t-blue">待送客户</span></td>
+            <td class="dim">—</td><td>王五</td><td class="dim">1 天</td>
+            <td><span class="link">详情</span> · <span class="link">送入批次</span></td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="dim" style="margin-top:6px">第 1 / 2 页 · 每页 50 条</div>
+    </div>
+  </div>
+
+  <h4>控件与行为</h4>
+  <table>
+    <thead><tr><th>元素</th><th>建议 id</th><th>行为</th><th>权限</th></tr></thead>
+    <tbody>
+      <tr><td>阶段标签</td><td class="mono">#bug-stage-tabs</td><td>点一下切阶段，URL 带 <code>stage=</code> 便于分享；每个标签后是条数</td><td>全部角色（tester 只统计自己的）</td></tr>
+      <tr><td>客户筛选</td><td class="mono">#bug-customer</td><td>下拉来自 <code>/api/test/bug-customers</code>，含“未送客户”</td><td>全部</td></tr>
+      <tr><td>批次筛选</td><td class="mono">#bug-batch</td><td>选某个批次后只显示该批次缺陷</td><td>lead/admin</td></tr>
+      <tr><td>行复选框</td><td class="mono">#bug-check-page</td><td>表头全选本页；批量条显示已选条数</td><td>按动作分别校验</td></tr>
+      <tr><td>批量审核</td><td class="mono">#bug-batch-review</td><td>只对“待审核”生效，弹审核抽屉的第一条并进入队列模式</td><td>lead/admin</td></tr>
+      <tr><td>批量驳回</td><td class="mono">#bug-batch-reject</td><td>弹窗：原因码 + 说明，一次驳回所选</td><td>lead/admin</td></tr>
+      <tr><td>生成送客户批次</td><td class="mono">#bug-batch-send</td><td>选客户 → 预览导出列 → 生成批次并下载文件</td><td>lead/admin</td></tr>
+      <tr><td>回填客户单号</td><td class="mono">#bug-batch-fill</td><td>打开回填弹窗（见 4.4）</td><td>lead/admin</td></tr>
+      <tr><td>标记客户已修复</td><td class="mono">#bug-batch-fixed</td><td>二次确认后批量推进到“待回归”</td><td>lead/admin</td></tr>
+      <tr><td>分配回归</td><td class="mono">#bug-batch-regress</td><td>打开批量分配抽屉（默认回归人=提交人）</td><td>lead/admin</td></tr>
+      <tr><td>停留列</td><td>计算列</td><td><code>now - stage_since</code>；超过阈值标红（审核 24h / 待送 24h / 客户 7d / 待回归 48h）</td><td>全部</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">排序默认“最久未推进优先”（<code>stage_since ASC</code>），而不是创建时间倒序——审核和送客户要的是“先处理压最久的”。需要看最新可切“按提交时间”。</p>
+
+  <h3>4.3 审核抽屉</h3>
+  <div class="mock">
+    <div class="mock-bar"><i></i><i></i><i></i><span>PerfBox · 缺陷管理 · 待审核 3 条</span></div>
+    <div class="mock-split">
+      <div class="mock-list">
+        <div class="mock-controls"><span class="dim">列表保持可见，审核完自动跳到下一条</span></div>
+        <table>
+          <thead><tr><th>编号</th><th>标题</th><th>提交人</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">BUG-000131</td><td>登录页键盘遮挡输入框</td><td>张三</td></tr>
+            <tr style="background:#eff6ff"><td class="mono">BUG-000130</td><td>列表滑动卡顿，帧率 22</td><td>李四</td></tr>
+            <tr><td class="mono">BUG-000129</td><td>退出后仍收到推送</td><td>王五</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="mock-drawer">
+        <div class="mock-sec">
+          <div class="mock-label">缺陷</div>
+          <div><b>BUG-000130 · 列表滑动卡顿，帧率 22</b></div>
+          <div class="dim">李四 · 2 小时前 · 首页列表 / V2.3.1 · 来源执行 8f2c…</div>
+        </div>
+        <div class="mock-sec">
+          <div class="mock-label">复现与环境</div>
+          <div>必现 · 10 次 10 次 · 工位 W03 / Pixel 6 / Android 13</div>
+          <div class="dim">下拉 3 屏后开始掉帧，伴随 Choreographer skipped frames 日志。</div>
+        </div>
+        <div class="mock-sec">
+          <div class="mock-label">证据</div>
+          <div><span class="link">运行日志</span> · <span class="link">录像 00:42</span> · <span class="link">打包下载（日志+录像）</span></div>
+        </div>
+        <div class="mock-sec">
+          <div class="mock-label">审核结论</div>
+          <div class="mock-radio on">● 通过（进入待送客户）</div>
+          <div class="mock-radio">○ 驳回（退回提交人）</div>
+          <div style="margin-top:6px"><span class="mock-input">驳回原因：信息不足 ▾</span></div>
+          <div class="dim" style="margin-top:4px">说明（驳回必填）：缺复现步骤，请补充操作路径。</div>
+        </div>
+        <div class="mock-sec">
+          <div class="mock-label">可修正字段</div>
+          <div><span class="mock-input">严重级：一般 ▾</span> <span class="mock-input">出现概率：必现 ▾</span></div>
+          <div class="dim" style="margin-top:4px">审核人可下调/上调严重级，改动会记进审核记录。</div>
+        </div>
+        <div class="mock-sec" style="text-align:right">
+          <span class="mock-btn">驳回</span>
+          <span class="mock-btn primary">通过并进入待送客户</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <h4>抽屉字段与交互</h4>
+  <table>
+    <thead><tr><th>区域</th><th>字段 / 控件</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>只读摘要</td><td>编号、标题、提交人、提交时间、项目版本、来源用例、来源执行、严重级、出现概率、环境、描述</td><td>不允许在抽屉里改正文，避免审核顺手改内容导致责任不清</td></tr>
+      <tr><td>证据</td><td>运行日志、录像、打包下载、回放</td><td>复用 <code>_package_bug</code>，大文件自动分包</td></tr>
+      <tr><td>结论</td><td>单选：通过 / 驳回</td><td>键盘 <code>1</code> 通过、<code>2</code> 驳回、<code>Esc</code> 关闭</td></tr>
+      <tr><td>驳回原因</td><td><code>#rv-reason-code</code>（重复 / 无法复现 / 信息不足 / 非缺陷 / 不属于本版本 / 其他）+ <code>#rv-reason</code> 文本</td><td>选“其他”时文本必填；其余选填</td></tr>
+      <tr><td>修正字段</td><td><code>#rv-severity</code>、<code>#rv-probability</code></td><td>写入 <code>bug_reviews.severity_before/after</code></td></tr>
+      <tr><td>底部按钮</td><td><code>#rv-reject</code> / <code>#rv-approve</code> / 上一条 / 下一条</td><td>通过后自动加载下一条待审核，队列走完提示“已审完，剩 0 条”</td></tr>
+      <tr><td>并发保护</td><td>—</td><td>提交时带 <code>stage=pending_review</code> 与 <code>updated_at</code>；若已被别人审核 → 409 并刷新当前条</td></tr>
+    </tbody>
+  </table>
+  <h3>4.4 送客户批次（缺陷管理 → 二级标签「送客户批次」）</h3>
+  <div class="mock">
+    <div class="mock-bar"><i></i><i></i><i></i><span>PerfBox · 缺陷管理 · 送客户批次</span></div>
+    <div class="mock-body">
+      <div class="mock-controls">
+        <span class="mock-input">客户：全部 ▾</span>
+        <span class="mock-input">状态：全部 ▾</span>
+        <span class="mock-btn">查询</span>
+        <span class="mock-btn primary">新建批次</span>
+        <span class="dim">提示：一个批次对应客户系统的一次导入/推送，不要重复导出同一条缺陷</span>
+      </div>
+      <table>
+        <thead><tr><th>批次号</th><th>客户</th><th>版本</th><th>条数</th><th>已回填</th><th>状态</th><th>导出人</th><th>导出时间</th><th>操作</th></tr></thead>
+        <tbody>
+          <tr>
+            <td class="mono">SND-20261215-02</td><td>客户 A</td><td>V2.3.1</td><td>6</td><td>6 / 6</td>
+            <td><span class="tag t-green">已完成</span></td><td>赵六</td><td class="dim">12-15 10:20</td>
+            <td><span class="link">查看</span> · <span class="link">导出</span></td>
+          </tr>
+          <tr>
+            <td class="mono">SND-20261215-01</td><td>客户 A</td><td>V2.3.0</td><td>12</td><td>9 / 12</td>
+            <td><span class="tag t-amber">部分回填</span></td><td>赵六</td><td class="dim">12-15 09:05</td>
+            <td><span class="link">查看</span> · <span class="link">回填单号</span> · <span class="link">导出</span></td>
+          </tr>
+          <tr>
+            <td class="mono">SND-20261212-01</td><td>客户 B</td><td>V2.3.0</td><td>4</td><td>4 / 4</td>
+            <td><span class="tag t-gray">已作废</span></td><td>赵六</td><td class="dim">12-12 16:40</td>
+            <td><span class="link">查看</span></td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="mock-sec" style="margin-top:10px">
+        <div class="mock-label">批次详情 · SND-20261215-01（12 条）</div>
+        <table>
+          <thead><tr><th>PerfBox 编号</th><th>标题</th><th>客户单号</th><th>客户状态</th><th>最后更新</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">BUG-000121</td><td>导出报表闪退</td><td class="mono">CUS-88190</td><td><span class="tag t-green">已修复</span></td><td class="dim">12-14 18:02</td></tr>
+            <tr><td class="mono">BUG-000122</td><td>筛选条件不生效</td><td class="mono">CUS-88191</td><td><span class="tag t-amber">修复中</span></td><td class="dim">12-15 09:30</td></tr>
+            <tr><td class="mono">BUG-000123</td><td>头像上传超时</td><td class="dim">待回填</td><td class="dim">—</td><td class="dim">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <h4>批次操作</h4>
+  <table>
+    <thead><tr><th>按钮</th><th>行为</th><th>校验 / 结果</th></tr></thead>
+    <tbody>
+      <tr><td>新建批次</td><td>选客户、版本 → 勾选“待送客户 / 回归不通过”的缺陷 → 预览列 → 生成</td><td>生成 <code>batch_no</code>，状态 <code>draft</code>；下载按钮可用</td></tr>
+      <tr><td>导出 Excel / CSV</td><td>下载固定模板（见 §5.1）；同名批次重复导出覆盖同一文件，不新建批次</td><td>CSV 带 UTF-8 BOM，Excel 直接双击不乱码</td></tr>
+      <tr><td>标记已送出</td><td>导出后点一次（或“导出并标记”合并为一步）</td><td>批次 → <code>sent</code>，批次内缺陷 ③→④；同一缺陷已有未关闭批次 → 409</td></tr>
+      <tr><td>回填单号</td><td>打开回填弹窗，两种方式任选</td><td>逐行编辑 / 粘贴两列；匹配失败逐条列出</td></tr>
+      <tr><td>标记客户已修复</td><td>按批次或按选中行批量推进 ④→⑥</td><td>二次确认：将 N 条缺陷移入“待回归”</td></tr>
+      <tr><td>作废批次</td><td>误导出时使用</td><td>已送出的批次作废需要 lead 填原因；缺陷回到 ③</td></tr>
+    </tbody>
+  </table>
+
+  <div class="mock">
+    <div class="mock-bar"><i></i><i></i><i></i><span>回填客户单号（弹窗）</span></div>
+    <div class="mock-body">
+      <div class="mock-sec">
+        <div class="mock-label">方式一：粘贴两列（从客户系统导出后直接复制）</div>
+        <div class="dim mono" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:8px">
+          BUG-000121　CUS-88190<br>
+          BUG-000122　CUS-88191<br>
+          BUG-000199　CUS-99999
+        </div>
+        <div style="margin-top:5px"><span class="mock-btn ghost">解析</span> <span class="dim">识别 3 行：匹配成功 2 条、找不到 1 条（BUG-000199）</span></div>
+      </div>
+      <div class="mock-sec">
+        <div class="mock-label">方式二：上传客户回填的表格（xlsx / csv）</div>
+        <div class="mock-input" style="min-width:220px">选择文件… 客户缺陷清单_回填.xlsx</div>
+        <div class="dim" style="margin-top:4px">按“PerfBox 编号”列匹配；客户新增的行会被忽略并列出来。</div>
+      </div>
+      <div class="mock-sec" style="text-align:right">
+        <span class="mock-btn">取消</span> <span class="mock-btn primary">确认回填 2 条</span>
+      </div>
+    </div>
+  </div>
+
+  <h3>4.5 回归任务：列表 / 看板</h3>
+  <div class="mock">
+    <div class="mock-bar"><i></i><i></i><i></i><span>PerfBox · 回归任务 · 看板</span></div>
+    <div class="mock-body">
+      <div class="mock-controls">
+        <span class="mock-btn ghost">列表</span><span class="mock-btn">看板</span>
+        <span class="mock-input">负责人：全部 ▾</span>
+        <span class="mock-input">版本：全部 ▾</span>
+        <span class="dim">同一缺陷同时只有一条进行中的回归</span>
+      </div>
+      <div class="mock-kpis">
+        <div class="mock-kpi"><b>4</b><span>待回归</span></div>
+        <div class="mock-kpi"><b>2</b><span>回归中</span></div>
+        <div class="mock-kpi"><b>1</b><span>不通过待重送</span></div>
+        <div class="mock-kpi"><b>86%</b><span>近 7 天回归通过率</span></div>
+      </div>
+      <div class="mock-cols">
+        <div class="mock-col">
+          <h5><span>待回归</span><span class="dim">4</span></h5>
+          <div class="mock-card">
+            <b>BUG-000128</b> 首页下拉刷新偶现白屏<br>
+            <span class="dim">客户 A · CUS-88213 · 张三 · 截止 12-17</span><br>
+            <span class="link">分配回归</span>
+          </div>
+          <div class="mock-card">
+            <b>BUG-000124</b> 消息红点不消失<br>
+            <span class="dim">客户 A · CUS-88205 · 李四</span>
+          </div>
+        </div>
+        <div class="mock-col">
+          <h5><span>回归中</span><span class="dim">2</span></h5>
+          <div class="mock-card">
+            <b>BUG-000130</b> 列表滑动卡顿<br>
+            <span class="dim">王五 · 工位 W03 · 已执行 12 分钟</span><br>
+            <span class="link">查看执行</span>
+          </div>
+        </div>
+        <div class="mock-col">
+          <h5><span>不通过 / 已通过（今日）</span><span class="dim">1 / 5</span></h5>
+          <div class="mock-card bad">
+            <b>BUG-000118</b> 支付回调丢失<br>
+            <span class="dim">第 2 轮不通过 · 待重新送客户</span><br>
+            <span class="link">送入新批次</span>
+          </div>
+          <div class="mock-card ok">
+            <b>BUG-000115</b> 登录超时<br>
+            <span class="dim">第 1 轮通过 · 12-15 11:02 关闭</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <table>
+    <thead><tr><th>元素</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>列</td><td>待回归（有任务未开始 / 未分配）→ 回归中（assignment state=1 或 run running）→ 不通过（待重送）→ 今日已通过</td></tr>
+      <tr><td>卡片</td><td>缺陷编号 + 标题 + 客户单号 + 回归人 + 工位 + 截止；角标显示轮次（第 2 轮）</td></tr>
+      <tr><td>批量分配</td><td>待回归列支持多选 → 选人（默认各自提交人）/ 工位 / 截止 → 一次提交；返回“成功 N / 冲突 M”</td></tr>
+      <tr><td>人员泳道</td><td>看板下方复用 <code>.board-people</code>：每人“待做 / 进行中 / 今日完成”，点人可筛</td></tr>
+      <tr><td>与列表关系</td><td>看板只读为主，具体操作（改派/取消/补结论）点卡片进缺陷详情完成，避免看板变成第二套表单</td></tr>
+    </tbody>
+  </table>
+
+  <h3>4.6 缺陷详情：加三块</h3>
+  <table>
+    <thead><tr><th>区块</th><th>内容</th><th>数据来源</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>阶段进度条</td>
+        <td>顶部横向 stepper：待审核 → 待送客户 → 客户修复中 → 待回归 → 回归中 → 已关闭；当前阶段高亮，异常分支（驳回/客户拒绝/不通过）显示为红色支线</td>
+        <td><code>bugs.stage</code></td>
+      </tr>
+      <tr>
+        <td>客户信息</td>
+        <td>客户、批次号、客户单号（可点跳转）、客户状态、最后同步时间、[回填] [标记已修复] [标记拒绝/不修]</td>
+        <td><code>bug_external_links</code> + <code>bug_external_batches</code></td>
+      </tr>
+      <tr>
+        <td>回归区块（扩展现有）</td>
+        <td>当前回归人/工位/轮次/截止；历史回归按轮次列出（第 1 轮 通过 / 第 2 轮 不通过 + 原因 + 执行记录）；[分配/改派] [取消]</td>
+        <td><code>assignments(kind='regression')</code> + <code>runs(kind='regression')</code></td>
+      </tr>
+      <tr>
+        <td>时间线（替换现有“流转记录”）</td>
+        <td>提交 / 审核通过（赵六，附严重级 一般→严重）/ 批次 SND-…-01 送出 / 回填 CUS-88190 / 客户已修复 / 分配回归（张三）/ 回归不通过（附原因）/ 重新送客户（第 2 轮）/ 回归通过关闭</td>
+        <td><code>bug_events</code> 按 <code>created_at</code> 聚合，带 <code>ref_type/ref_id</code> 可点击</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="small muted">现有弹窗里的“状态流转”按钮保留为「高级：强制改状态」，默认折叠，仅 admin 可见；日常流转全部由上面的业务按钮驱动。</p>
+
+  <h3>4.7 统计页新增「缺陷流转」</h3>
+  <div class="mock">
+    <div class="mock-bar"><i></i><i></i><i></i><span>PerfBox · 统计报表 · 缺陷流转</span></div>
+    <div class="mock-body">
+      <div class="mock-kpis">
+        <div class="mock-kpi"><b>3</b><span>待审核</span></div>
+        <div class="mock-kpi"><b>4.2h</b><span>平均审核时长</span></div>
+        <div class="mock-kpi"><b>1.6d</b><span>平均客户修复时长</span></div>
+        <div class="mock-kpi"><b>86%</b><span>回归通过率</span></div>
+      </div>
+      <table>
+        <thead><tr><th>客户</th><th>本期送出</th><th>已修复</th><th>拒绝/不修</th><th>平均审核</th><th>平均送客户</th><th>平均修复</th><th>回归通过率</th></tr></thead>
+        <tbody>
+          <tr><td>客户 A</td><td>18</td><td>15</td><td>1</td><td>3.8h</td><td>0.6d</td><td>1.4d</td><td>88%</td></tr>
+          <tr><td>客户 B</td><td>9</td><td>6</td><td>2</td><td>5.1h</td><td>1.2d</td><td>2.8d</td><td>80%</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <h3>4.8 空态与文案（直接可抄）</h3>
+  <table>
+    <thead><tr><th>场景</th><th>文案</th></tr></thead>
+    <tbody>
+      <tr><td>待审核为空</td><td>没有待审核的缺陷。执行端提交或手工新建后会出现在这里。</td></tr>
+      <tr><td>待送客户为空</td><td>审核通过后会进入这里，导出批次送给客户即可。</td></tr>
+      <tr><td>客户单号未回填</td><td>还没回填客户单号。可以从客户系统复制“PerfBox 编号 + 客户单号”两列粘贴进来。</td></tr>
+      <tr><td>回归失败</td><td>回归不通过，原因已记录。下一步：重新送客户修复（第 2 轮），或标记为不再修复。</td></tr>
+      <tr><td>tester 看别人缺陷</td><td>只能查看自己提交、负责或被派回归的缺陷。</td></tr>
+      <tr><td>并发审核冲突</td><td>这条缺陷已被 {name} 审核为「{结果}」，已为你刷新。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="s5">
+  <h2 class="sec"><span class="no">5</span>外部系统对接：手动 / API 两条路</h2>
+  <p class="lead">同一套数据模型支撑两种对接方式：V1 先用“导出文件 + 回填单号”，V2 有 API 后再切自动。切换时页面和阶段不变，只是“送出去”和“修好了”这两个动作从人点变成系统推。</p>
+
+  <h3>5.1 方案 A：手动导出 Excel / CSV + 回填客户单号（V1）</h3>
+  <h4>操作步骤</h4>
+  <ol>
+    <li>lead 在「缺陷管理 → 待送客户」勾选缺陷（或点「生成送客户批次」）。</li>
+    <li>选客户 → 预览导出列（见下表）→ 生成批次 <code>SND-YYYYMMDD-NN</code>。</li>
+    <li>下载 Excel/CSV，人工导入客户系统（或发给客户对接人）。</li>
+    <li>客户系统生成单号后，lead 在「送客户批次 → 回填单号」粘贴两列或上传回填表格。</li>
+    <li>系统按 PerfBox 编号匹配、写入客户单号；若还没标记过“已送出”，这一步也会把阶段推进到 ④（已送客户）。</li>
+    <li>客户修好后，lead 批量「标记客户已修复」→ 阶段 ⑥（待回归）。</li>
+  </ol>
+
+  <h4>导出字段映射（固定 12 列，顺序不可变）</h4>
+  <table>
+    <thead><tr><th style="width:36px">列</th><th>表头</th><th>来源</th><th>规则</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>客户单号</td><td>—</td><td><b>留空</b>，由客户/回填填写；也允许导入前手工填</td></tr>
+      <tr><td>2</td><td>缺陷标题</td><td><code>bugs.title</code></td><td>原样</td></tr>
+      <tr><td>3</td><td>问题描述</td><td><code>bugs.description</code></td><td>含执行端模板正文与复现步骤；保留换行</td></tr>
+      <tr><td>4</td><td>严重程度</td><td><code>bugs.severity</code></td><td>按客户配置映射：致命/严重/一般/轻微/提示，默认同名</td></tr>
+      <tr><td>5</td><td>出现概率</td><td><code>probability + probability_detail</code></td><td>“必现”“偶现（10 次 3 次）”这种拼法</td></tr>
+      <tr><td>6</td><td>所属模块</td><td><code>module_snapshot</code></td><td>空则填“未分类”</td></tr>
+      <tr><td>7</td><td>项目版本</td><td><code>project_versions.name</code></td><td>批次选定版本优先，否则取缺陷快照</td></tr>
+      <tr><td>8</td><td>测试环境</td><td><code>bugs.environment</code></td><td>工位/设备/包名/版本</td></tr>
+      <tr><td>9</td><td>期望结果</td><td><code>cases.expected</code></td><td>关联用例时带；无用例留空</td></tr>
+      <tr><td>10</td><td>提交人</td><td><code>reporter_person_id</code></td><td>姓名</td></tr>
+      <tr><td>11</td><td>提交时间</td><td><code>created_at</code></td><td><code>YYYY-MM-DD HH:MM</code></td></tr>
+      <tr><td>12</td><td>PerfBox 编号</td><td><code>bugs.bug_no</code></td><td><b>匹配键，表头注明“内部编号，请勿修改”</b>；放最后一列，避免客户导入时被当主键</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">可选第 13 列「附件说明」：写“运行日志 + 录像已打包，见 PerfBox BUG-000130 打包下载”。真正的视频包（几百 MB）不进 Excel，也不建议走客户系统附件，按需人工传。</p>
+
+  <h4>导出实现</h4>
+  <ul>
+    <li>Excel 复用 <code>xlsxout.build_xlsx</code>（现有缺陷导出已在用），列宽固定、表头冻结不需要额外库。</li>
+    <li>CSV 用 UTF-8 with BOM，客户 Excel 直接双击不乱码。</li>
+    <li>文件名：<code>{客户短码}_缺陷清单_{批次号}.xlsx</code>，例 <code>CUSTA_缺陷清单_SND-20261215-01.xlsx</code>。</li>
+  </ul>
+
+  <h4>回填规则（幂等与失败处理）</h4>
+  <table>
+    <thead><tr><th>规则</th><th>处理</th></tr></thead>
+    <tbody>
+      <tr><td>匹配键</td><td>PerfBox 编号（<code>BUG-000121</code>），大小写/空格自动规范化；也接受纯数字 id 作为兜底</td></tr>
+      <tr><td>幂等</td><td><code>UNIQUE(customer_id, issue_no)</code>：同一单号重复回填视为成功；同一单号绑到第二条缺陷 → 409 并列出冲突行</td></tr>
+      <tr><td>找不到编号</td><td>不中断整批，返回“成功 N / 未找到 M / 冲突 K”清单，可复制</td></tr>
+      <tr><td>单号格式</td><td>客户可配正则（如 <code>^CUS-\d{5}$</code>），不匹配的行标黄但不阻断</td></tr>
+      <tr><td>重复导出</td><td>同一批次重复导出覆盖同一文件，不产生新批次；要重新送就新建批次（轮次 +1）</td></tr>
+      <tr><td>回填后阶段</td><td>只回填单号不改客户结论时：③→④；若回填表同时带“客户状态”，按状态直接推进（已修复→⑥，拒绝→⑤）</td></tr>
+      <tr><td>无单号线下修复</td><td>允许“标记已修复（无单号）”，link 的 <code>issue_no=''</code>、<code>state='unfixable'</code> 不适用，用 note 说明</td></tr>
+    </tbody>
+  </table>
+
+  <h3>5.2 方案 B：有 API 时自动推送 / 拉状态（V2）</h3>
+  <table>
+    <thead><tr><th>能力</th><th>接口形态（按客户实际调整）</th><th>本期是否做</th></tr></thead>
+    <tbody>
+      <tr><td>推送缺陷</td><td><code>POST {base}/issues</code>，body 按 <code>field_map</code> 生成，返回 <code>{issue_no, issue_url}</code></td><td><b>V2 必做</b></td></tr>
+      <tr><td>查询单条</td><td><code>GET {base}/issues/{issue_no}</code>，返回状态与更新时间</td><td>V2 必做</td></tr>
+      <tr><td>增量拉取</td><td><code>GET {base}/issues?updated_since=...</code>，用于批量同步</td><td>V2 必做（有则用）</td></tr>
+      <tr><td>回写评论</td><td><code>POST {base}/issues/{issue_no}/comments</code></td><td>V2.2 可选（默认不做，见 §5.3）</td></tr>
+      <tr><td>上传附件</td><td><code>POST {base}/issues/{issue_no}/attachments</code></td><td>V2.2 可选（大文件，默认不做）</td></tr>
+      <tr><td>Webhook</td><td>客户主动回调 <code>POST /api/test/webhooks/bug-status</code>（HMAC 校验）</td><td>V2.2 可选；没有就用轮询</td></tr>
+    </tbody>
+  </table>
+
+  <h4>配置项（存在 <code>bug_customers</code>，仅 admin 可改）</h4>
+  <table>
+    <thead><tr><th>配置</th><th>示例</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">api_enabled</td><td>1</td><td>关闭时按方案 A 手动走</td></tr>
+      <tr><td class="mono">api_kind</td><td>generic / jira / zentao</td><td>决定请求体与鉴权方式</td></tr>
+      <tr><td class="mono">api_base</td><td>http://10.0.8.21:8080/api</td><td>只允许内网地址或白名单域名</td></tr>
+      <tr><td class="mono">api_token</td><td>••••••</td><td>前端只回显掩码；落库建议加密或读环境变量</td></tr>
+      <tr><td class="mono">field_map</td><td><code>{"title":"summary","description":"detail",...}</code></td><td>字段名不一致时不用改代码</td></tr>
+      <tr><td class="mono">status_map</td><td><code>{"Resolved":"fixed","Closed":"fixed","Rejected":"rejected"}</code></td><td>客户状态 → 我们的 4 个结论</td></tr>
+      <tr><td class="mono">severity_map</td><td><code>{"blocker":"P0","critical":"P1"}</code></td><td>严重级映射</td></tr>
+    </tbody>
+  </table>
+
+  <h4>推送（createIssue）</h4>
+  <ol>
+    <li>lead 在批次上点「推送到客户系统」（替代“导出并标记”）。</li>
+    <li>服务端逐条 POST，成功则写 <code>bug_external_links(issue_no)</code>，阶段 ③→④；失败的条目留在批次里显示原因，可单独重试。</li>
+    <li>幂等键：<code>Idempotency-Key: perfbox:{customer_code}:{bug_no}:{round_no}</code>，同时写 <code>bug_push_logs.idem_key</code> 唯一索引。重复点击或超时重试不会在客户系统建出两张单。</li>
+    <li>返回 2xx 但没给单号 → 视为失败（`issue_no_required`），避免后续无法回写。</li>
+  </ol>
+
+  <h4>拉状态 / 回写</h4>
+  <table>
+    <thead><tr><th>我们的结论</th><th>客户常见状态</th><th>阶段变化</th><th>备注</th></tr></thead>
+    <tbody>
+      <tr><td><span class="tag t-amber">sent 已送出</span></td><td>Open / New / Assigned / In Progress / Reopened</td><td>④（不变或从 ⑤/⑨ 回到 ④）</td><td>Reopened 会把已修复的缺陷拉回“客户修复中”</td></tr>
+      <tr><td><span class="tag t-green">fixed 已修复</span></td><td>Resolved / Fixed / Closed / Done</td><td>④→⑥（待回归）</td><td>是否把 Closed 算“已修复”按客户配置</td></tr>
+      <tr><td><span class="tag t-red">rejected 拒绝</span></td><td>Rejected / Won't Fix / Duplicate / Cancelled</td><td>④→⑤</td><td>拒绝原因原文写 <code>customer_status</code> 与时间线</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>触发方式</b>：定时任务每 10 分钟拉一次（只拉 links 里 <code>issue_no</code> 非空的）；页面提供「立即同步」按钮；可选 Webhook 实时。</li>
+    <li><b>冲突策略</b>：人工回填的 24 小时内不被 API 覆盖（防止刚填完被旧数据打回）；API 只“向前推进”，除非客户明确 Reopened。</li>
+    <li><b>失败可见</b>：同步失败在批次和缺陷详情显示红色“同步失败 + 原因”与「重试」，不静默吞掉。</li>
+    <li><b>安全</b>：请求 10 秒超时；只允许配置内的 host；token 不回显；所有调用写 <code>bug_push_logs</code>（请求/响应各截断 4KB）。</li>
+  </ul>
+
+  <h4>重试策略</h4>
+  <table>
+    <thead><tr><th>情况</th><th>是否重试</th><th>节奏</th><th>最终状态</th></tr></thead>
+    <tbody>
+      <tr><td>网络超时 / 5xx</td><td>是</td><td>30s → 2min → 10min，共 3 次</td><td>仍失败 → <code>sync_state='failed'</code>，等人工点重试</td></tr>
+      <tr><td>401 / 403</td><td>否</td><td>—</td><td>提示“客户系统凭证失效”，阻断该客户的推送</td></tr>
+      <tr><td>400 参数错误</td><td>否</td><td>—</td><td>记录响应体，通常是字段映射要调</td></tr>
+      <tr><td>429 限流</td><td>是</td><td>按 <code>Retry-After</code></td><td>—</td></tr>
+    </tbody>
+  </table>
+
+  <h3>5.3 两条路共同的边界</h3>
+  <ul>
+    <li><b>不复制客户系统的评论、附件、开发流转</b>：PerfBox 只存“单号 + 链接 + 结论”。想看细节点单号跳过去。</li>
+    <li><b>客户系统不可用不阻塞 PerfBox</b>：导出、审核、回归都能继续；只是“已送出/已修复”需要人工确认。</li>
+    <li><b>一个缺陷多个客户单</b>：<code>bug_external_links</code> 一对多；列表显示“主单号”，详情列出全部；阶段取最靠后的一条（有 fixed 就算待回归）。</li>
+    <li><b>一条客户单只对应一条缺陷</b>：客户把两条合并成一张单时，允许在第二条上填同一个单号吗？<b>不允许</b>（唯一索引会拦）；正确做法是第二条标记“重复缺陷”作废，并在 note 里写主单号。</li>
+  </ul>
+</section>
+
+<section id="s6">
+  <h2 class="sec"><span class="no">6</span>权限矩阵</h2>
+  <p class="lead">沿用现有三档角色：tester 测试员 / lead 测试负责人 / admin 管理员。原则：<b>谁执行谁提交，谁负责谁审核和送客户，管理员兜底配置</b>。</p>
+  <table>
+    <thead>
+      <tr><th>动作</th><th>tester</th><th>lead</th><th>admin</th><th>接口 / 校验</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>查看缺陷列表</td><td>仅自己提交 / 负责 / 被派回归</td><td>全部</td><td>全部</td><td class="mono">GET bugs（现有 _bug_visible）</td></tr>
+      <tr><td>查看详情 / 时间线 / 证据</td><td>同上</td><td>全部</td><td>全部</td><td class="mono">GET bugs/{id}</td></tr>
+      <tr><td>提交缺陷</td><td>✓</td><td>✓</td><td>✓</td><td class="mono">POST bugs</td></tr>
+      <tr><td>修改自己「待审核 / 审核驳回」的缺陷</td><td>✓</td><td>✓</td><td>✓</td><td>新增校验：本人 + stage ∈ {pending_review, review_rejected}</td></tr>
+      <tr><td>修改任意缺陷正文</td><td>—</td><td>✓</td><td>✓</td><td class="mono">PUT bugs/{id}</td></tr>
+      <tr><td>撤回重提</td><td>✓（本人）</td><td>—</td><td>✓</td><td class="mono">POST bugs/{id}/submit</td></tr>
+      <tr><td>审核通过 / 驳回</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bugs/{id}/review</td></tr>
+      <tr><td>批量审核</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bugs/review</td></tr>
+      <tr><td>生成送客户批次 / 导出客户模板</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bug-batches、GET .../export</td></tr>
+      <tr><td>标记批次已送出</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bug-batches/{id}/submit</td></tr>
+      <tr><td>回填客户单号</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bug-batches/{id}/issues</td></tr>
+      <tr><td>标记客户已修复 / 拒绝</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bugs/{id}/external</td></tr>
+      <tr><td>分配 / 改派 / 取消回归</td><td>—（不能领取）</td><td>✓</td><td>✓</td><td class="mono">POST/DELETE bugs/{id}/regression（现状已限制）</td></tr>
+      <tr><td>执行回归、回写结论</td><td>✓（仅自己任务）</td><td>✓</td><td>✓</td><td class="mono">POST bugs/{id}/regression/result</td></tr>
+      <tr><td>回归通过自动关闭</td><td>✓（随结论）</td><td>✓</td><td>✓</td><td>同上，pass → closed</td></tr>
+      <tr><td>免回归关闭</td><td>—</td><td>✓</td><td>✓</td><td>新增：必须填原因</td></tr>
+      <tr><td>重开缺陷</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bugs/{id}/reopen</td></tr>
+      <tr><td>作废缺陷</td><td>—</td><td>✓</td><td>✓</td><td class="mono">POST bugs/{id}/cancel</td></tr>
+      <tr><td>删除缺陷（软删）</td><td>—</td><td>—（建议收回）</td><td>✓</td><td class="mono">DELETE bugs/{id}</td></tr>
+      <tr><td>客户系统配置（API / 字段映射）</td><td>—</td><td>—</td><td>✓</td><td class="mono">/api/test/bug-customers</td></tr>
+      <tr><td>查看流转指标</td><td>仅自己的待办数</td><td>✓</td><td>✓</td><td class="mono">GET bug-metrics</td></tr>
+    </tbody>
+  </table>
+
+  <h4>要给 <code>_role_permissions</code> 新增的开关</h4>
+  <pre><code>review_bugs         = lead/admin   # 审核
+send_bugs           = lead/admin   # 生成批次 / 导出客户模板 / 标记已送出
+fill_external       = lead/admin   # 回填单号 / 标记客户已修复或拒绝
+assign_regression   = lead/admin   # 与现有 canAssignRegression 对齐
+manage_customers    = admin        # 客户系统配置
+delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
+  <p class="small muted">
+    后端强制点：tester 的 GET/POST 白名单（<code>testapi.py L4909-L4937</code>）需要新增只读路由；审核/送客户/回填全部不放进白名单，天然只有 lead/admin 能过。
+    前端用 <code>permissions</code> 控制按钮显隐，但<b>以后端校验为准</b>。
+  </p>
+</section>
+
+<section id="s7">
+  <h2 class="sec"><span class="no">7</span>指标与边界</h2>
+
+  <h3>7.1 指标定义（全部可从新表算出，不加统计表）</h3>
+  <table>
+    <thead><tr><th>指标</th><th>定义</th><th>数据来源</th><th>注意</th></tr></thead>
+    <tbody>
+      <tr><td>待审核数</td><td>当前 <code>stage='pending_review'</code> 的条数</td><td><code>bugs</code></td><td>按项目/版本可筛</td></tr>
+      <tr><td>平均审核时长</td><td><code>avg(首次 approve 的 reviews.created_at − bugs.created_at)</code></td><td><code>bug_reviews</code></td><td>只统计通过的首审；被驳回后重提不算两次</td></tr>
+      <tr><td>审核一次通过率</td><td><code>首审即通过的缺陷 / 已首审的缺陷</code></td><td><code>bug_reviews</code></td><td>衡量提交质量</td></tr>
+      <tr><td>平均送客户时长</td><td><code>avg(首个 link.sent_at − 对应 approve 时间)</code></td><td><code>bug_reviews</code> + <code>bug_external_links</code></td><td>反映“审核完压着不送”</td></tr>
+      <tr><td>平均客户修复时长</td><td><code>avg(link.customer_status_at[fixed] − link.sent_at)</code></td><td><code>bug_external_links</code></td><td>客户节奏，仅展示不作为考核</td></tr>
+      <tr><td>平均回归时长</td><td><code>avg(回归 run.ended_at − assignment.assigned_at)</code></td><td><code>runs</code> + <code>assignments</code></td><td>只算 kind='regression'</td></tr>
+      <tr><td>回归通过率</td><td><code>周期内 pass 结论数 / (pass + fail)</code></td><td><code>bug_events(event_type='regression')</code></td><td>沿用现有回归通过率口径，按事件而非缺陷数，能反映多轮</td></tr>
+      <tr><td>重送率 / 平均轮次</td><td><code>有 ≥2 个 link 的缺陷占比</code>、<code>avg(link.round_no)</code></td><td><code>bug_external_links</code></td><td>衡量客户一次修好的比例</td></tr>
+      <tr><td>超期未回填</td><td><code>stage='sent' 且 now − sent_at &gt; 48h 且 issue_no=''</code></td><td><code>bugs</code> + <code>links</code></td><td>放列表标红 + 指标卡</td></tr>
+      <tr><td>客户拒绝率</td><td><code>客户拒绝数 / 送出数</code></td><td><code>bug_external_links</code></td><td>识别“提了但客户不认”的缺陷</td></tr>
+    </tbody>
+  </table>
+  <div class="callout">
+    <b>指标口径保护：</b>历史缺陷没有审核/批次记录，直接算平均值会得到 0 或极小值。上线时写 <code>app_meta['bug_flow_cutoff']</code>，所有流程时长只统计该时间之后创建的缺陷；页面上标注“统计自 2026-12-15 起”。
+  </div>
+
+  <h3>7.2 边界：PerfBox 不做什么</h3>
+  <table>
+    <thead><tr><th>不做</th><th>原因</th></tr></thead>
+    <tbody>
+      <tr><td>不做客户侧的工单分配、开发排期、版本发布</td><td>那是客户系统的核心能力，复制必然两边不一致</td></tr>
+      <tr><td>不同步客户评论 / 处理记录</td><td>V2.2 前不做；需要时通过客户单号跳转，避免“评论两处都要看”</td></tr>
+      <tr><td>不把大体积录像/日志塞进客户系统</td><td>现有证据包动辄几百 MB；PerfBox 保留并按需人工提供，Excel 只写“证据已打包”</td></tr>
+      <tr><td>不做缺陷工时、开发 KPI</td><td>没有客户侧数据，算了也不可信</td></tr>
+      <tr><td>不自动判重复缺陷</td><td>现有“重复 bug”是执行端人工标注（<code>dup_bug_id</code>），审核仍是人来判</td></tr>
+      <tr><td>不改回归执行链路</td><td>回归 run、录像、日志、离线补传已经跑通，本次只在外面加“轮次/看板/客户单号”</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="s8">
+  <h2 class="sec"><span class="no">8</span>分阶段落地</h2>
+
+  <h3>8.1 V1：最小闭环（审核 + 手动导出/回填 + 回归分配）</h3>
+  <table>
+    <thead><tr><th style="width:90px">层</th><th>交付内容</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>数据</td>
+        <td>新增 5 张表（<code>bug_customers / bug_reviews / bug_external_batches / bug_external_links / bug_push_logs</code>，其中 push_logs 仅 V2 用，可延后）；<code>bugs</code> 加 7 列、<code>bug_events</code> 加 3 列、<code>assignments</code> 加 2 列；历史 stage 一次性回填</td>
+        <td>全部走 <code>SCHEMA</code> + <code>_ensure_column</code>，无停机</td>
+      </tr>
+      <tr>
+        <td>后端</td>
+        <td><code>set_bug_stage</code> 单写入口；审核（单条/批量）；批次创建/导出/送出；回填单号（粘贴 + 上传）；标记客户已修复/拒绝；<code>stage</code> 筛选与阶段计数；<code>bug-metrics</code> 基础四项</td>
+        <td>回归分配/结论复用现有接口，只补轮次与 <code>finish_kind</code></td>
+      </tr>
+      <tr>
+        <td>前端</td>
+        <td>缺陷列表阶段标签 + 批量条 + 停留列；审核抽屉；送客户批次页 + 回填弹窗；回归看板；详情页三块（阶段/客户/时间线）；统计页缺陷流转卡</td>
+        <td>不新增一级导航，全部挂在现有「缺陷管理 / 回归任务 / 统计」下</td>
+      </tr>
+      <tr>
+        <td>兼容</td>
+        <td>执行端 0.3.x 零改动；现有导出、现有筛选、现有回归接口保持</td>
+        <td>老 App 显示的状态文案与以前一致</td>
+      </tr>
+      <tr>
+        <td>自测</td>
+        <td><code>tools/selftest.py</code> 增加：审核流转、驳回重提、批次幂等、单号冲突、回归失败重送、历史库升级回填</td>
+        <td>沿用现有自测脚本风格</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h4>V1 验收标准（可逐条验收）</h4>
+  <ol>
+    <li>tester 提交缺陷后，列表「待审核」计数 +1，其他角色登录能看到该条；tester 只能看到自己的。</li>
+    <li>lead 审核驳回必须选原因；tester 修改后可重新提交，时间线出现「驳回 → 重新提交」两条记录。</li>
+    <li>lead 多选 5 条 → 生成批次 → 下载 Excel；<b>同一批次重复下载不产生新批次、不重复计入送出</b>。</li>
+    <li>回填 5 个客户单号后，列表「客户/单号」列显示单号，阶段变「客户修复中」；再次回填同一单号不报错，绑到第二条缺陷时报冲突。</li>
+    <li>标记 3 条客户已修复 → 阶段「待回归」→ 分配给提交人 → 执行端任务页出现回归卡（老版本 App 也正常）→ 通过后缺陷关闭；不通过后缺陷进入「回归不通过」，可新建第 2 轮批次。</li>
+    <li>统计页能显示平均审核/送客户/客户修复时长与回归通过率，且数值只统计上线后的数据。</li>
+    <li>用旧库启动：所有历史缺陷 stage 正确回填，页面无报错，原有导出结果与升级前一致。</li>
+    <li>现有回归列表里已完成的回归不再显示「已取消」（<code>finish_kind</code> 生效）。</li>
+  </ol>
+
+  <h3>8.2 V2：对接 API / 状态同步</h3>
+  <table>
+    <thead><tr><th style="width:90px">层</th><th>交付内容</th></tr></thead>
+    <tbody>
+      <tr><td>配置</td><td>客户系统配置页（仅 admin）：base/token/字段映射/状态映射/严重级映射；连接测试按钮</td></tr>
+      <tr><td>推送</td><td>批次「推送到客户系统」；逐条结果、失败重试、幂等键、调用日志</td></tr>
+      <tr><td>拉取</td><td>定时同步 + 手动「立即同步」；状态映射推进阶段；失败标记与重试</td></tr>
+      <tr><td>可选</td><td>Webhook 回调、评论回写、附件上传（按客户实际能力再评估）</td></tr>
+      <tr><td>指标增强</td><td>同步延迟、推送失败率、单号回填及时率</td></tr>
+    </tbody>
+  </table>
+
+  <h4>V2 验收标准</h4>
+  <ol>
+    <li>配置好客户 API 后，批次一键推送，客户系统生成单号并回写到 PerfBox，缺陷阶段自动变「客户修复中」。</li>
+    <li>重复点推送 / 超时重试，客户系统里只有一张单（幂等键生效）。</li>
+    <li>客户把状态改为 Resolved，10 分钟内 PerfBox 自动变「待回归」并出现在回归看板。</li>
+    <li>客户状态改回 Reopened，PerfBox 回到「客户修复中」并提示。</li>
+    <li>客户系统 500 / 超时，界面显示同步失败原因与重试按钮，不影响其他客户与手动流程。</li>
+    <li>人工回填的单号与状态，在 24 小时内不被旧 API 数据覆盖。</li>
+  </ol>
+
+  <h3>8.3 涉及文件（供开发估工，本文不改）</h3>
+  <table>
+    <thead><tr><th>文件</th><th>改动面</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">server/storage.py</td><td><code>SCHEMA</code> 新表；<code>_ensure_column</code> 新列；<code>set_bug_stage</code>；审核/批次/link 的 CRUD；<code>list_bugs</code> 加 stage/customer/batch 过滤；<code>list_regressions</code> 修 finish_kind；指标查询</td></tr>
+      <tr><td class="mono">server/testapi.py</td><td>新路由（§附录 A）；<code>_role_permissions</code> 新开关；tester 白名单；导出客户模板；回填解析（可复用 <code>caseimport._read_xlsx</code>）；<code>_tasks</code> 不用改</td></tr>
+      <tr><td class="mono">server/static/test.html</td><td>阶段标签、批量条、审核抽屉、批次页、回填弹窗、回归看板、详情页三块、统计卡；新增约 200 行结构 + 120 行 CSS</td></tr>
+      <tr><td class="mono">server/static/test.js</td><td>列表渲染改阶段化；批量选择；抽屉交互；批次与回填；看板渲染；详情时间线；权限显隐</td></tr>
+      <tr><td class="mono">server/xlsxout.py</td><td>无需改；客户模板复用 <code>build_xlsx</code></td></tr>
+      <tr><td class="mono">apps/</td><td><b>V1 不改</b>；V2 可选：记录页显示客户单号与阶段文案</td></tr>
+    </tbody>
+  </table>
+
+  <h3>8.4 风险与对策</h3>
+  <table>
+    <thead><tr><th>风险</th><th>影响</th><th>对策</th></tr></thead>
+    <tbody>
+      <tr><td>stage 与 state 漂移</td><td>新老界面显示不一致</td><td>单写入口 + 启动时一致性巡检（不一致按 stage 重算 state，记日志）</td></tr>
+      <tr><td>客户不配合回填单号</td><td>流程卡在“客户修复中”</td><td>允许“无单号标记已修复”；超期标红；不阻断回归</td></tr>
+      <tr><td>一个缺陷对应多张客户单</td><td>状态互相覆盖</td><td>links 一对多；阶段取最靠后；列表只显示主单号，详情列全部</td></tr>
+      <tr><td>客户导入格式与模板不一致</td><td>回填匹配不上</td><td>匹配只认 PerfBox 编号列；字段映射可配；提供“解析预览”再确认</td></tr>
+      <tr><td>历史数据没有审核记录</td><td>指标失真</td><td>cutoff 时间 + 页面标注；不补假记录</td></tr>
+      <tr><td>改动碰坏现有回归下发</td><td>执行端收不到任务</td><td>回归接口只加字段；老版本按 <code>client_version</code> 过滤的逻辑不动</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="s9">
+  <h2 class="sec"><span class="no">9</span>待确认问题（需要你/客户拍板）</h2>
+  <p class="lead">下面每一条都会影响实现细节。已给出<b>默认建议</b>，不确认就按默认做，但最好在开发前定掉 1、2、5、6 这四条。</p>
+  <table>
+    <thead><tr><th style="width:36px">#</th><th>问题</th><th>影响</th><th>默认建议</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>客户系统是否有 API？还是只能导入 Excel/CSV？</td><td>决定 V1 要不要一次做到 V2</td><td><b>先按“只有手动导入”做 V1</b>；有 API 再上 V2</td></tr>
+      <tr><td>2</td><td>客户导入是否有固定模板/字段顺序？</td><td>决定导出列与表头</td><td>用本文 12 列模板；客户有模板则按客户模板配置列映射</td></tr>
+      <tr><td>3</td><td>客户单号规则（前缀/位数/是否全客户唯一）</td><td>决定回填校验正则与唯一索引范围</td><td>先按“同一客户内唯一”做，不写死格式；需要校验时按客户配置</td></tr>
+      <tr><td>4</td><td>是否需要同步评论/附件？</td><td>V2 工作量与两处维护成本</td><td><b>V1/V2 都不同步</b>，只存单号跳转；确有需要再单独立项</td></tr>
+      <tr><td>5</td><td>一个 bug 会不会对应多个客户单？</td><td>数据模型是否一对多</td><td><b>按会</b>设计（links 一对多）；列表显示主单，详情列全部</td></tr>
+      <tr><td>6</td><td>客户拒绝 / 不修复怎么处理？</td><td>是关闭、作废还是转内部</td><td>进「客户拒绝/不修」，由 lead 选：作废 / 转内部 / 换客户重送</td></tr>
+      <tr><td>7</td><td>回归失败后是否必须重新送客户？</td><td>阶段 ⑨ 的出口</td><td><b>默认重新送</b>（轮次+1、关联原单号），允许 lead 判“不修”作废</td></tr>
+      <tr><td>8</td><td>审核人是否分项目？多个 lead 时谁能审？</td><td>权限粒度</td><td>V1 所有 lead 都能审所有项目；需要隔离再按项目加 lead 归属</td></tr>
+      <tr><td>9</td><td>提交人是否允许修改被驳回的缺陷？</td><td>驳回后怎么回到审核</td><td><b>允许</b>（仅本人、仅待审核/已驳回），否则驳回无意义</td></tr>
+      <tr><td>10</td><td>是否需要审核/送客户超时提醒（站内/邮件）？</td><td>V1 是否含提醒</td><td>V1 只在列表标红并显示超期数，不做推送；V2 再考虑</td></tr>
+      <tr><td>11</td><td>现在“已确认/修复中/待验证”手工按钮是否保留？</td><td>会不会两个入口打架</td><td>保留为 admin 的“高级强制改状态”，日常隐藏</td></tr>
+      <tr><td>12</td><td>是否需要把“客户”做成项目维度（一个项目固定一个客户）？</td><td>批次默认值</td><td>客户独立维护，批次默认选项目最近用过的客户</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="sa">
+  <h2 class="sec"><span class="no">A</span>附录</h2>
+
+  <h3>A.1 接口清单（新增 / 扩展）</h3>
+  <table>
+    <thead><tr><th>方法</th><th>路由</th><th>用途</th><th>权限</th><th>关键参数 / 返回</th></tr></thead>
+    <tbody>
+      <tr><td>GET</td><td class="mono">/api/test/bugs</td><td>列表（扩展）</td><td>登录</td><td>新增 <code>stage/customer_id/batch_id/issue_no/overdue</code>；返回每条带 <code>stage/stage_since/issue_no/customer_name</code></td></tr>
+      <tr><td>GET</td><td class="mono">/api/test/bugs/stages</td><td>各阶段计数</td><td>登录</td><td><code>{stage: count, total}</code></td></tr>
+      <tr><td>GET</td><td class="mono">/api/test/bugs/{id}/timeline</td><td>统一时间线</td><td>可见范围</td><td>events + reviews + links + runs 合并</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bugs/{id}/review</td><td>审核单条</td><td>lead/admin</td><td><code>{decision, reason_code?, reason?, severity?, probability?}</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bugs/review</td><td>批量审核</td><td>lead/admin</td><td><code>{ids:[], decision, reason_code?, reason?}</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bugs/{id}/submit</td><td>重新提交（驳回后）</td><td>提交人</td><td>无 body 或 <code>{note}</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bugs/{id}/external</td><td>回填单号 / 客户状态</td><td>lead/admin</td><td><code>{issue_no?, status:'sent|fixed|rejected', note?}</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bugs/{id}/reopen</td><td>重开</td><td>lead/admin</td><td><code>{to:'to_send'|'to_regress', reason}</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bugs/{id}/cancel</td><td>作废</td><td>lead/admin</td><td><code>{reason}</code></td></tr>
+      <tr><td>GET</td><td class="mono">/api/test/bug-customers</td><td>客户列表</td><td>登录</td><td>token 字段掩码</td></tr>
+      <tr><td>POST / PUT</td><td class="mono">/api/test/bug-customers[/{id}]</td><td>客户配置</td><td>admin</td><td>字段映射 JSON 非法 → 400</td></tr>
+      <tr><td>GET</td><td class="mono">/api/test/bug-batches</td><td>批次列表</td><td>lead/admin</td><td><code>customer_id/state/page</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bug-batches</td><td>新建批次</td><td>lead/admin</td><td><code>{customer_id, bug_ids:[], version_id?, note?}</code> → <code>batch_no</code></td></tr>
+      <tr><td>GET</td><td class="mono">/api/test/bug-batches/{id}/export</td><td>下载客户模板</td><td>lead/admin</td><td><code>format=xlsx|csv</code>，附件下载</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/submit</td><td>标记已送出</td><td>lead/admin</td><td>批次→sent，缺陷 ③→④</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/issues</td><td>回填单号（批量）</td><td>lead/admin</td><td><code>{pairs:[{bug_no, issue_no}], status?}</code> → 成功/未找到/冲突</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/push</td><td>推送到客户系统</td><td>lead/admin</td><td>V2；返回逐条结果</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/sync</td><td>立即同步状态</td><td>lead/admin</td><td>V2；返回推进/失败条数</td></tr>
+      <tr><td>GET</td><td class="mono">/api/test/bug-metrics</td><td>流转指标</td><td>lead/admin</td><td><code>project_id/version_id/date_from/date_to</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/webhooks/bug-status</td><td>客户回调</td><td>HMAC</td><td>V2.2 可选</td></tr>
+      <tr><td colspan="5" class="dim">以下为现有接口，不改语义：<code>GET bugs/{id}</code>、<code>GET bugs/{id}/regression</code>、<code>POST bugs/{id}/regression</code>、<code>POST bugs/{id}/regression/result</code>、<code>DELETE assignments/{id}</code>、<code>GET regressions</code>、<code>GET bugs/export</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3>A.2 新增错误码（沿用现有 <code>{error, message}</code> 风格）</h3>
+  <table>
+    <thead><tr><th>错误码</th><th>HTTP</th><th>触发</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">stage_invalid</td><td>400</td><td>未知阶段值</td></tr>
+      <tr><td class="mono">stage_transition_invalid</td><td>409</td><td>非法阶段转换，message 带“不能从「待审核」直接改为「已关闭」”</td></tr>
+      <tr><td class="mono">review_reason_required</td><td>400</td><td>驳回未填原因</td></tr>
+      <tr><td class="mono">not_reviewable</td><td>409</td><td>该缺陷不在待审核（已被别人审过）</td></tr>
+      <tr><td class="mono">batch_empty</td><td>400</td><td>批次没有可送缺陷</td></tr>
+      <tr><td class="mono">batch_not_editable</td><td>409</td><td>批次已送出/作废还在改</td></tr>
+      <tr><td class="mono">bug_already_submitted</td><td>409</td><td>同一缺陷已有未关闭批次</td></tr>
+      <tr><td class="mono">issue_no_required</td><td>400</td><td>标记客户已修复但既无单号也未勾选“无单号”</td></tr>
+      <tr><td class="mono">issue_no_conflict</td><td>409</td><td>单号已绑到另一条缺陷</td></tr>
+      <tr><td class="mono">issue_no_invalid</td><td>400</td><td>不匹配客户配置的正则（不阻断时可只警告）</td></tr>
+      <tr><td class="mono">customer_not_found / customer_required</td><td>404 / 400</td><td>客户不存在 / 未选客户</td></tr>
+      <tr><td class="mono">customer_api_disabled</td><td>400</td><td>该客户未配置 API 却点了推送</td></tr>
+      <tr><td class="mono">external_sync_failed</td><td>502</td><td>客户系统不可用，message 带原因</td></tr>
+    </tbody>
+  </table>
+
+  <h3>A.3 枚举字典</h3>
+  <div class="grid2">
+    <div>
+      <h4>stage</h4>
+      <table>
+        <tbody>
+          <tr><td class="mono">pending_review</td><td>待审核</td></tr>
+          <tr><td class="mono">review_rejected</td><td>审核驳回</td></tr>
+          <tr><td class="mono">to_send</td><td>待送客户</td></tr>
+          <tr><td class="mono">sent</td><td>客户修复中</td></tr>
+          <tr><td class="mono">customer_rejected</td><td>客户拒绝/不修</td></tr>
+          <tr><td class="mono">to_regress</td><td>待回归</td></tr>
+          <tr><td class="mono">regressing</td><td>回归中</td></tr>
+          <tr><td class="mono">regress_failed</td><td>回归不通过</td></tr>
+          <tr><td class="mono">closed</td><td>已关闭</td></tr>
+          <tr><td class="mono">cancelled</td><td>已作废</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div>
+      <h4>其余枚举</h4>
+      <table>
+        <tbody>
+          <tr><td class="mono">review.decision</td><td>approve / reject</td></tr>
+          <tr><td class="mono">review.reason_code</td><td>duplicate / not_reproducible / info_missing / not_a_bug / out_of_scope / other</td></tr>
+          <tr><td class="mono">link.state</td><td>pending / sent / fixed / rejected / unfixable</td></tr>
+          <tr><td class="mono">batch.state</td><td>draft / sent / partial / done / cancelled</td></tr>
+          <tr><td class="mono">event_type</td><td>state / submit / resubmit / review / external / regression / close / reopen / cancel</td></tr>
+          <tr><td class="mono">assignments.finish_kind</td><td>done / cancelled</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <h3>A.4 现状代码位置索引（用于开发对照）</h3>
+  <table>
+    <thead><tr><th>主题</th><th>位置</th></tr></thead>
+    <tbody>
+      <tr><td>缺陷/事件表结构</td><td class="mono">server/storage.py L332-L372</td></tr>
+      <tr><td>分配/执行表结构</td><td class="mono">server/storage.py L184-L275</td></tr>
+      <tr><td>状态枚举与中文</td><td class="mono">server/storage.py L435-L440</td></tr>
+      <tr><td>列迁移函数</td><td class="mono">server/storage.py L615</td></tr>
+      <tr><td>回归任务创建 / 结论</td><td class="mono">server/storage.py L2863 / L2970</td></tr>
+      <tr><td>缺陷列表 / 导出 / 详情</td><td class="mono">server/testapi.py L653 / L685 / L751</td></tr>
+      <tr><td>状态流转白名单</td><td class="mono">server/testapi.py L884-L915</td></tr>
+      <tr><td>tester 可见范围</td><td class="mono">server/testapi.py L968-L979</td></tr>
+      <tr><td>回归分配 / 结论回写</td><td class="mono">server/testapi.py L1035 / L1081</td></tr>
+      <tr><td>回归列表</td><td class="mono">server/testapi.py L1121</td></tr>
+      <tr><td>角色权限开关</td><td class="mono">server/testapi.py L4464</td></tr>
+      <tr><td>tester 路由白名单 / 权限判定</td><td class="mono">server/testapi.py L4909 / L4928</td></tr>
+      <tr><td>缺陷页 / 回归页 / 详情弹窗</td><td class="mono">server/static/test.html L750 / L822 / L1138</td></tr>
+      <tr><td>状态按钮映射 / 列表渲染 / 详情</td><td class="mono">server/static/test.js L3532 / L3614 / L3714</td></tr>
+      <tr><td>回归既定规则（甲方已拍板）</td><td class="mono">docs/bug-regression-design.md</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">行号以当前工作区（main <code>270a683</code>）为准；<code>public-https</code> 的缺陷/回归代码与之一致，仅登录与设备接入部分不同。</p>
+</section>
+
+<footer>
+  PerfBox 缺陷管理流程设计 · v1.0 方案稿 · 2026-12-15 · 仅方案，不改业务代码
+</footer>
+</div>
+</body>
+</html>
