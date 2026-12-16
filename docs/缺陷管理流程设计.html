@@ -174,7 +174,7 @@
   <h1>PerfBox 缺陷管理流程设计</h1>
   <p>把现在“三段脱节”的缺陷流程（提交审核 → 导出到客户系统 → 回来回归）收敛成 PerfBox 内可追溯的闭环。<b>本期范围：审核 + 手动导出/回填 + 回归分配</b>；客户系统 API 只留扩展位。本文只做方案与原型，不改业务代码、不提交、不推送。</p>
   <div class="chips">
-    <span class="chip">版本 <b>v1.1 V1 手动闭环</b></span>
+    <span class="chip">版本 <b>v1.2 V1 手动闭环</b></span>
     <span class="chip">日期 <b>2026-12-15</b></span>
     <span class="chip">基线 <b>public-https</b></span>
     <span class="chip">范围 <b>V1 手动闭环 / 权限 / 验收</b></span>
@@ -719,6 +719,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_push_idem
       <tr><td class="mono">finish_kind</td><td class="mono">''</td><td>done / cancelled，<b>修掉“完成显示已取消”的现有问题</b></td></tr>
     </tbody>
   </table>
+  <div class="callout">
+    <b>工位口径（已更新）：</b><code>assignments.station_id</code> 允许为空 / 0，表示“分配时不指定工位”，<b>新分配一律不写</b>；历史 regression assignment 已有的 <code>station_id</code> 保留、不强制清空，读取时忽略即可。
+    <code>runs.station_id</code> <b>仍为必填</b>，由执行端开工时选定/确认（默认带出当前登录工位），记录的是<b>实际执行工位</b>；换工位重新开工时新 run 记新工位，旧 run 不改。
+  </div>
   <p class="small muted">
     新增列走现有迁移方式 <code>_ensure_column</code>（storage.py L615，和 <code>bugs.probability</code> 同一套写法）；新表直接写进 <code>SCHEMA</code>，启动时 <code>CREATE TABLE IF NOT EXISTS</code> 自动建，无需手工执行 SQL。
   </p>
@@ -1076,7 +1080,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
           <h5><span>回归中</span><span class="dim">2</span></h5>
           <div class="mock-card">
             <b>BUG-000130</b> 列表滑动卡顿<br>
-            <span class="dim">王五 · 工位 W03 · 已执行 12 分钟</span><br>
+            <span class="dim">王五 · 已执行 12 分钟</span><br>
             <span class="link">查看执行</span>
           </div>
         </div>
@@ -1100,8 +1104,8 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
     <thead><tr><th>元素</th><th>说明</th></tr></thead>
     <tbody>
       <tr><td>列</td><td>待回归（有任务未开始 / 未分配）→ 回归中（assignment state=1 或 run running）→ 不通过（待重送）→ 今日已通过</td></tr>
-      <tr><td>卡片</td><td>缺陷编号 + 标题 + 客户单号 + 回归人 + 工位 + 截止；角标显示轮次（第 2 轮）</td></tr>
-      <tr><td>批量分配</td><td>待回归列支持多选 → 选人（默认各自提交人）/ 工位 / 截止 → 一次提交；返回“成功 N / 冲突 M”</td></tr>
+      <tr><td>卡片</td><td>缺陷编号 + 标题 + 客户单号 + <b>回归人</b> + 截止；角标显示轮次（第 2 轮）。<b>卡片不显示工位</b>，工位看执行记录</td></tr>
+      <tr><td>批量分配</td><td>待回归列支持多选 → <b>只选人</b>（默认各自提交人）+ 可选截止 → 一次提交；<b>不再要求选工位</b>；返回“成功 N / 冲突 M”</td></tr>
       <tr><td>人员泳道</td><td>看板下方复用 <code>.board-people</code>：每人“待做 / 进行中 / 今日完成”，点人可筛</td></tr>
       <tr><td>与列表关系</td><td>看板只读为主，具体操作（改派/取消/补结论）点卡片进缺陷详情完成，避免看板变成第二套表单</td></tr>
     </tbody>
@@ -1125,11 +1129,15 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
       </tr>
       <tr>
         <td>分配给谁</td>
-        <td>默认回归人 = <b>缺陷提交人</b>（已拍板）；lead/admin 可改派给任何人（含自己）。工位默认取“缺陷来源 run 的工位 → 该人最近任务工位 → 0”，<code>due_at</code> 选填。同一缺陷同一时刻只允许一条进行中任务，改派把旧任务置为已取消并保留历史。</td>
+        <td><b>只选人</b>：<code>person_id</code> 必填，默认 = 缺陷提交人（已拍板）；lead/admin 可改派给任何人（含自己）。<code>assignments.station_id</code> <b>允许为空</b>，新分配<b>不写工位</b>；批量分配同样只选人 + 可选截止时间，不再要求工位。历史任务里已有的 <code>station_id</code> 保留、不清空。同一缺陷同一时刻只允许一条进行中任务，改派把旧任务置为已取消并保留历史。</td>
       </tr>
       <tr>
         <td>开始执行</td>
-        <td>执行端“开始回归”或服务端建 regression run 时，缺陷阶段 ⑥ → ⑦ 回归中；任务从“待回归”列进入“回归中”列。不建 run 的纯验证回归也允许（直接回写结论）。</td>
+        <td>执行端“开始回归”时<b>选/确认工位</b>，默认自动带出当前登录设备所在工位；服务端建 regression run 时 <code>runs.station_id</code> <b>必填</b>（缺失返回 400），记录<b>实际执行工位</b>。随后缺陷阶段 ⑥ → ⑦ 回归中；任务从“待回归”列进入“回归中”列。不建 run 的纯验证回归也允许（直接回写结论，无执行工位）。</td>
+      </tr>
+      <tr>
+        <td>工位怎么展示</td>
+        <td>分配列表、回归看板、任务卡<b>按人展示，不显示工位</b>；工位只出现在回归执行记录（<code>runs.station_id</code>）和缺陷详情的“执行记录/历史轮次”里。换工位再开工时，<b>新 run 记新工位</b>，旧 run 保留原工位，互不覆盖。</td>
       </tr>
       <tr>
         <td>回归通过</td>
@@ -1170,7 +1178,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
       </tr>
       <tr>
         <td>回归区块（扩展现有）</td>
-        <td>当前回归人/工位/轮次/截止；历史回归按轮次列出（第 1 轮 通过 / 第 2 轮 不通过 + 原因 + 执行记录）；[分配/改派] [取消]</td>
+        <td>当前回归人 / 轮次 / 截止（<b>不显示分配工位</b>）；历史回归按轮次列出（第 1 轮 通过 / 第 2 轮 不通过 + 原因 + 执行记录），每条执行记录显示<b>实际执行工位</b>；[分配/改派] [取消]</td>
         <td><code>assignments(kind='regression')</code> + <code>runs(kind='regression')</code></td>
       </tr>
       <tr>
@@ -1520,7 +1528,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
       <tr><td><b>审核</b>（通过/驳回）</td><td>lead</td><td>缺陷阶段 = 待审核</td><td>其他 lead 可审；admin 可代审；tester 不可</td></tr>
       <tr><td><b>送客户</b>（生成批次/导出/标记送出）</td><td>lead</td><td>缺陷阶段 = 待送客户或回归不通过</td><td>admin 可代做；同一缺陷只允许一个未关闭批次</td></tr>
       <tr><td><b>回填</b>（单号/客户状态）</td><td>lead</td><td>已有批次或 link；缺陷在 ③/④/⑨</td><td>admin 可改；填错走“修正单号”，不删记录</td></tr>
-      <tr><td><b>回归分配</b>（分配/改派/取消）</td><td>lead</td><td>缺陷阶段 = 待回归（客户已修复）</td><td>admin 可代分配；<b>tester 不能自领</b>（沿用已拍板规则）</td></tr>
+      <tr><td><b>回归分配</b>（分配/改派/取消）</td><td>lead</td><td>缺陷阶段 = 待回归（客户已修复）；<b>只选人，不选工位</b></td><td>admin 可代分配；<b>tester 不能自领</b>（沿用已拍板规则）；工位由执行人开工时确定</td></tr>
       <tr><td><b>关闭</b></td><td>回归通过时自动关闭，触发人是任务执行人；免回归关闭只有 lead</td><td>回归结论 pass，或 lead 填了免回归原因</td><td>admin 可手工关闭并留原因；tester 不能关别人的</td></tr>
     </tbody>
   </table>
@@ -1673,7 +1681,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
     </tbody>
   </table>
 
-  <h4>C. 回归（6 条）</h4>
+  <h4>C. 回归（9 条）</h4>
   <table>
     <thead><tr><th style="width:52px">编号</th><th>操作</th><th>预期结果</th></tr></thead>
     <tbody>
@@ -1683,6 +1691,9 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td>C4</td><td>回写「不通过」但不填原因；再填原因提交</td><td>第一次被拒；第二次成功，阶段「回归不通过」，原因在详情可见</td></tr>
       <tr><td>C5</td><td>对「回归不通过」新建第 2 轮批次并送出</td><td>轮次显示第 2 轮、原单号记录变为 superseded；阶段回「客户修复中」；旧批次仍可查，且该 bug 始终只有一条有效客户单</td></tr>
       <tr><td>C6</td><td>lead 取消一条进行中的回归</td><td>任务列表显示「已取消」；缺陷回「待回归」；不产生回归结论事件</td></tr>
+      <tr><td>C7</td><td>分配回归时<b>不选工位</b>（详情单条 + 看板批量各测一次）</td><td>均可成功分配；<code>assignments.station_id</code> 为空/0；列表、看板、任务卡<b>只显示人</b>，不出现工位</td></tr>
+      <tr><td>C8</td><td>执行端开工时确认工位（或使用自动带出的登录工位）</td><td>建 run 成功且 <code>runs.station_id</code> 有值；缺陷详情执行记录显示该工位；分配记录仍无工位</td></tr>
+      <tr><td>C9</td><td>同一回归换一个工位重新开工（旧 run 已结束/取消）</td><td>新 run 记录<b>新工位</b>，旧 run 保留原工位；历史执行记录逐条显示各自工位，互不覆盖</td></tr>
     </tbody>
   </table>
 
@@ -1698,7 +1709,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
     </tbody>
   </table>
 
-  <h4>E. 兼容与数据（5 条）</h4>
+  <h4>E. 兼容与数据（6 条）</h4>
   <table>
     <thead><tr><th style="width:52px">编号</th><th>操作</th><th>预期结果</th></tr></thead>
     <tbody>
@@ -1707,6 +1718,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td>E3</td><td>用升级前的筛选条件导出 Excel</td><td>与原导出结果一致（现有 21 列导出不动）</td></tr>
       <tr><td>E4</td><td>对比统计页执行数/通过率/完成率</td><td>与升级前一致；回归仍不计入用例口径</td></tr>
       <tr><td>E5</td><td>查看新增指标</td><td>只统计 cutoff 之后的数据；页面有“自 xxxx-xx-xx 起”标注</td></tr>
+      <tr><td>E6</td><td>用带历史数据的旧库升级（含已有 <code>station_id</code> 的 regression assignment）</td><td>历史任务照常显示与执行，<code>station_id</code> 保留不清空；新分配不写工位；列表/看板不因旧工位报错</td></tr>
     </tbody>
   </table>
 
@@ -1803,7 +1815,10 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td>POST</td><td class="mono">/api/test/bug-batches/{id}/sync</td><td>立即同步状态（<b>V2 预留，本期不实现</b>）</td><td>lead/admin</td><td>—</td></tr>
       <tr><td>GET</td><td class="mono">/api/test/bug-metrics</td><td>流转指标</td><td>lead/admin</td><td><code>project_id/version_id/date_from/date_to</code></td></tr>
       <tr><td>POST</td><td class="mono">/api/test/webhooks/bug-status</td><td>客户回调（<b>V2 预留，本期不实现</b>）</td><td>HMAC</td><td>—</td></tr>
-      <tr><td colspan="5" class="dim">以下为现有接口，不改语义：<code>GET bugs/{id}</code>、<code>GET bugs/{id}/regression</code>、<code>POST bugs/{id}/regression</code>、<code>POST bugs/{id}/regression/result</code>、<code>DELETE assignments/{id}</code>、<code>GET regressions</code>、<code>GET bugs/export</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/bugs/{id}/regression</td><td>分配 / 改派回归（<b>只选人</b>）</td><td>lead/admin</td><td><code>{person_id, due_at?, reassign?}</code>；<b>person_id 必填</b>，不接收也不写 <code>station_id</code></td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/regressions/assign</td><td>批量分配回归（按人）</td><td>lead/admin</td><td><code>{bug_ids:[], person_id, due_at?}</code>；同样不要求工位</td></tr>
+      <tr><td>POST</td><td class="mono">/api/test/runs</td><td>执行端开工（建 run）</td><td>tester 本人</td><td><code>{assignment_id, case_id, station_id, ...}</code>；<b>runs.station_id 必填</b>，缺失 400</td></tr>
+      <tr><td colspan="5" class="dim">以下为现有接口，不改语义：<code>GET bugs/{id}</code>、<code>GET bugs/{id}/regression</code>、<code>POST bugs/{id}/regression/result</code>、<code>DELETE assignments/{id}</code>、<code>GET regressions</code>、<code>GET bugs/export</code></td></tr>
     </tbody>
   </table>
 
