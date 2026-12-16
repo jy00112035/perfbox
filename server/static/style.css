@@ -285,6 +285,10 @@ body.video-sync .grid canvas { cursor: crosshair; }
 .filter-chip:hover { background: #dbeafe; }
 .filter-chip[hidden] { display: none; }
 .err-meta { font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums; }
+/* 报错 Tab 右上：跳到统计报表里的历史报错看板 */
+.err-board-link { display: flex; justify-content: flex-end; margin: 2px 0 8px; }
+.err-board-link a { font-size: 12px; color: #1d4ed8; text-decoration: none; }
+.err-board-link a:hover { text-decoration: underline; }
 .err-table-wrap { max-height: 440px; overflow: auto; margin-top: 2px; }
 .err-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .err-table th { position: sticky; top: 0; z-index: 1; padding: 7px 8px; text-align: left;

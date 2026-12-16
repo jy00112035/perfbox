@@ -2405,6 +2405,210 @@ def _stats_summary(handler, hub, query):
     handler._json(summary)
 
 
+# ---- 报错看板（方案 v3）-----------------------------------------------------
+# 权限只校验 view_board，并且**不做 _scope_query 的人员过滤**：口径是
+# 「全车间可见」，测试员也能看全部工位。以后不要照 results 的写法加
+# person_id 过滤，否则数字与页面口径会对不上。
+ERROR_LEVELS = ("ef", "w", "all")
+ERROR_ORIGINS = ("app", "sys", "all")
+ERROR_KINDS = ("", "crash", "anr", "exc", "line", "other")
+ERROR_MAX_SPAN = 90 * 86400
+ERROR_EXPORT_MAX = 5000
+
+
+def _keep_window(store):
+    """服务端实际保留窗口；keep_days=0 表示永久，min_date 留空。"""
+    keep = int(getattr(store, "keep_days", 0) or 0)
+    min_date = ""
+    if keep > 0:
+        min_date = (datetime.now() - timedelta(days=keep - 1)).strftime("%Y-%m-%d")
+    return {"keep_days": keep, "min_date": min_date}
+
+
+def _error_scope(store, query):
+    """解析报错看板的时间窗口与筛选；窗口读服务端实际 --keep-days。
+
+    keep_days=0 表示永久保留：不做日期下夹，只限制单次跨度 90 天。
+    """
+    window = _keep_window(store)
+    keep = window["keep_days"]
+    min_date = window["min_date"]
+    today = time.strftime("%Y-%m-%d")
+    date_from = _text(_q(query, "date_from", ""), 20) or today
+    date_to = _text(_q(query, "date_to", ""), 20) or today
+    start, _ = _day_range(date_from)
+    end_start, _ = _day_range(date_to)
+    if end_start < start:
+        date_from, date_to = date_to, date_from
+        start, end_start = end_start, start
+    truncated = False
+    if min_date and date_from < min_date:
+        date_from = min_date
+        start, _ = _day_range(min_date)
+        truncated = True
+        if date_to < date_from:
+            # 起止都早于窗口：整体抬到窗口起点，别留一个倒置的空区间。
+            date_to = date_from
+            end_start = start
+    ts_from, ts_to = start, end_start + 86400
+    if ts_to - ts_from > ERROR_MAX_SPAN:
+        ts_from = ts_to - ERROR_MAX_SPAN
+        date_from = datetime.fromtimestamp(ts_from).strftime("%Y-%m-%d")
+        truncated = True
+    level = _text(_q(query, "level", "ef"), 8) or "ef"
+    if level not in ERROR_LEVELS:
+        level = "ef"
+    origin = _text(_q(query, "origin", "app"), 8) or "app"
+    if origin not in ERROR_ORIGINS:
+        origin = "app"
+    kind = _text(_q(query, "kind", ""), 12)
+    if kind not in ERROR_KINDS:
+        kind = ""
+    raw_station = _text(_q(query, "station_id", ""), 12)
+    station_id = None
+    if raw_station != "":
+        try:
+            station_id = int(raw_station)
+        except (TypeError, ValueError):
+            raise ApiError(400, "station_id_invalid", "station_id must be an integer")
+    return {
+        "keep_days": keep, "min_date": min_date, "truncated": truncated,
+        "date_from": date_from, "date_to": date_to,
+        "ts_from": ts_from, "ts_to": ts_to,
+        "level": level, "origin": origin, "kind": kind,
+        "station_id": station_id,
+        "pkg": _text(_q(query, "pkg", ""), 120), "q": _text(_q(query, "q", ""), 100),
+    }
+
+
+def _error_filters(scope):
+    return {"level": scope["level"], "origin": scope["origin"],
+            "station_id": scope["station_id"], "pkg": scope["pkg"],
+            "kind": scope["kind"], "q": scope["q"]}
+
+
+def _error_scope_out(scope):
+    out = {k: scope[k] for k in ("date_from", "date_to", "level", "origin",
+                                 "kind", "pkg", "q")}
+    out["station_id"] = scope["station_id"]
+    return out
+
+
+def _error_window(scope):
+    return {"keep_days": scope["keep_days"], "min_date": scope["min_date"],
+            "truncated": scope["truncated"]}
+
+
+def _error_board(handler, hub, query):
+    scope = _error_scope(hub.store, query)
+    data = hub.store.error_board(scope["ts_from"], scope["ts_to"],
+                                 **_error_filters(scope))
+    data["scope"] = _error_scope_out(scope)
+    data["window"] = _error_window(scope)
+    handler._json(data)
+
+
+def _error_groups(handler, hub, query):
+    scope = _error_scope(hub.store, query)
+    group_by = _text(_q(query, "group_by", "fingerprint"), 20) or "fingerprint"
+    if group_by not in ("fingerprint", "station_pkg"):
+        group_by = "fingerprint"
+    page = _int_field(_q(query, "page", "1") or 1, "page", 1)
+    page_size = _int_field(_q(query, "page_size", "50") or 50,
+                           "page_size", 1, 200)
+    data = hub.store.error_groups(
+        scope["ts_from"], scope["ts_to"], group_by=group_by, page=page,
+        page_size=page_size, **_error_filters(scope))
+    data["window"] = _error_window(scope)
+    handler._json(data)
+
+
+def _error_fingerprint(handler, hub, query):
+    fp = _text(_q(query, "fp", ""), 200)
+    if not fp:
+        raise ApiError(400, "fingerprint_required", "缺少 fp 参数")
+    scope = _error_scope(hub.store, query)
+    data = hub.store.error_fingerprint(fp, scope["ts_from"], scope["ts_to"],
+                                       **_error_filters(scope))
+    data["window"] = _error_window(scope)
+    handler._json(data)
+
+
+def _error_pkgs(handler, hub, query):
+    scope = _error_scope(hub.store, query)
+    handler._json({"pkgs": hub.store.error_pkgs(scope["ts_from"],
+                                                scope["ts_to"]),
+                   "window": _error_window(scope)})
+
+
+def _error_csv_time(ts):
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _error_export(handler, hub, query):
+    """导出当前筛选（不分页）；列与页面当前视图一致，数字来自同一套 SQL。"""
+    scope = _error_scope(hub.store, query)
+    group_by = _text(_q(query, "group_by", "fingerprint"), 20) or "fingerprint"
+    if group_by not in ("fingerprint", "station_pkg"):
+        group_by = "fingerprint"
+    data = hub.store.error_groups(
+        scope["ts_from"], scope["ts_to"], group_by=group_by, page=1,
+        page_size=ERROR_EXPORT_MAX, max_page_size=ERROR_EXPORT_MAX,
+        **_error_filters(scope))
+    if data["total"] > ERROR_EXPORT_MAX or data.get("truncated"):
+        raise ApiError(400, "too_many_rows",
+                       "筛选结果超过 %d 条，请缩小范围后再导出" % ERROR_EXPORT_MAX)
+    if group_by == "station_pkg":
+        headers = ["工位", "包名", "报错数", "崩溃", "ANR", "会话数", "指纹数",
+                   "Top 指纹", "最近"]
+    else:
+        headers = ["类型", "级别", "来源", "TAG", "消息", "次数", "涉及会话",
+                   "涉及工位", "首次", "最近", "指纹"]
+    kind_text = {"crash": "崩溃", "anr": "ANR", "exc": "异常", "line": "普通"}
+    rows = []
+    for row in data["rows"]:
+        if group_by == "station_pkg":
+            if row.get("state") == "not_captured":
+                rows.append([row.get("station_name") or "未关联工位", "未采集",
+                             "未采集", "", "", row.get("sessions_total") or 0,
+                             "", "", _error_csv_time(row.get("last_ts"))])
+                continue
+            top = ((row.get("top_tag") or "") + " " +
+                   (row.get("top_msg") or "")).strip()
+            rows.append([
+                row.get("station_name") or "未关联工位",
+                row.get("pkg") or "未标注", row.get("count"), row.get("crash"),
+                row.get("anr"), row.get("sessions"), row.get("fingerprints"),
+                top, _error_csv_time(row.get("last_ts")),
+            ])
+        else:
+            rows.append([
+                kind_text.get(row.get("kind"), "普通"),
+                row.get("level") or "", "系统" if row.get("origin") == "sys" else "应用",
+                row.get("tag") or "", row.get("message") or "", row.get("n"),
+                row.get("sessions"), row.get("stations"),
+                _error_csv_time(row.get("first_ts")),
+                _error_csv_time(row.get("last_ts")), row.get("fingerprint") or "",
+            ])
+    text = io.StringIO()
+    writer = csv.writer(text, lineterminator="\r\n")
+    writer.writerow(headers)
+    writer.writerows(rows)
+    blob = text.getvalue().encode("utf-8-sig")
+    filename = "errors-board-%s_%s.csv" % (scope["date_from"], scope["date_to"])
+    handler._send(blob, "text/csv; charset=utf-8", 200, {
+        "Content-Disposition":
+            'attachment; filename="%s"; filename*=UTF-8\'\'%s'
+            % (filename.encode("ascii", "ignore").decode("ascii") or "errors.csv",
+               quote(filename)),
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+
 def _serve_help_file(handler, name):
     """帮助中心的指导书与清单：只放行 help/ 下的 html、json，挡掉路径穿越。"""
     if not HELP_FILE_RE.match(name):
@@ -4738,7 +4942,11 @@ def _run_case(hub, case_id):
 LOG_DISCARD_STATUSES = ("pass", "skip", "blocked", "duplicate")
 
 
-def _log_enabled(hub, device):
+def log_enabled(hub, device):
+    """--run-logcat-devices 口径的唯一实现（'*' = 全部设备）。
+
+    建会话时用它写 sessions.err_capture，报错看板才知道工位有没有采过。
+    """
     allowed = getattr(hub, "log_devices", ())
     return bool(device) and ("*" in allowed or device in allowed)
 
@@ -4767,7 +4975,7 @@ def log_stop_message(run, discard=False):
 def maybe_start_log(hub, run):
     """Decide and, when allowed, send log_start. Never raises: a log problem
     must not block or fail the run itself."""
-    if not _log_enabled(hub, run.get("device") or ""):
+    if not log_enabled(hub, run.get("device") or ""):
         return "none"
     if not run.get("pkg"):
         hub.store.set_run_log_state(run["id"], "none")
@@ -5946,6 +6154,7 @@ def _bootstrap(handler, hub):
         "versions": hub.store.version_overview(state="active"),
         "server_time": time.time(),
         "upload": {"max_bytes": MAX_UPLOAD, "field": "file"},
+        "data_window": _keep_window(hub.store),
     })
 
 
@@ -7423,7 +7632,9 @@ def _role_permissions(role):
         "manage_cases": lead,
         "assign_tasks": lead,
         "view_all_results": lead,
-        "view_board": lead,
+        # 报错看板口径：全车间可见，测试员也能看全部工位（不按人过滤）。
+        # 首页与统计报表共用这个开关，因此测试员也能看到首页地图。
+        "view_board": True,
         "manage_bugs_state": admin,
         "report_bug": True,
         "review_bugs": lead,
@@ -7868,7 +8079,10 @@ _TESTER_GET = ("bootstrap", "cases", "cases/tree", "cases/types", "cases/ids",
                "bugs/export", "bugs/stages", "bug-customers", "regressions",
                "workstation/board",
                "workstation/session/current",
-               "workstation/notify/poll", "exec/notify/poll")
+               "workstation/notify/poll", "exec/notify/poll",
+               # 报错看板：全车间可见（包括 tester），只校验 view_board 口径。
+               "home", "errors/board", "errors/groups", "errors/fingerprint",
+               "errors/pkgs", "errors/export")
 _TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
                 "app/report", "bugs",
                 "workstation/login", "workstation/heartbeat",
@@ -8111,6 +8325,16 @@ def handle(handler, method, path, query):
                 return _bug_detail(handler, hub, int(m.group(1)))
             if route == "stats/summary":
                 return _stats_summary(handler, hub, query)
+            if route == "errors/board":
+                return _error_board(handler, hub, query)
+            if route == "errors/groups":
+                return _error_groups(handler, hub, query)
+            if route == "errors/fingerprint":
+                return _error_fingerprint(handler, hub, query)
+            if route == "errors/pkgs":
+                return _error_pkgs(handler, hub, query)
+            if route == "errors/export":
+                return _error_export(handler, hub, query)
             if route == "runs/completed":
                 return _runs_completed(handler, hub, query)
             if route == "persons":

@@ -51,6 +51,12 @@
     regressions: [], regPage: 1, regTotal: 0,
     accounts: [], accountRoles: [],
     stats: null,
+    statsTab: 'summary',
+    errBoard: null, errRows: [], errTotal: 0, errPage: 1, errPageSize: 50,
+    errView: 'fingerprint', errOpen: '', errDetail: null, errDetailFor: '',
+    errSig: '', errLoaded: false, errPendingPkg: '', errPendingStation: '',
+    errDevice: '',
+    dataWindow: null,
     reportOptions: null, reportItems: [], reportLoading: false,
     reportProjects: [], reportVersions: [],
     assign: {
@@ -205,6 +211,7 @@
     state.onlineDevices = data.online_devices || [];
     state.projects = data.projects || [];
     state.versions = data.versions || [];
+    if (data.data_window) applyDataWindow(data.data_window);
     fillScopeSelects();
     const online = state.stations.filter((s) => s.agent_online).length;
     $('pill-text').textContent = online + ' / ' + state.stations.length + ' 工位在线';
@@ -3551,10 +3558,16 @@
     });
     if (window.PerfBoxNav) window.PerfBoxNav.setActive(name);
     if (!keepHash && history.replaceState) {
-      const want = name === 'home' ? location.pathname : location.pathname + '#' + name;
+      const suffix = name === 'stats' ? statsHash().slice(1) : name;
+      const want = name === 'home' ? location.pathname
+        : location.pathname + '#' + suffix;
       if (location.pathname + location.hash !== want) history.replaceState(null, '', want);
     }
     if (name === 'home') { loadHome().catch((err) => toast(err.message, true)); }
+    if (name === 'stats') {
+      setStatsTab(state.statsTab, true)
+        .catch((err) => toast(err.message, true));
+    }
     if (name === 'assign') {
       fillAssignScope();
       loadAssignAll().catch((err) => toast(err.message, true));
@@ -3568,6 +3581,23 @@
       loadConnections().catch((err) => toast(err.message, true));
     }
     return true;
+  }
+
+  // hash 路由：#stats 是汇总，#stats-errors?… 是报错看板（含筛选深链）。
+  function parseHash(raw) {
+    const text = String(raw || '').replace(/^#/, '');
+    const cut = text.indexOf('?');
+    const key = cut >= 0 ? text.slice(0, cut) : text;
+    const qs = cut >= 0 ? text.slice(cut + 1) : '';
+    if (key === 'stats-errors') return { tab: 'stats', sub: 'errors', qs: qs };
+    if (key === 'stats') return { tab: 'stats', sub: 'summary', qs: qs };
+    return { tab: key || 'home', sub: '', qs: qs };
+  }
+
+  function statsHash() {
+    if (state.statsTab !== 'errors') return '#stats';
+    const qs = errQueryParams().toString();
+    return '#stats-errors' + (qs ? '?' + qs : '');
   }
 
   // ---- 测试报告 -----------------------------------------------------------
@@ -3782,7 +3812,12 @@
       showTab(tab.dataset.tab);
     });
     window.addEventListener('hashchange', () => {
-      showTab((location.hash || '').slice(1) || 'home', true);
+      const route = parseHash(location.hash);
+      if (route.tab === 'stats') {
+        state.statsTab = route.sub || 'summary';
+        if (route.qs) applyErrQuery(route.qs);
+      }
+      showTab(route.tab, true);
     });
     $('storage-go').addEventListener('click', () => {
       const tab = document.querySelector('.tab[data-tab="results"]');
@@ -5983,6 +6018,571 @@
   }
 
   // ---------------------------------------------------------------------
+  // 报错看板（统计报表子 Tab）
+  // ---------------------------------------------------------------------
+  function setStatsTab(tab, keepHash) {
+    state.statsTab = tab === 'errors' ? 'errors' : 'summary';
+    document.querySelectorAll('[data-stat-tab]').forEach((btn) => {
+      btn.classList.toggle('on', btn.dataset.statTab === state.statsTab);
+    });
+    $('stats-pane-summary').hidden = state.statsTab !== 'summary';
+    $('stats-pane-errors').hidden = state.statsTab !== 'errors';
+    // 项目/版本不参与报错口径：切过去只隐藏，已选值保留。
+    $('stat-project-wrap').hidden = state.statsTab === 'errors';
+    $('stat-version-wrap').hidden = state.statsTab === 'errors';
+    if (!keepHash && history.replaceState) {
+      const want = location.pathname + statsHash();
+      if (location.pathname + location.hash !== want) {
+        history.replaceState(null, '', want);
+      }
+    }
+    if (state.statsTab === 'errors') return loadErrorBoard(false);
+    return loadStats();
+  }
+
+  function errStationValue() {
+    const v = $('err-station').value;
+    return v !== '' ? v : (state.errPendingStation || '');
+  }
+
+  function errPkgValue() {
+    const v = $('err-pkg').value;
+    return v || state.errPendingPkg || '';
+  }
+
+  function errQueryParams() {
+    const params = new URLSearchParams();
+    if ($('stat-from').value) params.set('date_from', $('stat-from').value);
+    if ($('stat-to').value) params.set('date_to', $('stat-to').value);
+    const station = errStationValue();
+    if (station !== '') params.set('station_id', station);
+    const pkg = errPkgValue();
+    if (pkg) params.set('pkg', pkg);
+    if ($('err-kind').value) params.set('kind', $('err-kind').value);
+    params.set('level', $('err-level').value || 'ef');
+    params.set('origin', $('err-origin').value || 'app');
+    const kw = ($('err-q').value || '').trim();
+    if (kw) params.set('q', kw);
+    return params;
+  }
+
+  function applyErrQuery(qs) {
+    const p = new URLSearchParams(qs || '');
+    // 深链两种写法都认：页面自己写 date_from/station_id，监控台写 from/station。
+    const from = p.get('date_from') || p.get('from') || '';
+    const to = p.get('date_to') || p.get('to') || '';
+    if (from) $('stat-from').value = from;
+    if (to) $('stat-to').value = to;
+    const station = p.has('station_id') ? p.get('station_id')
+      : (p.has('station') ? p.get('station') : null);
+    if (station !== null) state.errPendingStation = station;
+    if (p.has('pkg')) state.errPendingPkg = p.get('pkg');
+    if (p.has('kind')) $('err-kind').value = p.get('kind');
+    if (p.has('level')) $('err-level').value = p.get('level');
+    if (p.has('origin')) $('err-origin').value = p.get('origin');
+    if (p.has('q')) $('err-q').value = p.get('q');
+    // 监控台只有设备序列号，拿到后按设备找工位。
+    state.errDevice = p.get('device') || '';
+    if (state.errDevice && station === null) {
+      const hit = (state.stations || []).find((s) => s.device === state.errDevice);
+      if (hit) state.errPendingStation = String(hit.id);
+    }
+  }
+
+  function applyDataWindow(win) {
+    if (!win) return;
+    state.dataWindow = win;
+    const keep = Number(win.keep_days || 0);
+    const note = $('stat-window-note');
+    if (keep > 0) {
+      ['stat-from', 'stat-to'].forEach((id) => {
+        if (win.min_date) $(id).min = win.min_date;
+      });
+      note.textContent = '数据窗口：最近 ' + keep + ' 天（服务端 --keep-days ' +
+        keep + '），更早的报错已清理；日期最早可选 ' + win.min_date + '。';
+    } else {
+      ['stat-from', 'stat-to'].forEach((id) => $(id).removeAttribute('min'));
+      note.textContent = '数据窗口：永久保留（服务端 --keep-days 0），不限制最早日期。';
+    }
+    if (win.truncated) note.textContent += ' 所选范围超出窗口，起始日已自动收敛。';
+  }
+
+  function fillErrStationOptions(board) {
+    const stations = (state.stations || []).slice().sort((a, b) => a.id - b.id);
+    const cov = (board && board.coverage) || [];
+    const uncap = new Set(cov.filter((c) => c.state === 'not_captured')
+      .map((c) => String(c.station_id)));
+    const seen = new Set();
+    const opts = ['<option value="">全部工位</option>'];
+    stations.forEach((s) => {
+      const id = String(s.id);
+      seen.add(id);
+      opts.push('<option value="' + id + '">' +
+        esc((s.name || ('工位 ' + id)) + (uncap.has(id) ? '（未采集）' : '')) + '</option>');
+    });
+    uncap.forEach((id) => {
+      if (seen.has(id)) return;
+      opts.push('<option value="' + id + '">' +
+        esc((id === '0' ? '未关联工位' : '工位 ' + id) + '（未采集）') + '</option>');
+    });
+    opts.push('<option value="0">未关联工位</option>');
+    const sel = $('err-station');
+    const keep = state.errPendingStation || sel.value;
+    sel.innerHTML = opts.join('');
+    state.errPendingStation = '';
+    if (keep && Array.from(sel.options).some((o) => o.value === keep)) {
+      sel.value = keep;
+    } else {
+      sel.value = '';
+    }
+    // 深链只带了设备序列号：映射到工位。
+    if (state.errDevice) {
+      const hit = stations.find((s) => s.device === state.errDevice);
+      if (hit) sel.value = String(hit.id);
+      state.errDevice = '';
+    }
+  }
+
+  async function loadErrPkgs() {
+    const params = new URLSearchParams();
+    if ($('stat-from').value) params.set('date_from', $('stat-from').value);
+    if ($('stat-to').value) params.set('date_to', $('stat-to').value);
+    const data = await api('/api/test/errors/pkgs?' + params.toString());
+    const sel = $('err-pkg');
+    const keep = state.errPendingPkg || sel.value;
+    const opts = ['<option value="">全部包名</option>'];
+    (data.pkgs || []).forEach((x) => {
+      opts.push('<option value="' + esc(x.pkg || '__unknown__') + '">' +
+        esc((x.pkg || '未标注') + '（' + x.count + '）') + '</option>');
+    });
+    sel.innerHTML = opts.join('');
+    state.errPendingPkg = '';
+    if (keep && Array.from(sel.options).some((o) => o.value === keep)) {
+      sel.value = keep;
+    }
+  }
+
+  async function loadErrorBoard(force) {
+    // 报错看板默认看今天；日期与汇总共用同一组输入框，不另起一套。
+    if (!$('stat-from').value) $('stat-from').value = reportToday(0);
+    if (!$('stat-to').value) $('stat-to').value = reportToday(0);
+    const params = errQueryParams();
+    const sig = params.toString();
+    if (!force && state.errLoaded && state.errSig === sig) return;
+    $('err-meta').textContent = '加载中…';
+    const data = await api('/api/test/errors/board?' + sig);
+    state.errBoard = data;
+    state.errSig = sig;
+    state.errLoaded = true;
+    applyDataWindow(data.window || state.dataWindow);
+    fillErrStationOptions(data);
+    await loadErrPkgs();
+    renderErrBoard();
+    state.errPage = 1;
+    state.errOpen = '';
+    state.errDetail = null;
+    state.errDetailFor = '';
+    await loadErrRows();
+  }
+
+  function errKindText(kind) {
+    return { crash: '崩溃', anr: 'ANR', exc: '异常', line: '普通' }[kind] || '普通';
+  }
+
+  function originText(origin) {
+    return origin === 'sys' ? '系统' : '应用';
+  }
+
+  function selectedUncaptured() {
+    const sid = $('err-station').value;
+    if (sid === '') return null;
+    const cov = (state.errBoard && state.errBoard.coverage) || [];
+    const hit = cov.find((c) => String(c.station_id) === String(sid));
+    return hit && hit.state === 'not_captured' ? hit : null;
+  }
+
+  function renderErrBoard() {
+    const data = state.errBoard || {};
+    const k = data.kpis || {};
+    const scope = data.scope || {};
+    const uncap = selectedUncaptured();
+    $('err-kpis').hidden = !!uncap;
+    $('err-trend-panel').hidden = !!uncap;
+    $('err-tops').hidden = !!uncap;
+    $('err-detail-panel').hidden = !!uncap;
+    $('err-scope-note').hidden = !!uncap;
+    $('err-kpis').innerHTML = [
+      kpiCard(scope.level === 'w' ? 'W 级日志' : '报错总数（E 及以上）', k.total,
+              scope.level === 'w' ? 'W 不计入默认报错总数' : 'SUM(条数)',
+              k.total ? 'bad' : ''),
+      kpiCard('崩溃', k.crash, '含在总数内', k.crash ? 'bad' : ''),
+      kpiCard('ANR', k.anr, '含在总数内', k.anr ? 'warn' : ''),
+      kpiCard('涉及会话', k.sessions, '被污染的执行次数'),
+      kpiCard('涉及工位', k.stations,
+              k.uncaptured_stations ? '另有 ' + k.uncaptured_stations + ' 台未采集'
+                : '不含未关联工位'),
+      kpiCard('独立指纹', k.fingerprints, '多少个不同问题'),
+    ].join('');
+    $('err-scope-note').textContent = [
+      scope.level === 'w' ? '当前筛选：仅 W 级日志（W 不计入默认报错总数）。'
+        : '当前筛选：E 及以上（F 计入）。',
+      scope.origin === 'sys' ? '来源：仅系统日志，不计入默认报错口径。'
+        : (scope.origin === 'all' ? '来源：应用 + 系统。'
+          : '来源：仅应用（系统噪声默认隐藏）。'),
+      scope.kind ? '类型：' + ({ crash: '崩溃', anr: 'ANR', other: '普通错误' }[scope.kind] || scope.kind) + '。' : '',
+      scope.pkg === '__unknown__' ? '包名：未标注。' : '',
+    ].filter(Boolean).join(' ');
+    renderErrCoverage(data);
+    renderErrTrend(data);
+    renderErrTops(data);
+    renderErrUncaptured();
+    const keep = Number((data.window || {}).keep_days || 0);
+    $('err-note').textContent =
+      '① 默认只统计 E 及以上（含 F）；W 单独筛选，不计入默认报错总数。' +
+      '② 默认只统计应用日志，系统噪声（ActivityManager / lowmemorykiller 等）需切「全部来源 / 仅系统」。' +
+      '③ 只统计服务端保留窗口内的数据（当前' + (keep > 0 ? '最近 ' + keep + ' 天' : '永久保留') + '）。' +
+      '④ 与监控台「报错」Tab 数字不同：那边含 W 与系统日志、且只看当前会话；本页按筛选跨会话聚合。' +
+      '⑤ 与「汇总」子 Tab 不互相校验：汇总按执行算通过率，看板按报错条数。' +
+      '⑥ 工位归属优先取执行记录的工位，取不到才按设备当前绑定兜底；未采集工位显示「未采集」，不是 0。';
+  }
+
+  function renderErrCoverage(data) {
+    const box = $('err-cover');
+    const bad = (data.coverage || []).filter((c) => c.state !== 'captured');
+    if (!bad.length) { box.hidden = true; box.innerHTML = ''; return; }
+    box.hidden = false;
+    box.innerHTML = bad.map((c) => {
+      const name = c.station_name || (c.station_id ? ('工位 ' + c.station_id) : '未关联工位');
+      if (c.state === 'not_captured') {
+        return '<button type="button" data-err-cover-station="' + c.station_id + '">' +
+          esc(name) + ' 未开启报错采集，已显示未采集</button>';
+      }
+      return '<span>' + esc(name) + ' 部分会话未采集（' + c.captured + '/' +
+        c.sessions + '），数字只含已采集部分</span>';
+    }).join('');
+  }
+
+  function renderErrTrend(data) {
+    const trend = data.trend || { bucket: 'hour', points: [] };
+    const points = trend.points || [];
+    const max = Math.max(1, ...points.map((p) => p.count));
+    $('err-trend-note').textContent = (trend.bucket === 'day' ? '按自然日' : '按小时') +
+      '堆叠：崩溃 / ANR / 普通';
+    const step = Math.max(1, Math.ceil(points.length / 12));
+    $('err-trend').innerHTML = points.map((p, i) => {
+      const segs = [['crash', p.crash], ['anr', p.anr], ['other', p.other]]
+        .filter((x) => x[1] > 0)
+        .map((x) => '<i class="' + x[0] + '" style="height:' +
+          Math.max(2, Math.round((x[1] / max) * 100)) + '%"></i>').join('');
+      const label = trend.bucket === 'day' ? p.label.slice(5) : p.label.slice(11, 16);
+      return '<div class="err-bar" title="' + esc(p.label + ' · ' + p.count + ' 条') + '">' +
+        '<div class="err-bar-stack">' + segs + '</div>' +
+        '<b>' + (i % step === 0 ? esc(label) : '') + '</b></div>';
+    }).join('') || '<div class="hint">所选范围没有报错</div>';
+  }
+
+  function renderErrTops(data) {
+    const fmtRow = (left, n) => '<div class="err-top-row"><span title="' + esc(left) +
+      '">' + esc(left) + '</span><b>' + (n == null ? '—' : n) + '</b></div>';
+    const fps = data.top_fingerprints || [];
+    $('err-top-fp').innerHTML = fps.length ? fps.map((r) =>
+      fmtRow(errKindText(r.kind) + ' · ' + (r.tag || '-') + ' · ' +
+        (r.message || '').slice(0, 40), r.n)).join('')
+      : '<div class="hint">暂无</div>';
+    const pkgs = data.top_pkgs || [];
+    $('err-top-pkg').innerHTML = pkgs.length ? pkgs.map((r) =>
+      fmtRow(r.pkg || '未标注', r.n)).join('') : '<div class="hint">暂无</div>';
+    const stations = data.top_stations || [];
+    $('err-top-station').innerHTML = stations.length ? stations.map((r) =>
+      fmtRow(r.station_name || (r.station_id ? ('工位 ' + r.station_id) : '未关联工位'),
+        r.n)).join('') : '<div class="hint">暂无</div>';
+  }
+
+  function renderErrUncaptured() {
+    const box = $('err-uncaptured');
+    const cov = selectedUncaptured();
+    if (!cov) { box.hidden = true; box.innerHTML = ''; return; }
+    const name = cov.station_name || (cov.station_id ? ('工位 ' + cov.station_id) : '未关联工位');
+    box.hidden = false;
+    box.innerHTML = '<div class="panel-head"><h2>' + esc(name) +
+      ' 未开启 logcat 报错采集</h2></div>' +
+      '<div class="err-empty-card">这台工位这段时间有 ' + cov.sessions +
+      ' 次执行，但没有开启报错采集，所以没有报错可看——不是 0 条。' +
+      '<div class="hint">开启方式：服务端 --run-logcat-devices 加上该工位设备（或设为 *）。</div>' +
+      '<button class="btn" type="button" data-err-goto-results="1">看这台工位的执行记录 →</button></div>';
+  }
+
+  function errEmptyText() {
+    const board = state.errBoard || {};
+    const cov = board.coverage || [];
+    const anySessions = cov.some((c) => (c.sessions || 0) > 0);
+    if (!anySessions) {
+      return '这段时间没有任何执行会话：可能没开采集、工位离线，或超出保留窗口。' +
+        '<br><button class="btn" type="button" data-err-quick="7">放宽到近 7 天</button>' +
+        '<button class="btn" type="button" data-err-quick="30">看最近 30 天</button>';
+    }
+    if (((board.kpis || {}).total || 0) === 0) {
+      return '这段范围有采集、确实没有报错；换级别或来源试试。' +
+        '<br><button class="btn" type="button" data-err-reset="1">清除筛选</button>';
+    }
+    return '当前页没有数据';
+  }
+
+  function renderErrPager() {
+    const pages = Math.max(1, Math.ceil(state.errTotal / state.errPageSize));
+    $('err-page-info').textContent = '第 ' + state.errPage + ' / ' + pages +
+      ' 页 · 共 ' + state.errTotal + ' 行';
+    $('err-prev').disabled = state.errPage <= 1;
+    $('err-next').disabled = state.errPage >= pages;
+  }
+
+  function errDetailHtml() {
+    const d = state.errDetail;
+    if (!d) return '<div class="hint">会话明细加载中…</div>';
+    const sessions = (d.sessions || []).map((s) => {
+      const sid = encodeURIComponent(s.session_id || '');
+      const who = s.station_name || (s.station_id ? ('工位 ' + s.station_id) : '未关联工位');
+      const replay = '/?session=' + sid +
+        (TOKEN ? '&token=' + encodeURIComponent(TOKEN) : '') + '#session=' + sid;
+      return '<div class="err-session">' +
+        '<a href="' + replay + '" target="_blank" rel="noopener">' +
+        esc(s.session_id || '') + ' 在监控台回放</a>' +
+        '<span>' + esc(who) + '</span><span>' + esc(s.pkg || '未标注') + '</span>' +
+        '<span>' + fmtTime(s.first_ts) + ' → ' + fmtTime(s.last_ts) + '</span>' +
+        '<b>' + (s.n || 0) + ' 条</b>' +
+        (s.run_id ? '<a href="#results" data-err-run="' + esc(s.run_id) +
+          '">看这次执行的测试结果 →</a>' : '') + '</div>';
+    }).join('');
+    return '<div class="err-detail"><div class="hint">' +
+      esc(errKindText(d.kind)) + ' · ' + esc(originText(d.origin)) + ' · ' +
+      esc(d.tag || '') + '</div>' +
+      '<div class="err-detail-msg">' + esc(d.message || '') + '</div>' +
+      (d.stack ? '<pre class="err-stack">' + esc(d.stack) + '</pre>' : '') +
+      '<div class="hint">出现过的会话（最多 50 条）</div>' +
+      (sessions || '<div class="hint">无会话记录</div>') + '</div>';
+  }
+
+  function renderErrRows() {
+    const fpView = state.errView !== 'station_pkg';
+    document.querySelectorAll('[data-err-view]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.errView === (fpView ? 'fingerprint' : 'station_pkg'));
+    });
+    $('err-thead').innerHTML = fpView
+      ? '<tr><th>类型</th><th>级别</th><th>来源</th><th>TAG</th><th>消息</th>' +
+        '<th class="num">次数</th><th class="num">会话</th><th class="num">工位</th>' +
+        '<th>最近</th><th>证据</th></tr>'
+      : '<tr><th>工位</th><th>包名</th><th class="num">报错数</th><th class="num">崩溃</th>' +
+        '<th class="num">ANR</th><th class="num">会话</th><th class="num">指纹</th>' +
+        '<th>Top 指纹</th><th>最近</th></tr>';
+    const rows = state.errRows || [];
+    if (!rows.length) {
+      $('err-rows').innerHTML = '<tr><td colspan="10"><div class="err-empty-card">' +
+        errEmptyText() + '</div></td></tr>';
+      renderErrPager();
+      return;
+    }
+    $('err-rows').innerHTML = rows.map((r) => {
+      if (!fpView) {
+        const who = r.station_name ||
+          (r.station_id ? ('工位 ' + r.station_id) : '未关联工位');
+        if (r.state === 'not_captured') {
+          return '<tr data-err-station-row="' + r.station_id + '">' +
+            '<td>' + esc(who) + ' <span class="stage-tag cancelled">未采集</span></td>' +
+            '<td>—</td><td class="num">未采集</td><td class="num">—</td>' +
+            '<td class="num">—</td><td class="num">' + (r.sessions_total || 0) + '</td>' +
+            '<td class="num">—</td><td class="hint">没有开启 logcat 报错采集</td>' +
+            '<td>' + (r.last_ts ? fmtTime(r.last_ts) : '—') + '</td></tr>';
+        }
+        const top = ((r.top_tag || '') + ' ' + (r.top_msg || '')).trim();
+        return '<tr data-err-station-row="' + r.station_id + '">' +
+          '<td>' + esc(who) + '</td><td>' + esc(r.pkg || '未标注') + '</td>' +
+          '<td class="num">' + (r.count || 0) + '</td>' +
+          '<td class="num">' + (r.crash || 0) + '</td>' +
+          '<td class="num">' + (r.anr || 0) + '</td>' +
+          '<td class="num">' + (r.sessions || 0) + '</td>' +
+          '<td class="num">' + (r.fingerprints || 0) + '</td>' +
+          '<td title="' + esc(top) + '">' + esc(top.slice(0, 48) || '—') + '</td>' +
+          '<td>' + (r.last_ts ? fmtTime(r.last_ts) : '—') + '</td></tr>';
+      }
+      const open = state.errOpen === r.fingerprint;
+      let html = '<tr data-err-fp="' + esc(r.fingerprint) + '">' +
+        '<td>' + esc(errKindText(r.kind)) + '</td>' +
+        '<td>' + esc(r.level || '') + '</td>' +
+        '<td' + (r.origin === 'sys' ? ' class="err-sys"' : '') + '>' +
+        esc(originText(r.origin)) + '</td>' +
+        '<td>' + esc(r.tag || '') + '</td>' +
+        '<td title="' + esc(r.message || '') + '">' +
+        esc((r.message || '').slice(0, 90)) + '</td>' +
+        '<td class="num">' + (r.n || 0) + '</td>' +
+        '<td class="num">' + (r.sessions || 0) + '</td>' +
+        '<td class="num">' + (r.stations || 0) + '</td>' +
+        '<td>' + (r.last_ts ? fmtTime(r.last_ts) : '—') + '</td>' +
+        '<td>' + (r.evidence ? '<span class="status-tag pass">有</span>' : '—') + '</td></tr>';
+      if (open) {
+        html += '<tr class="err-detail-row"><td colspan="10">' + errDetailHtml() + '</td></tr>';
+      }
+      return html;
+    }).join('');
+    renderErrPager();
+  }
+
+  async function loadErrRows() {
+    const params = errQueryParams();
+    params.set('group_by', state.errView);
+    params.set('page', String(state.errPage));
+    params.set('page_size', String(state.errPageSize));
+    const data = await api('/api/test/errors/groups?' + params.toString());
+    state.errRows = data.rows || [];
+    state.errTotal = data.total || 0;
+    renderErrRows();
+    $('err-meta').textContent = '明细已更新 · ' + fmtTime(Date.now() / 1000);
+  }
+
+  async function loadErrFingerprint(fp) {
+    const params = errQueryParams();
+    params.set('fp', fp);
+    const data = await api('/api/test/errors/fingerprint?' + params.toString());
+    if (state.errDetailFor !== fp) return;
+    state.errDetail = data;
+    renderErrRows();
+  }
+
+  function resetErrFilters() {
+    $('err-station').value = '';
+    $('err-pkg').value = '';
+    $('err-kind').value = '';
+    $('err-level').value = 'ef';
+    $('err-origin').value = 'app';
+    $('err-q').value = '';
+    $('stat-from').value = reportToday(-6);
+    $('stat-to').value = reportToday(0);
+    state.errPage = 1;
+    state.errOpen = '';
+    loadErrorBoard(true).catch((e) => toast(e.message, true));
+  }
+
+  function errQuickRange(value) {
+    const keep = Number((state.dataWindow || {}).keep_days || 0);
+    const maxSpan = keep > 0 ? keep : 90;
+    if (value === 'today') {
+      $('stat-from').value = reportToday(0);
+      $('stat-to').value = reportToday(0);
+    } else if (value === 'yesterday') {
+      $('stat-from').value = reportToday(-1);
+      $('stat-to').value = reportToday(-1);
+    } else {
+      const span = Math.min(Number(value) || 7, maxSpan);
+      $('stat-from').value = reportToday(-(span - 1));
+      $('stat-to').value = reportToday(0);
+    }
+    state.errPage = 1;
+    state.errOpen = '';
+    loadErrorBoard(true).catch((e) => toast(e.message, true));
+  }
+
+  function exportErrCsv() {
+    const params = errQueryParams();
+    params.set('group_by', state.errView);
+    return downloadXlsx($('err-export'),
+      '/api/test/errors/export?' + params.toString(), '报错看板.csv');
+  }
+
+  function bindErrorBoard() {
+    document.querySelectorAll('[data-stat-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setStatsTab(btn.dataset.statTab).catch((e) => toast(e.message, true));
+      });
+    });
+    document.addEventListener('click', (ev) => {
+      const quick = ev.target.closest('[data-err-quick]');
+      if (quick) { errQuickRange(quick.dataset.errQuick); return; }
+      const reset = ev.target.closest('[data-err-reset]');
+      if (reset) { resetErrFilters(); return; }
+      const cover = ev.target.closest('[data-err-cover-station]');
+      if (cover) {
+        $('err-station').value = cover.dataset.errCoverStation;
+        loadErrorBoard(true).catch((e) => toast(e.message, true));
+        return;
+      }
+      if (ev.target.closest('[data-err-goto-results]')) {
+        showTab('results');
+      }
+    });
+    document.querySelectorAll('[data-err-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.errView = btn.dataset.errView === 'station_pkg'
+          ? 'station_pkg' : 'fingerprint';
+        state.errPage = 1;
+        state.errOpen = '';
+        state.errDetail = null;
+        state.errDetailFor = '';
+        loadErrRows().catch((e) => toast(e.message, true));
+      });
+    });
+    $('err-query').addEventListener('click', () => {
+      state.errPage = 1;
+      state.errOpen = '';
+      loadErrorBoard(true).catch((e) => toast(e.message, true));
+    });
+    $('err-reset').addEventListener('click', resetErrFilters);
+    $('err-export').addEventListener('click', exportErrCsv);
+    $('err-q').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') $('err-query').click();
+    });
+    ['err-station', 'err-pkg', 'err-kind', 'err-level', 'err-origin']
+      .forEach((id) => {
+        $(id).addEventListener('change', () => {
+          state.errPage = 1;
+          state.errOpen = '';
+          loadErrorBoard(true).catch((e) => toast(e.message, true));
+        });
+      });
+    $('err-prev').addEventListener('click', () => {
+      if (state.errPage <= 1) return;
+      state.errPage -= 1;
+      state.errOpen = '';
+      loadErrRows().catch((e) => toast(e.message, true));
+    });
+    $('err-next').addEventListener('click', () => {
+      const pages = Math.max(1, Math.ceil(state.errTotal / state.errPageSize));
+      if (state.errPage >= pages) return;
+      state.errPage += 1;
+      state.errOpen = '';
+      loadErrRows().catch((e) => toast(e.message, true));
+    });
+    $('err-rows').addEventListener('click', (ev) => {
+      const runLink = ev.target.closest('[data-err-run]');
+      if (runLink) {
+        ev.preventDefault();
+        showTab('results');
+        return;
+      }
+      const fpRow = ev.target.closest('[data-err-fp]');
+      if (fpRow) {
+        const fp = fpRow.dataset.errFp;
+        if (state.errOpen === fp) {
+          state.errOpen = '';
+          state.errDetail = null;
+          state.errDetailFor = '';
+          renderErrRows();
+          return;
+        }
+        state.errOpen = fp;
+        state.errDetail = null;
+        state.errDetailFor = fp;
+        renderErrRows();
+        loadErrFingerprint(fp).catch((e) => toast(e.message, true));
+        return;
+      }
+      const stRow = ev.target.closest('[data-err-station-row]');
+      if (stRow) {
+        $('err-station').value = stRow.dataset.errStationRow;
+        loadErrorBoard(true).catch((e) => toast(e.message, true));
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------
   // M1: accounts
   // ---------------------------------------------------------------------
   async function loadCustomers() {
@@ -6187,9 +6787,8 @@
         cancelRegression().catch((e) => toast(e.message, true));
       }
     });
-    document.querySelectorAll('.tab[data-tab="stats"]').forEach((tab) => {
-      tab.addEventListener('click', () => loadStats().catch((e) => toast(e.message, true)));
-    });
+    // 统计报表的加载统一走 showTab -> setStatsTab（汇总/报错看板各自懒加载），
+    // 这里不再重复绑定，避免一次点击发两遍请求。
     document.querySelectorAll('.tab[data-tab="accounts"]').forEach((tab) => {
       tab.addEventListener('click', () => loadAccounts().catch((e) => toast(e.message, true)));
     });
@@ -6470,8 +7069,14 @@
     $('reg-assign-open').addEventListener('click', () => {
       openAssign([]).catch((e) => toast(e.message, true));
     });
-    $('stat-query').addEventListener('click', () => loadStats()
-      .catch((e) => toast(e.message, true)));
+    $('stat-query').addEventListener('click', () => {
+      if (state.statsTab === 'errors') {
+        state.errPage = 1;
+        loadErrorBoard(true).catch((e) => toast(e.message, true));
+        return;
+      }
+      loadStats().catch((e) => toast(e.message, true));
+    });
     $('stat-project').addEventListener('change', () => {
       $('stat-version').innerHTML = versionOptions(Number($('stat-project').value) || 0);
     });
@@ -6510,6 +7115,7 @@
     $('nav-monitor').href = TOKEN ? ('/?token=' + encodeURIComponent(TOKEN)) : '/';
     bindTabs();
     bindNewTabs();
+    bindErrorBoard();
     bindReports();
     bindHome();
     bindCaseEvents();
@@ -6534,16 +7140,19 @@
       $('pill-text').textContent = '未连接';
       $('pill-live').className = 'pill bad';
     }
-    // 支持从监控台带 #cases / #results 等直接落到对应 Tab
-    const initialTab = (location.hash || '').slice(1);
-    if (initialTab && initialTab !== 'home') {
-      showTab(initialTab, true);
-      if (initialTab === 'bugs') loadBugs().catch((e) => toast(e.message, true));
-      if (initialTab === 'regressions') {
+    // 支持从监控台带 #cases / #results / #stats-errors?… 直接落到对应 Tab
+    const route = parseHash(location.hash);
+    if (route.tab === 'stats') {
+      state.statsTab = route.sub || 'summary';
+      if (route.qs) applyErrQuery(route.qs);
+    }
+    if (route.tab && route.tab !== 'home') {
+      showTab(route.tab, true);
+      if (route.tab === 'bugs') loadBugs().catch((e) => toast(e.message, true));
+      if (route.tab === 'regressions') {
         (state.regView === 'board' ? loadRegBoard() : loadRegressions())
           .catch((e) => toast(e.message, true));
       }
-      if (initialTab === 'stats') loadStats().catch((e) => toast(e.message, true));
     }
     setInterval(() => { loadBootstrap().catch(() => {}); }, 30000);
     loadStorage();

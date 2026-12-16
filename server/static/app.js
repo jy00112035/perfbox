@@ -107,6 +107,21 @@
     state.pkg = pkg;
     $("pkg").value = pkg;
     renderAppLabel();
+    updateErrBoardLink();
+  }
+
+  // 监控台「报错」Tab 右上入口：带上当前设备与包名、当天日期跳到报错看板。
+  function updateErrBoardLink() {
+    const el = $("err-board-link");
+    if (!el) return;
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    const day = d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+    const qs = ["from=" + day, "to=" + day];
+    if (state.device) qs.push("device=" + encodeURIComponent(state.device));
+    if (state.pkg) qs.push("pkg=" + encodeURIComponent(state.pkg));
+    el.href = "/test.html" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "") +
+      "#stats-errors?" + qs.join("&");
   }
 
   function devStat(device) {
@@ -200,6 +215,7 @@
       if (d.pkg) setPkg(d.pkg);
     }
     renderDevices(); refreshStatus(); render();
+    updateErrBoardLink();
     send({ type: "command", cmd: "select", device: device });
   }
 
@@ -1699,6 +1715,7 @@
           if (d.pkg) st.pkg = d.pkg;
         }
         $("pkg").value = state.pkg;
+        updateErrBoardLink();
         renderDevices(); refreshStatus(); render();
         break;
       case "sample":
@@ -1970,6 +1987,7 @@
   })();
   refreshStatus();
   renderDevices();
+  updateErrBoardLink();
   ensureLogin().finally(() => {
     loadSessions();
     connect();

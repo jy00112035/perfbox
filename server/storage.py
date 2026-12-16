@@ -4,6 +4,7 @@ import csv
 import datetime
 import io
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -48,7 +49,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     device TEXT, pkg TEXT, agent TEXT,
-    started_at REAL, updated_at REAL, ended_at REAL
+    started_at REAL, updated_at REAL, ended_at REAL,
+    err_capture INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,6 +99,8 @@ CREATE TABLE IF NOT EXISTS errors (
     message TEXT, stack TEXT, evidence TEXT,
     count INTEGER NOT NULL DEFAULT 1,
     rec_seq INTEGER NOT NULL, item_idx INTEGER NOT NULL,
+    pkg TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT '',
     UNIQUE(session_id, device, rec_seq, item_idx)
 );
 CREATE INDEX IF NOT EXISTS idx_errors_session ON errors(session_id, ts);
@@ -750,6 +754,9 @@ CREATE INDEX IF NOT EXISTS idx_bugs_assignee ON bugs(assignee_person_id, state);
 CREATE INDEX IF NOT EXISTS idx_bugs_version ON bugs(version_id, state);
 CREATE INDEX IF NOT EXISTS idx_assignments_kind
     ON assignments(kind, bug_id, state);
+-- 报错看板：按时间收窄；pkg 组合筛选。列由 _ensure_column 补齐，必须建在这里。
+CREATE INDEX IF NOT EXISTS idx_errors_ts ON errors(ts);
+CREATE INDEX IF NOT EXISTS idx_errors_pkg_ts ON errors(pkg, ts);
 """
 
 # 工位会话的两个唯一约束（V1 §3.3）。open_flag 结束置 NULL，NULL 不参与唯一，
@@ -863,6 +870,100 @@ CONTENT_FIELDS = ("suite", "title", "precondition", "steps", "expected", "priori
                   "overlap_refs", "requirement_ref")
 UNCLASSIFIED = "未分类"
 
+# ---- 报错看板（跨会话聚合）-------------------------------------------------
+# 系统噪声 TAG 白名单与监控台 app.js 的 SYSTEM_TAGS 保持一致；判定只此一份，
+# 前端直接读 errors.origin，不再在浏览器里写第二套规则。
+SYSTEM_LOG_TAGS = frozenset((
+    "ActivityManager", "am_anr", "lowmemorykiller", "tombstoned", "DEBUG",
+    "libc", "AndroidRuntime",
+))
+_PROCESS_RE = re.compile(r"Process:\s*([A-Za-z0-9_.]+)")
+_ANR_RE = re.compile(r"ANR in\s+([A-Za-z0-9_.]+)")
+# 包名筛选项里「未知包名」的哨兵值：真实包名不可能等于它。
+UNKNOWN_PKG = "__unknown__"
+ERROR_ORIGIN_BACKFILL_KEY = "error_origin_backfill_v1"
+
+
+def classify_error_origin(tag, message, pkg=""):
+    """应用 `app` / 系统 `sys`，口径见报错看板方案 §3.2。
+
+    1. ANR：`ANR in <包名>` 的包名等于本会话包名 → app，否则 sys；包名未知
+       时按 app 算（少隐藏比多隐藏安全）。
+    2. 崩溃：`Process:` 与本会话包名不同 → sys；取不到 Process → app。
+    3. 其余按 TAG 白名单。
+    """
+    text = str(message or "")
+    own = str(pkg or "")
+    m = _ANR_RE.search(text)
+    if m:
+        if not own or m.group(1) == own:
+            return "app"
+        return "sys"
+    if "FATAL EXCEPTION" in text or "Fatal signal" in text:
+        m = _PROCESS_RE.search(text)
+        if m and own and m.group(1) != own:
+            return "sys"
+        return "app"
+    return "sys" if str(tag or "") in SYSTEM_LOG_TAGS else "app"
+
+
+# 共同的数据源：工位归属主路是 runs.station_id，兜底 errors.device -> stations.device。
+_ERROR_JOIN = """
+FROM errors e
+LEFT JOIN sessions s ON s.id = e.session_id
+LEFT JOIN runs r ON r.id = s.case_run_id
+LEFT JOIN stations st ON st.device = e.device
+"""
+
+# 栈帧/续行不是独立报错：采集端已经合并，历史行仍可能单列，聚合时剔掉。
+_ERROR_NOT_FRAME = (
+    "NOT (ltrim(e.message) LIKE 'at %' "
+    "OR ltrim(e.message) LIKE 'Caused by:%' "
+    "OR ltrim(e.message) LIKE 'Suppressed:%')"
+)
+
+
+def _error_where(level="ef", origin="app", station_id=None, pkg="",
+                 kind="", q=""):
+    """报错看板的公共 WHERE（不含时间）；返回 (sql, params)。
+
+    level: ef=E 及以上（默认）/ w=仅 W / all
+    origin: app=应用（默认，空串按应用算）/ sys=仅系统 / all
+    station_id: None=全部，0=未关联工位
+    pkg: ''=全部，UNKNOWN_PKG=未知包名，其余精确匹配
+    """
+    where = ["e.ts >= ?", "e.ts < ?"]
+    params = []
+    if str(level or "ef") == "ef":
+        where.append("e.level IN ('E','F')")
+    elif str(level) == "w":
+        where.append("e.level = 'W'")
+    if str(origin or "app") == "app":
+        where.append("(e.origin = 'app' OR e.origin = '')")
+    elif str(origin) == "sys":
+        where.append("e.origin = 'sys'")
+    if kind in ("crash", "anr", "exc", "line"):
+        where.append("e.fingerprint LIKE ?")
+        params.append(kind + ":%")
+    elif kind == "other":
+        where.append("e.fingerprint NOT LIKE 'crash:%' "
+                     "AND e.fingerprint NOT LIKE 'anr:%'")
+    if pkg == UNKNOWN_PKG:
+        where.append("COALESCE(NULLIF(e.pkg,''), s.pkg, '') = ''")
+    elif pkg:
+        where.append("COALESCE(NULLIF(e.pkg,''), s.pkg, '') = ?")
+        params.append(pkg)
+    if station_id is not None:
+        where.append("COALESCE(r.station_id, st.id, 0) = ?")
+        params.append(int(station_id))
+    if q:
+        like = "%" + str(q) + "%"
+        where.append("(e.tag LIKE ? OR e.message LIKE ?)")
+        params.extend((like, like))
+    where.append(_ERROR_NOT_FRAME)
+    return " AND ".join(where), params
+
+
 
 def normalize_case_type(raw, explicit=""):
     """Excel「测试项」-> func/perf/other (design §5.2.2).
@@ -904,6 +1005,11 @@ class Store:
             # errors.evidence was added after first deploy; older DBs need it.
             # Same PRAGMA-probe migration for the test-platform columns.
             self._ensure_column("errors", "evidence", "TEXT")
+            # 报错看板 MVP：写入时的包名 + 来源；老库补列后一次性回填。
+            self._ensure_column("errors", "pkg", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("errors", "origin", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("sessions", "err_capture",
+                                "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column("samples", "mem_total_mb", "REAL")
             for column, decl in SAMPLE_NEW_COLUMNS:
                 self._ensure_column("samples", column, decl)
@@ -984,6 +1090,7 @@ class Store:
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_bugs_stage "
                             "ON bugs(stage, stage_since)")
             self._migrate_bug_flow()
+            self._migrate_error_board()
             # 工位会话（V1）：工位维修状态 + 录制停止时间（可选增强）。
             self._ensure_column("stations", "status", "TEXT NOT NULL DEFAULT 'NORMAL'")
             self._ensure_column("stations", "lock_note", "TEXT DEFAULT ''")
@@ -1080,6 +1187,47 @@ class Store:
             fixed += 1
         if fixed:
             print("[storage] bug stage/state drift repaired: %d row(s)" % fixed)
+
+    def _migrate_error_board(self):
+        """报错看板 MVP 的一次性回填（方案 §3.2）。
+
+        pkg 取会话包名做近似；origin 用与线上判定一致的规则回填。老数据当时
+        没有记录，只能近似，回填后 origin 不应再有空串。幂等开关在 app_meta。
+        """
+        done = self.db.execute(
+            "SELECT value FROM app_meta WHERE key=?",
+            (ERROR_ORIGIN_BACKFILL_KEY,)).fetchone()
+        if done is not None and str(done["value"]) == "1":
+            return
+        pkg_cur = self.db.execute(
+            "UPDATE errors SET pkg = COALESCE((SELECT s.pkg FROM sessions s "
+            "WHERE s.id = errors.session_id), '') "
+            "WHERE pkg = '' AND COALESCE((SELECT s.pkg FROM sessions s "
+            "WHERE s.id = errors.session_id), '') <> ''")
+        origin_cur = self.db.execute(
+            "UPDATE errors SET origin = CASE "
+            "WHEN message LIKE '%ANR in %' THEN "
+            "  CASE WHEN message LIKE '%ANR in ' || COALESCE("
+            "        (SELECT s.pkg FROM sessions s WHERE s.id = errors.session_id), '') "
+            "        || '%' THEN 'app' ELSE 'sys' END "
+            "WHEN message LIKE '%FATAL EXCEPTION%' "
+            "  OR message LIKE '%Fatal signal%' THEN 'app' "
+            "WHEN tag IN ('ActivityManager','am_anr','lowmemorykiller',"
+            "             'tombstoned','DEBUG','libc','AndroidRuntime') THEN 'sys' "
+            "ELSE 'app' END "
+            "WHERE origin = ''")
+        now = time.time()
+        self.db.execute(
+            "INSERT INTO app_meta(key,value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+            "updated_at=excluded.updated_at",
+            (ERROR_ORIGIN_BACKFILL_KEY, "1", now))
+        blank = self.db.execute(
+            "SELECT COUNT(*) AS n FROM errors WHERE origin=''").fetchone()
+        if (pkg_cur.rowcount or origin_cur.rowcount or blank["n"]):
+            print("[storage] error board backfill: pkg=%d origin=%d blank=%d"
+                  % (pkg_cur.rowcount or 0, origin_cur.rowcount or 0,
+                     int(blank["n"] or 0)))
 
     def _migrate_workstation_sessions(self):
         """建唯一索引前先清理历史重复占用（E29）：同一账号 / 同一工位只保留
@@ -1810,13 +1958,16 @@ class Store:
         return [{"id": int(r["id"]), "name": r["name"]} for r in rows]
 
 
-    def create_session(self, session_id, device="", pkg="", agent="", case_run_id=""):
+    def create_session(self, session_id, device="", pkg="", agent="",
+                       case_run_id="", err_capture=0):
         now = time.time()
         with self.lock:
             self.db.execute(
-                "INSERT OR IGNORE INTO sessions(id,device,pkg,agent,started_at,updated_at) "
-                "VALUES(?,?,?,?,?,?)",
-                (session_id, device, pkg, agent, now, now),
+                "INSERT OR IGNORE INTO sessions"
+                "(id,device,pkg,agent,started_at,updated_at,err_capture) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (session_id, device, pkg, agent, now, now,
+                 1 if err_capture else 0),
             )
             if case_run_id:
                 self.db.execute(
@@ -2259,27 +2410,39 @@ class Store:
 
 
     # ---- logcat error rows -------------------------------------------------
-    def insert_errors(self, session_id, device, agent, rec_seq, items):
+    def insert_errors(self, session_id, device, agent, rec_seq, items, pkg=""):
         """Idempotent insert: a spool replay after a reconnect carries the
-        same rec_seq and is dropped by the UNIQUE constraint."""
-        rows = []
-        for idx, it in enumerate(items):
-            rows.append((
-                session_id, device, agent, float(it.get("ts") or 0),
-                str(it.get("level") or "E")[:1], str(it.get("tag") or "")[:40],
-                int(it.get("pid") or 0), str(it.get("fp") or "")[:80],
-                str(it.get("msg") or "")[:400], str(it.get("stack") or "")[:4000],
-                str(it.get("evidence") or "")[:120],
-                max(1, int(it.get("count") or 1)), int(rec_seq), idx,
-            ))
-        added = []
+        same rec_seq and is dropped by the UNIQUE constraint.
+
+        `pkg` 是采集这批日志时的包名（调用方从设备状态取），落库后不再随
+        sessions.pkg 改写而变化；为空时退回会话当前包名。
+        """
         with self.lock:
+            pkg = str(pkg or "")[:120]
+            if not pkg:
+                row = self.db.execute("SELECT pkg FROM sessions WHERE id=?",
+                                      (session_id,)).fetchone()
+                pkg = str((row["pkg"] if row else "") or "")[:120]
+            rows = []
+            for idx, it in enumerate(items):
+                tag = str(it.get("tag") or "")[:40]
+                msg = str(it.get("msg") or "")[:400]
+                rows.append((
+                    session_id, device, agent, float(it.get("ts") or 0),
+                    str(it.get("level") or "E")[:1], tag,
+                    int(it.get("pid") or 0), str(it.get("fp") or "")[:80],
+                    msg, str(it.get("stack") or "")[:4000],
+                    str(it.get("evidence") or "")[:120],
+                    max(1, int(it.get("count") or 1)), int(rec_seq), idx,
+                    pkg, classify_error_origin(tag, msg, pkg),
+                ))
+            added = []
             for row in rows:
                 cur = self.db.execute(
                     "INSERT OR IGNORE INTO errors"
                     "(session_id,device,agent,ts,level,tag,pid,fingerprint,"
-                    "message,stack,evidence,count,rec_seq,item_idx) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                    "message,stack,evidence,count,rec_seq,item_idx,pkg,origin) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
                 if cur.rowcount:
                     added.append(row)
             self.db.commit()
@@ -2329,6 +2492,309 @@ class Store:
                 "FROM errors WHERE session_id=? GROUP BY b ORDER BY b DESC LIMIT ?",
                 (bucket_sec, bucket_sec, session_id, limit)).fetchall()
         return [{"ts": r["b"], "count": int(r["n"] or 0)} for r in reversed(rows)]
+
+    # ---- report board: cross-session error aggregates -----------------------
+    def _coverage_rows(self, ts_from, ts_to):
+        """每台工位在时间窗内的会话数与采集覆盖（方案 §3.4）。"""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT COALESCE(r.station_id, st.id, 0) AS station_id, "
+                "COUNT(*) AS sessions, "
+                "SUM(CASE WHEN s.err_capture=1 THEN 1 ELSE 0 END) AS captured, "
+                "SUM(CASE WHEN EXISTS(SELECT 1 FROM errors e2 "
+                "       WHERE e2.session_id = s.id) THEN 1 ELSE 0 END) AS with_errors, "
+                "MAX(s.started_at) AS last_started "
+                "FROM sessions s "
+                "LEFT JOIN runs r ON r.id = s.case_run_id "
+                "LEFT JOIN stations st ON st.device = s.device "
+                "WHERE s.started_at >= ? AND s.started_at < ? "
+                "GROUP BY station_id ORDER BY sessions DESC",
+                (ts_from, ts_to)).fetchall()
+            names = {int(x["id"]): x["name"] for x in self.db.execute(
+                "SELECT id, name FROM stations").fetchall()}
+        out = []
+        for row in rows:
+            sessions = int(row["sessions"] or 0)
+            captured = int(row["captured"] or 0)
+            with_errors = int(row["with_errors"] or 0)
+            if captured > 0:
+                state = "partial" if captured < sessions else "captured"
+            elif with_errors > 0:
+                # 老数据没记 err_capture，有报错行就是采集过的证据，不能误标未采集。
+                state = "captured"
+            else:
+                state = "not_captured"
+            sid = int(row["station_id"] or 0)
+            out.append({"station_id": sid, "station_name": names.get(sid, ""),
+                        "sessions": sessions, "captured": captured,
+                        "state": state,
+                        "last_started": row["last_started"] or 0})
+        return out
+
+    def _error_trend(self, cond, params, ts_from, ts_to, bucket):
+        fmt = "%Y-%m-%d" if bucket == "day" else "%Y-%m-%d %H:00"
+        rows = self.db.execute(
+            "SELECT strftime(?, e.ts, 'unixepoch', 'localtime') AS b, "
+            "SUM(e.count) AS n, "
+            "SUM(CASE WHEN e.fingerprint LIKE 'crash:%' "
+            "    THEN e.count ELSE 0 END) AS crash, "
+            "SUM(CASE WHEN e.fingerprint LIKE 'anr:%' "
+            "    THEN e.count ELSE 0 END) AS anr "
+            + _ERROR_JOIN + " WHERE " + cond + " GROUP BY b ORDER BY b",
+            [fmt] + list(params)).fetchall()
+        got = {str(r["b"]): r for r in rows}
+        step = 86400 if bucket == "day" else 3600
+        cur = datetime.datetime.fromtimestamp(ts_from)
+        cur = cur.replace(minute=0, second=0, microsecond=0)
+        if bucket == "day":
+            cur = cur.replace(hour=0)
+        points = []
+        while cur.timestamp() < ts_to and len(points) < 400:
+            row = got.get(cur.strftime(fmt))
+            total = int(row["n"] or 0) if row else 0
+            crash = int(row["crash"] or 0) if row else 0
+            anr = int(row["anr"] or 0) if row else 0
+            points.append({"ts": cur.timestamp(), "label": cur.strftime(fmt),
+                           "count": total, "crash": crash, "anr": anr,
+                           "other": max(0, total - crash - anr)})
+            cur += datetime.timedelta(seconds=step)
+        return {"bucket": bucket, "points": points}
+
+    def _error_top_fingerprints(self, cond, params, limit=10):
+        rows = self.db.execute(
+            "SELECT e.fingerprint, MAX(e.level) AS level, MAX(e.origin) AS origin, "
+            "MAX(e.tag) AS tag, MAX(e.message) AS message, "
+            "MAX(NULLIF(e.evidence,'')) AS evidence, SUM(e.count) AS n, "
+            "COUNT(DISTINCT e.session_id) AS sessions, "
+            "COUNT(DISTINCT COALESCE(r.station_id, st.id, 0)) AS stations, "
+            "MIN(e.ts) AS first_ts, MAX(e.ts) AS last_ts, "
+            "CASE WHEN e.fingerprint LIKE 'crash:%' THEN 'crash' "
+            "     WHEN e.fingerprint LIKE 'anr:%' THEN 'anr' "
+            "     WHEN e.fingerprint LIKE 'exc:%' THEN 'exc' ELSE 'line' END AS kind "
+            + _ERROR_JOIN + " WHERE " + cond +
+            " GROUP BY e.fingerprint ORDER BY n DESC LIMIT ?",
+            list(params) + [int(limit)]).fetchall()
+        return [dict(r) for r in rows]
+
+    def error_board(self, ts_from, ts_to, level="ef", origin="app",
+                    station_id=None, pkg="", kind="", q=""):
+        """首屏一次拿全：KPI / 趋势 / Top 三栏 / 覆盖（方案 §3.6）。"""
+        cond, extra = _error_where(level, origin, station_id, pkg, kind, q)
+        base = [ts_from, ts_to] + extra
+        with self.lock:
+            row = self.db.execute(
+                "SELECT COALESCE(SUM(e.count),0) AS n, "
+                "COALESCE(SUM(CASE WHEN e.fingerprint LIKE 'crash:%' "
+                "    THEN e.count ELSE 0 END),0) AS crash, "
+                "COALESCE(SUM(CASE WHEN e.fingerprint LIKE 'anr:%' "
+                "    THEN e.count ELSE 0 END),0) AS anr, "
+                "COUNT(DISTINCT e.session_id) AS sessions, "
+                "COUNT(DISTINCT CASE WHEN COALESCE(r.station_id, st.id, 0) <> 0 "
+                "    THEN COALESCE(r.station_id, st.id, 0) END) AS stations, "
+                "COUNT(DISTINCT e.fingerprint) AS fingerprints "
+                + _ERROR_JOIN + " WHERE " + cond, base).fetchone()
+            kpis = {"total": int(row["n"] or 0), "crash": int(row["crash"] or 0),
+                    "anr": int(row["anr"] or 0),
+                    "sessions": int(row["sessions"] or 0),
+                    "stations": int(row["stations"] or 0),
+                    "fingerprints": int(row["fingerprints"] or 0)}
+            bucket = "day" if (ts_to - ts_from) > 2 * 86400 else "hour"
+            trend = self._error_trend(cond, base, ts_from, ts_to, bucket)
+            tops = self._error_top_fingerprints(cond, base, 10)
+            top_pkgs = [dict(r) for r in self.db.execute(
+                "SELECT COALESCE(NULLIF(e.pkg,''), s.pkg, '') AS pkg, "
+                "SUM(e.count) AS n, COUNT(DISTINCT e.session_id) AS sessions, "
+                "COUNT(DISTINCT e.fingerprint) AS fingerprints, "
+                "COUNT(DISTINCT COALESCE(r.station_id, st.id, 0)) AS stations "
+                + _ERROR_JOIN + " WHERE " + cond +
+                " GROUP BY COALESCE(NULLIF(e.pkg,''), s.pkg, '') "
+                "ORDER BY n DESC LIMIT 10", base).fetchall()]
+            names = {int(x["id"]): x["name"] for x in self.db.execute(
+                "SELECT id, name FROM stations").fetchall()}
+            top_stations = []
+            for r in self.db.execute(
+                    "SELECT COALESCE(r.station_id, st.id, 0) AS station_id, "
+                    "SUM(e.count) AS n, COUNT(DISTINCT e.session_id) AS sessions, "
+                    "COUNT(DISTINCT COALESCE(NULLIF(e.pkg,''), s.pkg, '')) AS pkgs, "
+                    "COUNT(DISTINCT e.fingerprint) AS fingerprints, "
+                    "MAX(e.ts) AS last_ts "
+                    + _ERROR_JOIN + " WHERE " + cond +
+                    " GROUP BY station_id ORDER BY n DESC LIMIT 10", base).fetchall():
+                item = dict(r)
+                item["station_name"] = names.get(int(r["station_id"] or 0), "")
+                top_stations.append(item)
+            unmatched = self.db.execute(
+                "SELECT COUNT(*) AS sessions, COUNT(DISTINCT s.device) AS devices "
+                "FROM sessions s "
+                "LEFT JOIN runs r ON r.id = s.case_run_id "
+                "LEFT JOIN stations st ON st.device = s.device "
+                "WHERE s.started_at >= ? AND s.started_at < ? "
+                "AND COALESCE(r.station_id, st.id, 0) = 0",
+                (ts_from, ts_to)).fetchone()
+        coverage = self._coverage_rows(ts_from, ts_to)
+        kpis["uncaptured_stations"] = sum(
+            1 for c in coverage if c["state"] == "not_captured")
+        return {"kpis": kpis, "trend": trend,
+                "top_fingerprints": tops, "top_pkgs": top_pkgs,
+                "top_stations": top_stations, "coverage": coverage,
+                "unmatched": {"sessions": int(unmatched["sessions"] or 0),
+                              "devices": int(unmatched["devices"] or 0)}}
+
+    def error_groups(self, ts_from, ts_to, group_by="fingerprint", page=1,
+                     page_size=50, level="ef", origin="app", station_id=None,
+                     pkg="", kind="", q="", max_page_size=200):
+        """明细双视图：按指纹 / 按工位×包名。未采集工位单列在视图 B 末尾。"""
+        cond, extra = _error_where(level, origin, station_id, pkg, kind, q)
+        base = [ts_from, ts_to] + extra
+        page = max(1, int(page or 1))
+        page_size = max(1, min(int(page_size or 50), int(max_page_size)))
+        with self.lock:
+            if group_by == "station_pkg":
+                rows = self.db.execute(
+                    "SELECT COALESCE(r.station_id, st.id, 0) AS station_id, "
+                    "COALESCE(NULLIF(e.pkg,''), s.pkg, '') AS pkg, "
+                    "SUM(e.count) AS n, "
+                    "SUM(CASE WHEN e.fingerprint LIKE 'crash:%' "
+                    "    THEN e.count ELSE 0 END) AS crash, "
+                    "SUM(CASE WHEN e.fingerprint LIKE 'anr:%' "
+                    "    THEN e.count ELSE 0 END) AS anr, "
+                    "COUNT(DISTINCT e.session_id) AS sessions, "
+                    "COUNT(DISTINCT e.fingerprint) AS fingerprints, "
+                    "MAX(e.ts) AS last_ts "
+                    + _ERROR_JOIN + " WHERE " + cond +
+                    " GROUP BY station_id, "
+                    "COALESCE(NULLIF(e.pkg,''), s.pkg, '') "
+                    "ORDER BY n DESC LIMIT 500",
+                    base).fetchall()
+                top_rows = self.db.execute(
+                    "SELECT COALESCE(r.station_id, st.id, 0) AS station_id, "
+                    "COALESCE(NULLIF(e.pkg,''), s.pkg, '') AS pkg, "
+                    "e.fingerprint, MAX(e.tag) AS tag, MAX(e.message) AS message, "
+                    "SUM(e.count) AS n "
+                    + _ERROR_JOIN + " WHERE " + cond +
+                    " GROUP BY station_id, COALESCE(NULLIF(e.pkg,''), s.pkg, ''), "
+                    "e.fingerprint ORDER BY n DESC LIMIT 2000", base).fetchall()
+                names = {int(x["id"]): x["name"] for x in self.db.execute(
+                    "SELECT id, name FROM stations").fetchall()}
+                cov = {c["station_id"]: c for c in self._coverage_rows(
+                    ts_from, ts_to)}
+                top_map = {}
+                for t in top_rows:
+                    key = (int(t["station_id"] or 0), t["pkg"] or "")
+                    top_map.setdefault(key, dict(t))
+                items = []
+                seen = set()
+                for r in rows:
+                    sid = int(r["station_id"] or 0)
+                    key = (sid, r["pkg"] or "")
+                    seen.add(sid)
+                    c = cov.get(sid) or {}
+                    t = top_map.get(key) or {}
+                    items.append({
+                        "station_id": sid, "station_name": names.get(sid, ""),
+                        "pkg": r["pkg"] or "", "state": c.get("state") or "captured",
+                        "count": int(r["n"] or 0), "crash": int(r["crash"] or 0),
+                        "anr": int(r["anr"] or 0),
+                        "sessions": int(r["sessions"] or 0),
+                        "fingerprints": int(r["fingerprints"] or 0),
+                        "top_fp": t.get("fingerprint") or "",
+                        "top_tag": t.get("tag") or "",
+                        "top_msg": t.get("message") or "",
+                        "top_count": int(t.get("n") or 0),
+                        "last_ts": r["last_ts"],
+                        "sessions_total": int(c.get("sessions") or 0),
+                    })
+                # 未采集工位不显示 0，单列一行；筛选了包名/类型/关键字时不掺进来。
+                if not pkg and not kind and not q:
+                    for c in cov.values():
+                        if c["state"] != "not_captured" or c["station_id"] in seen:
+                            continue
+                        if station_id is not None and \
+                                c["station_id"] != int(station_id):
+                            continue
+                        items.append({
+                            "station_id": c["station_id"],
+                            "station_name": c["station_name"],
+                            "pkg": "", "state": "not_captured",
+                            "count": None, "crash": None, "anr": None,
+                            "sessions": 0, "fingerprints": 0,
+                            "top_fp": "", "top_tag": "", "top_msg": "",
+                            "top_count": 0, "last_ts": c["last_started"],
+                            "sessions_total": c["sessions"],
+                        })
+                total = len(items)
+                start = (page - 1) * page_size
+                return {"group_by": group_by, "rows": items[start:start + page_size],
+                        "total": total, "page": page, "page_size": page_size,
+                        "truncated": len(rows) >= 500}
+            total_row = self.db.execute(
+                "SELECT COUNT(DISTINCT e.fingerprint) AS n "
+                + _ERROR_JOIN + " WHERE " + cond, base).fetchone()
+            rows = self.db.execute(
+                "SELECT e.fingerprint, MAX(e.level) AS level, "
+                "MAX(e.origin) AS origin, MAX(e.tag) AS tag, "
+                "MAX(e.message) AS message, "
+                "MAX(NULLIF(e.evidence,'')) AS evidence, SUM(e.count) AS n, "
+                "COUNT(DISTINCT e.session_id) AS sessions, "
+                "COUNT(DISTINCT COALESCE(r.station_id, st.id, 0)) AS stations, "
+                "MIN(e.ts) AS first_ts, MAX(e.ts) AS last_ts, "
+                "CASE WHEN e.fingerprint LIKE 'crash:%' THEN 'crash' "
+                "     WHEN e.fingerprint LIKE 'anr:%' THEN 'anr' "
+                "     WHEN e.fingerprint LIKE 'exc:%' THEN 'exc' ELSE 'line' END AS kind "
+                + _ERROR_JOIN + " WHERE " + cond +
+                " GROUP BY e.fingerprint ORDER BY n DESC LIMIT ? OFFSET ?",
+                base + [page_size, (page - 1) * page_size]).fetchall()
+        return {"group_by": "fingerprint", "rows": [dict(r) for r in rows],
+                "total": int(total_row["n"] or 0), "page": page,
+                "page_size": page_size, "truncated": False}
+
+    def error_fingerprint(self, fingerprint, ts_from, ts_to, level="ef",
+                          origin="app", station_id=None, pkg="", kind="",
+                          q=""):
+        """一个指纹的下钻：会话列表 + 首条内容（栈只在这里取）。"""
+        cond, extra = _error_where(level, origin, station_id, pkg, kind, q)
+        cond = "(" + cond + ") AND e.fingerprint = ?"
+        base = [ts_from, ts_to] + extra + [str(fingerprint or "")]
+        with self.lock:
+            head = self.db.execute(
+                "SELECT e.fingerprint, MAX(e.level) AS level, "
+                "MAX(e.origin) AS origin, MAX(e.tag) AS tag, "
+                "MAX(e.message) AS message, MAX(e.stack) AS stack, "
+                "CASE WHEN e.fingerprint LIKE 'crash:%' THEN 'crash' "
+                "     WHEN e.fingerprint LIKE 'anr:%' THEN 'anr' "
+                "     WHEN e.fingerprint LIKE 'exc:%' THEN 'exc' ELSE 'line' END AS kind "
+                + _ERROR_JOIN + " WHERE " + cond, base).fetchone()
+            rows = self.db.execute(
+                "SELECT e.session_id, "
+                "COALESCE(r.station_id, st.id, 0) AS station_id, "
+                "COALESCE(NULLIF(e.pkg,''), s.pkg, '') AS pkg, "
+                "MIN(e.ts) AS first_ts, MAX(e.ts) AS last_ts, "
+                "SUM(e.count) AS n, MAX(r.id) AS run_id "
+                + _ERROR_JOIN + " WHERE " + cond +
+                " GROUP BY e.session_id ORDER BY last_ts DESC LIMIT 50",
+                base).fetchall()
+            names = {int(x["id"]): x["name"] for x in self.db.execute(
+                "SELECT id, name FROM stations").fetchall()}
+        sessions = []
+        for r in rows:
+            item = dict(r)
+            item["station_name"] = names.get(int(r["station_id"] or 0), "")
+            item["run_id"] = r["run_id"] or ""
+            sessions.append(item)
+        detail = dict(head) if head else {"fingerprint": fingerprint}
+        detail["sessions"] = sessions
+        return detail
+
+    def error_pkgs(self, ts_from, ts_to):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT COALESCE(NULLIF(e.pkg,''), s.pkg, '') AS pkg, "
+                "SUM(e.count) AS n "
+                "FROM errors e LEFT JOIN sessions s ON s.id = e.session_id "
+                "WHERE e.ts >= ? AND e.ts < ? "
+                "GROUP BY COALESCE(NULLIF(e.pkg,''), s.pkg, '') "
+                "ORDER BY n DESC LIMIT 100", (ts_from, ts_to)).fetchall()
+        return [{"pkg": r["pkg"] or "", "count": int(r["n"] or 0)} for r in rows]
 
     def list_sessions(self):
         with self.lock:

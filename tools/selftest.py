@@ -10,6 +10,7 @@ control commands and spool acknowledgement. No adb or real device required.
 
 import base64
 import collections
+import csv
 import gzip
 import hashlib
 import http.client
@@ -274,8 +275,9 @@ def shared_navigation_check():
     expect_roles = {
         "admin": set(expected),
         "lead": set(expected) - {"stations", "accounts"},
-        "tester": {"results", "bugs", "regressions", "reports", "pair",
-                   "download", "help", "monitor"},
+        # 报错看板口径：全车间可见，测试员也能看首页与统计报表。
+        "tester": {"home", "stats", "results", "bugs", "regressions", "reports",
+                   "pair", "download", "help", "monitor"},
     }
     for role, want in expect_roles.items():
         perms = testapi._role_permissions(role)
@@ -346,6 +348,349 @@ def check_bug_flow_migration():
     ok = ok and fixed.get("state") == "closed"
     store2.db.close()
     return ok, "rows=%s" % rows
+
+
+def check_error_board_migration():
+    """老库增量迁移：errors.pkg/origin、sessions.err_capture、索引、一次性回填。"""
+    tmp = Path(tempfile.mkdtemp(prefix="perfbox-errboard-"))
+    path = tmp / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+    CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, device TEXT, pkg TEXT, agent TEXT,
+        started_at REAL, updated_at REAL, ended_at REAL
+    );
+    CREATE TABLE errors (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL, device TEXT, agent TEXT,
+        ts REAL NOT NULL, level TEXT, tag TEXT, pid INTEGER,
+        fingerprint TEXT NOT NULL, message TEXT, stack TEXT, evidence TEXT,
+        count INTEGER NOT NULL DEFAULT 1,
+        rec_seq INTEGER NOT NULL, item_idx INTEGER NOT NULL,
+        UNIQUE(session_id, device, rec_seq, item_idx)
+    );
+    """)
+    conn.execute("INSERT INTO sessions(id,device,pkg,started_at,updated_at) "
+                 "VALUES('s-legacy','dev','com.yd.game',100,100)")
+    legacy_rows = [
+        ("am_anr", "ANR in com.yd.game (com.yd.game/.Main)", "anr:own"),
+        ("am_anr", "ANR in com.android.systemui", "anr:sys"),
+        ("DEBUG", "FATAL EXCEPTION: main Process: com.other.app, PID: 7",
+         "crash:other"),
+        ("ActivityManager", "Force stopping com.x", "line:am"),
+        ("Game", "game boom", "line:game"),
+    ]
+    for idx, (tag, msg, fp) in enumerate(legacy_rows):
+        conn.execute(
+            "INSERT INTO errors(session_id,device,agent,ts,level,tag,pid,"
+            "fingerprint,message,stack,evidence,count,rec_seq,item_idx) "
+            "VALUES('s-legacy','dev','a',100,?,?,0,?,?,'','',1,1,?)",
+            ("E", tag, fp, msg, idx))
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    got = {r["fingerprint"]: dict(r) for r in store.db.execute(
+        "SELECT * FROM errors").fetchall()}
+    blank = store.db.execute(
+        "SELECT COUNT(*) FROM errors WHERE origin=''").fetchone()[0]
+    cols = {r[1] for r in store.db.execute("PRAGMA table_info(errors)")}
+    scols = {r[1] for r in store.db.execute("PRAGMA table_info(sessions)")}
+    idx = {r[1] for r in store.db.execute("PRAGMA index_list('errors')")}
+    ok = (blank == 0
+          and {"pkg", "origin"} <= cols and "err_capture" in scols
+          and {"idx_errors_ts", "idx_errors_pkg_ts"} <= idx
+          and all(r["pkg"] == "com.yd.game" for r in got.values())
+          and got["anr:own"]["origin"] == "app"
+          and got["anr:sys"]["origin"] == "sys"
+          and got["crash:other"]["origin"] == "app"
+          and got["line:am"]["origin"] == "sys"
+          and got["line:game"]["origin"] == "app")
+    store.db.close()
+    store2 = Store(path)   # 幂等：再开一次不应重复回填
+    again = store2.db.execute(
+        "SELECT COUNT(*) FROM errors WHERE origin=''").fetchone()[0]
+    ok = ok and again == 0
+    store2.db.close()
+    return ok, "blank=%s idx=%s origins=%s" % (
+        blank, sorted(idx), {k: v["origin"] for k, v in got.items()})
+
+
+EB_PKG = "com.eb.game"
+
+
+def _eb_day(offset):
+    return time.strftime("%Y-%m-%d", time.localtime(time.time() + offset * 86400))
+
+
+def check_error_board(db_path, tag, check):
+    """报错看板：默认 E+ / 仅 W / 仅系统 / 全部、未采集、窗口、权限、导出。"""
+    today = time.strftime("%Y-%m-%d")
+    # 用 3 天前做隔离窗口：别的自测步骤都在今天写数据，避免混在一起算数。
+    board_day = _eb_day(-3)
+    yesterday = _eb_day(-4)
+    old_day = _eb_day(-40)
+    future_day = _eb_day(5)
+    noon = time.mktime(time.strptime(board_day + " 10:00", "%Y-%m-%d %H:%M"))
+    dev1, dev2 = "EB-DEV-1-" + tag, "EB-DEV-2-" + tag
+    dev0 = "EB-DEV-X-" + tag
+    s1, s2, s0 = "EB-S1-" + tag, "EB-S2-" + tag, "EB-S0-" + tag
+    conn = sqlite3.connect(str(db_path))
+    try:
+        st1 = conn.execute(
+            "INSERT INTO stations(name,device,status) VALUES(?,?, 'NORMAL')",
+            ("看板工位一" + tag, dev1)).lastrowid
+        st2 = conn.execute(
+            "INSERT INTO stations(name,device,status) VALUES(?,?, 'NORMAL')",
+            ("看板工位二" + tag, dev2)).lastrowid
+        for rid, sid_, stid, dev, cap in (
+                ("EB-RUN-1-" + tag, s1, st1, dev1, 1),
+                ("EB-RUN-2-" + tag, s2, st2, dev2, 0)):
+            conn.execute(
+                "INSERT INTO runs(id,case_id,person_id,station_id,device,"
+                "session_id,pkg,status,started_at,ended_at,version_id,kind) "
+                "VALUES(?,0,0,?,?,?,?, 'pass', ?,?,0,'case')",
+                (rid, stid, dev, sid_, EB_PKG, noon, noon))
+            conn.execute(
+                "INSERT INTO sessions(id,device,pkg,agent,started_at,updated_at,"
+                "ended_at,case_run_id,err_capture) VALUES(?,?,?,?,?,?,?,?,?)",
+                (sid_, dev, EB_PKG, "selftest", noon, noon, noon, rid, cap))
+        conn.execute(
+            "INSERT INTO sessions(id,device,pkg,agent,started_at,updated_at,"
+            "ended_at,case_run_id,err_capture) VALUES(?,?,?,?,?,?,?,?,?)",
+            (s0, dev0, EB_PKG, "selftest", noon, noon, noon, "", 1))
+        seed = [
+            (noon, "E", "Game", "java.lang.NullPointerException", "crash:eb1",
+             2, s1, dev1, "app"),
+            (noon, "E", "am_anr", "ANR in " + EB_PKG, "anr:eb1",
+             3, s1, dev1, "app"),
+            (noon, "E", "ActivityManager", "ANR in com.android.systemui",
+             "line:sys1", 4, s1, dev1, "sys"),
+            (noon, "W", "Game", "slow warning", "line:w1", 5, s1, dev1, "app"),
+            (noon, "F", "DEBUG", "FATAL EXCEPTION: main Process: " + EB_PKG,
+             "crash:eb2", 1, s1, dev1, "app"),
+            (noon, "E", "Game", "    at android.os.Handler.dispatchMessage",
+             "line:frame", 9, s1, dev1, "app"),
+            (noon, "F", "AndroidRuntime",
+             "FATAL EXCEPTION: main Process: com.other", "crash:sys1",
+             7, s1, dev1, "sys"),
+            (noon, "E", "Game", "unmatched station error", "line:s0",
+             8, s0, dev0, "app"),
+            (noon - 86400, "E", "Game", "yesterday error", "line:y1",
+             6, s1, dev1, "app"),
+            (noon - 40 * 86400, "E", "Game", "old error", "line:old",
+             11, s1, dev1, "app"),
+        ]
+        for idx, (ts, lvl, tg, msg, fp, cnt, sid_, dev, origin) in enumerate(seed):
+            conn.execute(
+                "INSERT INTO errors(session_id,device,agent,ts,level,tag,pid,"
+                "fingerprint,message,stack,evidence,count,rec_seq,item_idx,pkg,"
+                "origin) VALUES(?,?,?,?,?,?,0,?,?,'','',?,?,?,?,?)",
+                (sid_, dev, "selftest", ts, lvl, tg, fp, msg, cnt, idx, idx,
+                 EB_PKG, origin))
+        conn.commit()
+    finally:
+        conn.close()
+
+    def board(**params):
+        qs = {"date_from": board_day, "date_to": board_day}
+        qs.update(params)
+        url = "/api/test/errors/board?" + urllib.parse.urlencode(qs)
+        st, _, body = api_auth("GET", url)
+        return st, (json.loads(body) if body else {})
+
+    def groups(group_by, **params):
+        qs = {"date_from": board_day, "date_to": board_day,
+              "group_by": group_by}
+        qs.update(params)
+        st, _, body = api_auth("GET", "/api/test/errors/groups?" +
+                               urllib.parse.urlencode(qs))
+        return st, (json.loads(body) if body else {})
+
+    st, data = board()
+    k = data.get("kpis") or {}
+    check("error board default counts E+ and app only",
+          st == 200 and k.get("total") == 14 and k.get("crash") == 3
+          and k.get("anr") == 3 and k.get("sessions") == 2
+          and k.get("stations") == 1 and k.get("fingerprints") == 4,
+          "status=%s kpis=%s" % (st, k))
+    win = data.get("window") or {}
+    check("error board window follows the server --keep-days",
+          win.get("keep_days") == 30 and win.get("min_date") == _eb_day(-29),
+          "window=%s" % (win,))
+
+    _, wdata = board(level="w")
+    check("W level is filtered separately and not in the default total",
+          (wdata.get("kpis") or {}).get("total") == 5
+          and (wdata.get("kpis") or {}).get("crash") == 0,
+          "kpis=%s" % (wdata.get("kpis"),))
+    _, sysdata = board(origin="sys")
+    check("system noise is hidden by default and visible on demand",
+          (sysdata.get("kpis") or {}).get("total") == 11,
+          "kpis=%s" % (sysdata.get("kpis"),))
+    _, alldata = board(level="all", origin="all")
+    check("all/all adds W and system rows back",
+          (alldata.get("kpis") or {}).get("total") == 30
+          and (alldata.get("kpis") or {}).get("crash") == 10,
+          "kpis=%s" % (alldata.get("kpis"),))
+
+    _, ydata = board(date_from=yesterday, date_to=yesterday)
+    check("date range narrows the board to the chosen day",
+          (ydata.get("kpis") or {}).get("total") == 6,
+          "kpis=%s" % (ydata.get("kpis"),))
+    st_old, olddata = board(date_from=old_day, date_to=old_day)
+    check("dates before the retention window are clamped, not silently empty",
+          st_old == 200 and olddata.get("window", {}).get("truncated") is True
+          and (olddata.get("scope") or {}).get("date_from") == _eb_day(-29),
+          "window=%s scope=%s" % (olddata.get("window"),
+                                  olddata.get("scope")))
+    _, futuredata = board(date_from=future_day, date_to=future_day)
+    check("empty window returns zero and no coverage",
+          (futuredata.get("kpis") or {}).get("total") == 0
+          and not futuredata.get("coverage"),
+          "kpis=%s cov=%s" % (futuredata.get("kpis"),
+                              futuredata.get("coverage")))
+    st_bad, _, badbody = api_auth(
+        "GET", "/api/test/errors/board?date_from=2026-13-01&date_to=2026-12-16")
+    check("invalid date is rejected with date_invalid",
+          st_bad == 400 and b"date_invalid" in badbody,
+          "status=%s body=%s" % (st_bad, badbody[:60]))
+
+    _, stdata = board(station_id=st1)
+    _, zdata = board(station_id=st2)
+    cov = {int(c.get("station_id")): c for c in (stdata.get("coverage") or [])}
+    check("station filter uses the run station and marks capture coverage",
+          (stdata.get("kpis") or {}).get("total") == 6
+          and cov.get(st2, {}).get("state") == "not_captured"
+          and cov.get(st1, {}).get("state") == "captured",
+          "station=%s cov=%s" % ((stdata.get("kpis") or {}).get("total"), cov))
+    check("uncaptured station has no error rows and no fake zero",
+          (zdata.get("kpis") or {}).get("total") == 0
+          and (zdata.get("kpis") or {}).get("sessions") == 0,
+          "kpis=%s" % (zdata.get("kpis"),))
+    _, unm = board(station_id=0)
+    check("sessions without a run roll up as unlinked station",
+          (unm.get("kpis") or {}).get("total") == 8
+          and (unm.get("unmatched") or {}).get("sessions") == 1,
+          "kpis=%s unmatched=%s" % (unm.get("kpis"), unm.get("unmatched")))
+
+    st_g, gdata = groups("fingerprint")
+    check("fingerprint view aggregates within the same filters",
+          st_g == 200 and gdata.get("total") == 4
+          and sum(r.get("n") or 0 for r in (gdata.get("rows") or [])) == 14,
+          "status=%s total=%s" % (st_g, gdata.get("total")))
+    st_sp, spdata = groups("station_pkg")
+    sp_rows = spdata.get("rows") or []
+    uncap_rows = [r for r in sp_rows if r.get("state") == "not_captured"]
+    check("station x pkg view shows uncaptured as its own row, not zero",
+          st_sp == 200 and len(uncap_rows) == 1
+          and uncap_rows[0].get("count") is None
+          and uncap_rows[0].get("station_id") == st2,
+          "status=%s rows=%s" % (st_sp, sp_rows))
+    check("station x pkg row totals match the board total",
+          sum(r.get("count") or 0 for r in sp_rows) == 14,
+          "sum=%s" % sum(r.get("count") or 0 for r in sp_rows))
+    _, sp1 = groups("station_pkg", station_id=st1)
+    check("drill from station x pkg keeps the same number",
+          (sp1.get("rows") or [{}])[0].get("count") == 6,
+          "rows=%s" % (sp1.get("rows"),))
+
+    st_fp, _, fpbody = api_auth(
+        "GET", "/api/test/errors/fingerprint?" + urllib.parse.urlencode(
+            {"fp": "anr:eb1", "date_from": board_day, "date_to": board_day}))
+    fpdata = json.loads(fpbody) if fpbody else {}
+    check("fingerprint drilldown lists sessions with their station",
+          st_fp == 200 and len(fpdata.get("sessions") or []) == 1
+          and (fpdata.get("sessions") or [{}])[0].get("station_id") == st1
+          and (fpdata.get("sessions") or [{}])[0].get("n") == 3,
+          "sessions=%s" % (fpdata.get("sessions"),))
+    st_pkg, _, pkgbody = api_auth(
+        "GET", "/api/test/errors/pkgs?date_from=%s&date_to=%s"
+        % (board_day, board_day))
+    pkgs = {p.get("pkg"): p.get("count") for p in
+            (json.loads(pkgbody).get("pkgs") or [])}
+    check("package dropdown lists packages with counts",
+          st_pkg == 200 and pkgs.get(EB_PKG) == 39,
+          "pkgs=%s" % (pkgs,))
+
+    _, deep = board(station_id=st1, pkg=EB_PKG, kind="crash",
+                    level="ef", origin="app")
+    check("deep-link filters combine (station + pkg + kind + level + origin)",
+          (deep.get("kpis") or {}).get("total") == 3,
+          "kpis=%s" % (deep.get("kpis"),))
+
+    _, _, csv_body = api_auth(
+        "GET", "/api/test/errors/export?" + urllib.parse.urlencode(
+            {"date_from": board_day, "date_to": board_day,
+             "group_by": "fingerprint"}))
+    text = csv_body.decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(text)))
+    total_csv = sum(int(r[5]) for r in rows[1:] if len(r) > 5 and r[5].isdigit())
+    check("CSV export of the fingerprint view matches the board total",
+          rows and rows[0][0] == "类型" and len(rows) - 1 == 4
+          and total_csv == 14,
+          "cols=%s rows=%s sum=%s" % (rows[0][:3] if rows else None,
+                                      len(rows) - 1, total_csv))
+    _, _, csv_sp = api_auth(
+        "GET", "/api/test/errors/export?" + urllib.parse.urlencode(
+            {"date_from": board_day, "date_to": board_day,
+             "group_by": "station_pkg"}))
+    sp_csv = list(csv.reader(io.StringIO(csv_sp.decode("utf-8-sig"))))
+    sum_sp = sum(int(r[2]) for r in sp_csv[1:]
+                 if len(r) > 2 and r[2].isdigit())
+    check("CSV export of the station view matches the board total",
+          sum_sp == 14 and any(r[1] == "未采集" for r in sp_csv[1:]),
+          "sum=%s rows=%s" % (sum_sp, sp_csv[1:]))
+
+    # tester 也能看全部工位：真实账号登录后调用同一接口。
+    tuser = "ebtester" + tag
+    tpass = "Eb-ts-" + tag
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("INSERT INTO persons(name,code,active,created_at) "
+                     "VALUES(?,?,1,?)", ("看板测试员" + tag, "EBT" + tag,
+                                         time.time()))
+        pid = conn.execute("SELECT id FROM persons WHERE code=?",
+                           ("EBT" + tag,)).fetchone()[0]
+        conn.execute(
+            "UPDATE persons SET username=?, password_hash=?, role='tester', "
+            "must_change_password=0, session_version=1 WHERE id=?",
+            (tuser, testapi.hash_password(tpass), pid))
+        conn.commit()
+    finally:
+        conn.close()
+    st_tlogin, _, tlogin = api(
+        "POST", "/api/auth/login", {"username": tuser, "password": tpass})
+    ttoken = (json.loads(tlogin) if tlogin else {}).get("token") or ""
+    st_tb, _, tbody = api(
+        "GET", "/api/test/errors/board?date_from=%s&date_to=%s"
+        % (board_day, board_day),
+        headers={"Authorization": "Bearer " + ttoken})
+    tdata = json.loads(tbody) if tbody else {}
+    check("tester sees every station on the error board (no person filter)",
+          st_tlogin == 200 and bool(ttoken) and st_tb == 200
+          and (tdata.get("kpis") or {}).get("total") == 14,
+          "login=%s status=%s total=%s" % (st_tlogin, st_tb,
+                                           (tdata.get("kpis") or {}).get("total")))
+
+    # 写入侧：live 落库必须已经带 origin；开启采集的会话 err_capture=1。
+    conn = sqlite3.connect(str(db_path))
+    try:
+        blank = conn.execute(
+            "SELECT COUNT(*) FROM errors WHERE origin=''").fetchone()[0]
+        captured = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE device='MOCK-LOG' "
+            "AND err_capture=1").fetchone()[0]
+        pkg_rows = conn.execute(
+            "SELECT COUNT(*) FROM errors WHERE pkg=? AND origin<>''",
+            (EB_PKG,)).fetchone()[0]
+    finally:
+        conn.close()
+    check("error rows written live always carry origin (no blank left)",
+          blank == 0, "blank=%s" % blank)
+    check("logcat-enabled session records err_capture=1",
+          captured >= 1, "captured=%s" % captured)
+    check("error rows keep the package captured at write time",
+          pkg_rows == 10, "rows=%s" % pkg_rows)
 
 
 def main():
@@ -4220,6 +4565,11 @@ def main():
               "status=%s station=%s" % (st_legacy, legacy_reg.get("station_id")))
         if legacy_reg.get("id"):
             api("DELETE", "/api/test/assignments/%s" % legacy_reg["id"], {})
+
+        eb_ok, eb_msg = check_error_board_migration()
+        check("legacy DB gets error board columns, indexes and origin backfill",
+              eb_ok, eb_msg)
+        check_error_board(db, tag, check)
 
         return 0 if all(ok for _, ok, _ in checks) else 1
     finally:

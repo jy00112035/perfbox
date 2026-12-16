@@ -287,7 +287,9 @@ class Hub:
         if st.session_id:
             return
         sid = new_session_id()
-        self.store.create_session(sid, st.device, st.pkg, st.agent_id)
+        self.store.create_session(
+            sid, st.device, st.pkg, st.agent_id,
+            err_capture=1 if testapi.log_enabled(self, st.device) else 0)
         st.session_id = sid
         st.running = True
 
@@ -391,7 +393,9 @@ class Hub:
             if pkg and valid_pkg(pkg):
                 st.pkg = pkg
             self.store.create_session(sid, st.device, st.pkg, st.agent_id,
-                                      case_run_id=case_run_id)
+                                      case_run_id=case_run_id,
+                                      err_capture=1 if testapi.log_enabled(
+                                          self, st.device) else 0)
             st.session_id = sid
             st.running = True
             st.recent.clear()
@@ -990,9 +994,12 @@ class Hub:
                 self._ensure_session(st)
                 sid = str(msg.get("session") or "")[:64] or st.session_id
                 agent = str(msg.get("agent") or st.agent_id or "")[:120]
+                # 落库取"这批日志产生时"的包名，sessions.pkg 中途换了也不影响历史。
+                pkg = st.pkg or ""
             # insert_errors is UNIQUE(session,device,rec_seq,idx) so a spool
             # replay after a reconnect is a no-op; only new rows broadcast.
-            added = self.store.insert_errors(sid, device, agent, seq, items)
+            added = self.store.insert_errors(sid, device, agent, seq, items,
+                                             pkg=pkg)
             if added:
                 live = [{"ts": r[3], "level": r[4], "tag": r[5], "pid": r[6],
                          "fp": r[7], "msg": r[8],

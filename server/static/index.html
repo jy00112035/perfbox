@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfBox · 安卓性能实时看板</title>
-<link rel="stylesheet" href="/style.css?v=20261201-1">
+<link rel="stylesheet" href="/style.css?v=20261216-4">
 </head>
 <body>
 <div class="app-shell">
@@ -185,6 +185,10 @@
 
   <section class="sheet" id="sheet-errors" role="tabpanel">
 
+    <div class="err-board-link">
+      <a id="err-board-link" href="/test.html#stats-errors">看这台工位的历史报错 →</a>
+    </div>
+
     <section class="kpis kpis-4" id="err-kpis">
       <div class="kpi"><span class="k-label">错误总数</span><strong id="e-total">0</strong><small>条 · 本会话</small></div>
       <div class="kpi"><span class="k-label">指纹数</span><strong id="e-fp">0</strong><small>独立问题</small></div>
@@ -241,6 +245,6 @@
 </main>
 </div>
 <script src="/sidebar.js"></script>
-<script src="/app.js?v=20261216-2"></script>
+<script src="/app.js?v=20261216-3"></script>
 </body>
 </html>

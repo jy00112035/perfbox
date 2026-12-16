@@ -428,6 +428,48 @@
   .sub-tab { border:0; background:none; padding:7px 14px; font-size:13px; color:#64748b;
     cursor:pointer; border-bottom:2px solid transparent; }
   .sub-tab.on { color:#1d4ed8; border-bottom-color:#1d4ed8; font-weight:600; }
+  /* ---- 报错看板（统计报表子 Tab） ---- */
+  .err-quick { display:flex; gap:4px; align-items:center; margin-right:4px; }
+  .err-quick .btn { padding:3px 8px; font-size:12px; }
+  .err-cover { display:flex; flex-wrap:wrap; gap:6px 14px; align-items:center;
+    padding:8px 10px; border:1px solid #fecaca; background:#fef2f2; border-radius:8px;
+    margin-bottom:10px; font-size:12px; color:#b91c1c; }
+  .err-cover[hidden] { display:none; }
+  .err-cover button { border:0; background:none; color:#b91c1c; text-decoration:underline;
+    cursor:pointer; font-size:12px; padding:0; }
+  .err-bars { display:flex; align-items:stretch; gap:2px; height:130px; padding:2px 0 0; }
+  .err-bar { flex:1; min-width:3px; display:flex; flex-direction:column; height:100%; }
+  .err-bar-stack { flex:1; display:flex; flex-direction:column; justify-content:flex-end;
+    border-radius:2px; overflow:hidden; background:#f1f5f9; }
+  .err-bar-stack i { display:block; width:100%; }
+  .err-bar-stack i.crash { background:#dc2626; }
+  .err-bar-stack i.anr { background:#f59e0b; }
+  .err-bar-stack i.other { background:#2563eb; }
+  .err-bar b { font-size:9.5px; color:#94a3b8; font-weight:400; text-align:center;
+    margin-top:3px; height:13px; overflow:hidden; white-space:nowrap; }
+  .err-top-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  .err-top-row { display:flex; justify-content:space-between; gap:10px; padding:5px 0;
+    border-bottom:1px dashed #e2e8f0; font-size:12px; color:#334155; }
+  .err-top-row:last-child { border-bottom:0; }
+  .err-top-row span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .err-top-row b { font-variant-numeric:tabular-nums; color:#0f172a; }
+  .err-detail-row > td { background:#f8fafc; }
+  .err-detail { padding:4px 2px 8px; }
+  .err-detail-msg { font-size:12.5px; color:#0f172a; white-space:pre-wrap;
+    word-break:break-all; margin:4px 0 6px; }
+  .err-stack { margin:0 0 8px; padding:8px 10px; max-height:220px; overflow:auto;
+    background:#0f172a; color:#e2e8f0; border-radius:8px; font-size:11.5px;
+    line-height:1.5; white-space:pre-wrap; }
+  .err-session { display:flex; flex-wrap:wrap; gap:10px; align-items:center;
+    padding:4px 0; border-bottom:1px dashed #e2e8f0; font-size:12px; color:#475569; }
+  .err-session:last-child { border-bottom:0; }
+  .err-session a { color:#1d4ed8; text-decoration:none; }
+  .err-empty-card { padding:16px; text-align:center; color:#64748b; font-size:12.5px; }
+  .err-empty-card .btn { margin-top:8px; }
+  .err-table td.num, .err-table th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  #err-rows tr[data-err-fp], #err-rows tr[data-err-station-row] { cursor:pointer; }
+  #err-rows tr[data-err-fp]:hover { background:#f8fbff; }
+  @media (max-width:900px) { .err-top-grid { grid-template-columns:1fr; } }
   .bulk-bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:7px 10px;
     background:#f8fbff; border:1px dashed #bfdbfe; border-radius:8px; margin-bottom:8px; }
   .bulk-bar[hidden] { display:none; }
@@ -1060,32 +1102,126 @@
     </div>
   </section>
 
-  <!-- 统计报表（M5） -->
+  <!-- 统计报表（M5）：汇总 + 报错看板 -->
   <section class="sheet" id="sheet-stats">
     <div class="controls">
       <label class="field compact"><span>开始日期</span><input type="date" id="stat-from"></label>
       <label class="field compact"><span>结束日期</span><input type="date" id="stat-to"></label>
-      <label class="field narrow"><span>项目</span><select id="stat-project"></select></label>
-      <label class="field narrow"><span>版本</span><select id="stat-version"></select></label>
+      <label class="field narrow" id="stat-project-wrap"><span>项目</span><select id="stat-project"></select></label>
+      <label class="field narrow" id="stat-version-wrap"><span>版本</span><select id="stat-version"></select></label>
       <button class="btn primary" id="stat-query">统计</button>
       <span class="err-meta" id="stat-meta">—</span>
     </div>
-    <div class="kpi-grid" id="stat-cards"></div>
-    <div class="panel">
-      <div class="panel-head"><h2>缺陷流转</h2>
-        <span class="hint" id="stat-flow-note">—</span></div>
-      <div class="kpi-grid" id="stat-flow-cards"></div>
-      <div class="err-table-wrap">
-        <table class="err-table flow-table">
-          <thead><tr><th>客户</th><th class="num">本期送出</th><th class="num">已修复</th>
-            <th class="num">拒绝/不修</th></tr></thead>
-          <tbody id="stat-flow-customers"></tbody>
-        </table>
+    <div class="hint" id="stat-window-note"></div>
+    <div class="sub-tabs" id="stats-sub-tabs">
+      <button type="button" class="sub-tab on" data-stat-tab="summary">汇总</button>
+      <button type="button" class="sub-tab" data-stat-tab="errors">报错看板</button>
+    </div>
+
+    <div id="stats-pane-summary">
+      <div class="kpi-grid" id="stat-cards"></div>
+      <div class="panel">
+        <div class="panel-head"><h2>缺陷流转</h2>
+          <span class="hint" id="stat-flow-note">—</span></div>
+        <div class="kpi-grid" id="stat-flow-cards"></div>
+        <div class="err-table-wrap">
+          <table class="err-table flow-table">
+            <thead><tr><th>客户</th><th class="num">本期送出</th><th class="num">已修复</th>
+              <th class="num">拒绝/不修</th></tr></thead>
+            <tbody id="stat-flow-customers"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>口径说明</h2></div>
+        <p class="hint" id="stat-note">—</p>
       </div>
     </div>
-    <div class="panel">
-      <div class="panel-head"><h2>口径说明</h2></div>
-      <p class="hint" id="stat-note">—</p>
+
+    <div id="stats-pane-errors" hidden>
+      <div class="controls">
+        <span class="err-quick">
+          <button class="btn" type="button" data-err-quick="today">今天</button>
+          <button class="btn" type="button" data-err-quick="yesterday">昨天</button>
+          <button class="btn" type="button" data-err-quick="7">近 7 天</button>
+          <button class="btn" type="button" data-err-quick="30">近 30 天</button>
+        </span>
+        <label class="field narrow"><span>工位</span>
+          <select id="err-station"><option value="">全部工位</option></select></label>
+        <label class="field narrow"><span>包名</span>
+          <select id="err-pkg"><option value="">全部包名</option></select></label>
+        <label class="field narrow"><span>类型</span>
+          <select id="err-kind">
+            <option value="">全部类型</option>
+            <option value="crash">崩溃</option>
+            <option value="anr">ANR</option>
+            <option value="other">普通错误</option>
+          </select></label>
+        <label class="field narrow"><span>级别</span>
+          <select id="err-level">
+            <option value="ef">E 及以上</option>
+            <option value="w">仅 W</option>
+            <option value="all">全部级别</option>
+          </select></label>
+        <label class="field narrow"><span>来源</span>
+          <select id="err-origin">
+            <option value="app">仅应用</option>
+            <option value="all">全部来源</option>
+            <option value="sys">仅系统</option>
+          </select></label>
+        <label class="field"><span>关键字</span>
+          <input id="err-q" placeholder="TAG 或消息" autocomplete="off"></label>
+        <button class="btn primary" type="button" id="err-query">查询</button>
+        <button class="btn" type="button" id="err-reset">重置</button>
+        <button class="btn" type="button" id="err-export">导出 CSV</button>
+      </div>
+      <div class="hint">时间沿用上方起止日期；项目/版本不参与报错口径。</div>
+
+      <div class="err-cover" id="err-cover" hidden></div>
+      <div class="kpi-grid" id="err-kpis"></div>
+      <div class="hint" id="err-scope-note"></div>
+      <div class="panel" id="err-uncaptured" hidden></div>
+
+      <div class="panel" id="err-trend-panel">
+        <div class="panel-head"><h2>趋势</h2>
+          <span class="hint" id="err-trend-note">—</span></div>
+        <div class="err-bars" id="err-trend"></div>
+      </div>
+
+      <div class="err-top-grid" id="err-tops">
+        <div class="panel"><div class="panel-head"><h2>Top 指纹</h2></div>
+          <div id="err-top-fp"></div></div>
+        <div class="panel"><div class="panel-head"><h2>Top 包名</h2></div>
+          <div id="err-top-pkg"></div></div>
+        <div class="panel"><div class="panel-head"><h2>Top 工位</h2></div>
+          <div id="err-top-station"></div></div>
+      </div>
+
+      <div class="panel" id="err-detail-panel">
+        <div class="panel-head"><h2>明细</h2>
+          <span class="stage-tabs" id="err-view-tabs">
+            <button type="button" class="stage-tab on" data-err-view="fingerprint">按指纹</button>
+            <button type="button" class="stage-tab" data-err-view="station_pkg">按工位 × 包名</button>
+          </span>
+          <span class="err-meta" id="err-meta">—</span>
+        </div>
+        <div class="err-table-wrap">
+          <table class="err-table">
+            <thead id="err-thead"></thead>
+            <tbody id="err-rows"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button class="btn" type="button" id="err-prev">上一页</button>
+          <span id="err-page-info">第 1 / 1 页</span>
+          <button class="btn" type="button" id="err-next">下一页</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>口径说明</h2></div>
+        <p class="hint" id="err-note">—</p>
+      </div>
     </div>
   </section>
 
@@ -1826,6 +1962,6 @@
 
 <div class="toast" id="toast"></div>
 <script src="/sidebar.js"></script>
-<script src="/test.js?v=20261216-01"></script>
+<script src="/test.js?v=20261216-02"></script>
 </body>
 </html>
