@@ -426,15 +426,26 @@ body.video-sync .grid canvas { cursor: crosshair; }
   .app-shell { flex-direction: column; }
   .sidebar {
     width: 100%; height: auto; position: static;
-    flex-direction: row; flex-wrap: wrap; align-items: center;
-    gap: 12px 18px; padding: 14px 18px;
+    flex-direction: column; align-items: stretch;
+    gap: 8px; padding: 10px 14px;
     border-right: 0; border-bottom: 1px solid #e2e8f0;
   }
-  .side-nav { flex-direction: row; flex-wrap: wrap; align-items: center; }
-  .side-nav .tab { width: auto; }
-  .nav-sub { flex-direction: row; margin: 0; padding-left: 0; border-left: 0; }
+  /* 导航压成一行，超出部分横向滑动，避免侧栏在手机上占掉 150px+ */
+  .side-nav {
+    flex-direction: row; flex-wrap: nowrap; align-items: center; gap: 2px;
+    overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px; scrollbar-width: none;
+  }
+  .side-nav::-webkit-scrollbar { height: 0; }
+  .side-nav .tab { width: auto; flex: none; white-space: nowrap; padding: 6px 10px; }
+  .side-nav .nav-group { flex: none; }
+  .side-nav .nav-group > summary { white-space: nowrap; }
+  .side-nav .nav-caret { display: none; }
+  .nav-sub { flex-direction: row; flex-wrap: nowrap; margin: 0 0 0 4px; padding-left: 4px;
+    border-left: 0; gap: 2px; }
   .nav-divider { display: none; }
-  .side-status { margin-top: 0; flex-direction: row; flex-wrap: wrap; margin-left: auto; }
+  .side-status { margin: 0; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .side-user { border-top: 0; padding-top: 0; }
   .brand p { display: none; }
 }
 @media (max-width: 700px) {
@@ -442,9 +453,8 @@ body.video-sync .grid canvas { cursor: crosshair; }
   .grid, .footer { grid-template-columns: 1fr; }
   .kpis { grid-template-columns: repeat(2, 1fr); }
   .kpis-4 { grid-template-columns: repeat(2, 1fr); }
-  .field input { min-width: 160px; }
+  .field input { min-width: 0; }
   .err-msg-cell { max-width: 220px; }
-  .side-status { display: none; }
 }
 
 /* 宽屏下让工作区铺满可用宽度，不再被 1440px 上限居中，消除两侧大片留白。 */
@@ -527,6 +537,18 @@ body.video-sync .grid canvas { cursor: crosshair; }
   #sheet-results.active > .panel > .err-table-wrap,
   #sheet-regressions.active > .panel > .err-table-wrap,
   #sheet-bugs.active > .panel > .err-table-wrap { max-height: 440px; min-height: 0; }
+}
+
+/* 手机：表格一律横向滚动，筛选控件两列排布，按钮不被压成竖排 */
+@media (max-width: 760px) {
+  .err-table { min-width: 760px; }
+  .err-table.w980 { min-width: 980px; }
+  .err-table.w1100 { min-width: 1100px; }
+  .controls .field { flex: 1 1 148px; min-width: 0; }
+  .controls .field input, .controls .field select { width: 100%; min-width: 0; }
+  .controls .btn { flex: none; }
+  .map-actions { justify-content: flex-end; }
+  .map-actions .btn { flex: none; }
 }
 
 /* 缺陷列表表头筛选行：整块 thead 一起吸顶，第二行放筛选控件 */
