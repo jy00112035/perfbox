@@ -1956,11 +1956,18 @@
 
   setTab(location.hash === "#errors" ? "errors" : "perf", false);
   const sysBase = "/test.html" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
-  $("nav-home").href = sysBase;
-  $("nav-tests").href = sysBase + "#cases";
-  $("nav-assign").href = sysBase + "#assign";
-  $("nav-results").href = sysBase + "#results";
-  $("nav-stations").href = sysBase + "#stations";
+  // 导航已收敛到 sidebar.js（元素由 sidebar.js 生成，键名 nav-cases 等），
+  // 逐项判空：任一 nav-* 不存在时不能抛 TypeError，否则下面的
+  // ensureLogin()/connect() 永不执行，监控台会一直停在「等待 Agent 连接…」。
+  (function () {
+    var navMap = { "nav-home": sysBase, "nav-tests": sysBase + "#cases",
+                   "nav-assign": sysBase + "#assign", "nav-results": sysBase + "#results",
+                   "nav-stations": sysBase + "#stations" };
+    Object.keys(navMap).forEach(function (id) {
+      var el = $(id);
+      if (el) el.href = navMap[id];
+    });
+  })();
   refreshStatus();
   renderDevices();
   ensureLogin().finally(() => {
