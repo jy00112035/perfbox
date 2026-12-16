@@ -72,9 +72,12 @@
     font-size: 12px; color: #334155; padding: 2px 0 6px; }
   .storage-thresholds b { color: #1e293b; }
   /* 二期：三 tab + 策略抽屉 + 手动清理表单 */
-  .storage-tabs { display: flex; align-items: center; gap: 14px; margin: 4px 0 2px; }
-  .storage-tabs .tab-link { border: 0; background: none; padding: 6px 2px;
-    color: #475569; font: inherit; cursor: pointer; border-bottom: 2px solid transparent; }
+  .storage-tabs { display: flex; align-items: center; gap: 2px; margin: 4px 0 2px;
+    border-bottom: 1px solid #e2e8f0; }
+  .storage-tabs .tab-link { border: 0; background: none; padding: 7px 12px;
+    color: #475569; font: inherit; font-size: 13px; cursor: pointer;
+    border-bottom: 2px solid transparent; }
+  .storage-tabs .tab-link:hover { color: #1d4ed8; }
   .storage-tabs .tab-link.active { color: #1d4ed8; border-bottom-color: #1d4ed8;
     font-weight: 600; }
   .storage-form { display: flex; flex-wrap: wrap; align-items: flex-end;
@@ -114,7 +117,8 @@
   .status-tag.expired { background: #f8fafc; color: #94a3b8; border-color: #e2e8f0; }
   .perf-cell { font-size: 11px; color: #475569; line-height: 1.5; font-variant-numeric: tabular-nums; }
   .perf-cell .dim { color: #94a3b8; }
-  .empty-row td { text-align: center; color: #94a3b8; padding: 22px 0; }
+  .empty-row td { text-align: center; color: #64748b; padding: 26px 0; font-size: 12.5px;
+    background: #fbfcfe; }
   .mono { font-variant-numeric: tabular-nums; font-size: 11px; color: #64748b; }
   /* 用例详情（结果页只读弹层） */
   .case-view-body { max-height: 62vh; overflow: auto; padding-right: 4px; }
@@ -128,7 +132,7 @@
   .case-link { text-align: left; font-size: 12.5px; }
   /* 表头筛选：列标题旁的小箭头 + 悬浮菜单 */
   .th-filter { border: 0; background: none; padding: 0 1px; margin-left: 2px;
-    color: #94a3b8; font-size: 10px; line-height: 1; cursor: pointer; }
+    color: var(--ink-4); font-size: 11px; line-height: 1; cursor: pointer; }
   .th-filter:hover { color: #2563eb; }
   .th-filter.on { color: #2563eb; font-weight: 700; }
   .col-filter { position: fixed; z-index: 50; width: 232px; padding: 10px;
@@ -207,7 +211,8 @@
   .tree .node-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pager { display: flex; align-items: center; gap: 8px; justify-content: flex-end;
     margin-top: 8px; font-size: 12px; color: #64748b; }
-  .pager select { padding: 4px 6px; border: 1px solid #d8e0ea; border-radius: 6px; }
+  .pager select { height: 30px; padding: 0 6px; border: 1px solid #d8e0ea; border-radius: 6px;
+    font-size: 12px; color: #334155; background: #fff; }
   .assign-target { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px;
     margin-top: 12px; padding-top: 12px; border-top: 1px dashed #e2e8f0; }
   .assign-target .field { min-width: 130px; }
@@ -424,9 +429,10 @@
     padding:3px 10px; font-size:12px; cursor:pointer; }
   .stage-tab.on { background:#eff6ff; border-color:#bfdbfe; color:#1d4ed8; font-weight:600; }
   .stage-tab b { margin-left:5px; font-variant-numeric:tabular-nums; }
-  .sub-tabs { display:flex; gap:0; border-bottom:1px solid #e2e8f0; margin-bottom:10px; }
-  .sub-tab { border:0; background:none; padding:7px 14px; font-size:13px; color:#64748b;
+  .sub-tabs { display:flex; gap:2px; border-bottom:1px solid #e2e8f0; margin-bottom:12px; }
+  .sub-tab { border:0; background:none; padding:7px 12px; font-size:13px; color:#475569;
     cursor:pointer; border-bottom:2px solid transparent; }
+  .sub-tab:hover { color:#1d4ed8; }
   .sub-tab.on { color:#1d4ed8; border-bottom-color:#1d4ed8; font-weight:600; }
   /* ---- 报错看板（统计报表子 Tab） ---- */
   .err-quick { display:flex; gap:4px; align-items:center; margin-right:4px; }
@@ -464,7 +470,8 @@
     padding:4px 0; border-bottom:1px dashed #e2e8f0; font-size:12px; color:#475569; }
   .err-session:last-child { border-bottom:0; }
   .err-session a { color:#1d4ed8; text-decoration:none; }
-  .err-empty-card { padding:16px; text-align:center; color:#64748b; font-size:12.5px; }
+  .err-empty-card { padding: 26px 16px; text-align: center; color: #64748b; font-size: 12.5px;
+    background: #fbfcfe; border-radius: 8px; line-height: 1.6; }
   .err-empty-card .btn { margin-top:8px; }
   .err-table td.num, .err-table th.num { text-align:right; font-variant-numeric:tabular-nums; }
   #err-rows tr[data-err-fp], #err-rows tr[data-err-station-row] { cursor:pointer; }
