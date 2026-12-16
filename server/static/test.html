@@ -249,7 +249,7 @@
     text-align: left; color: inherit; }
   .conn-hint:hover .conn-when { text-decoration: underline; }
   .conn-legend { margin-top: 10px; padding: 9px 11px; border-radius: 9px; background: #f8fafc;
-    border: 1px solid #e2e8f0; font-size: 11.5px; color: #475569; line-height: 1.7; }
+    border: 1px solid #e2e8f0; font-size: 12px; color: #475569; line-height: 1.8; max-width: 96ch; }
   .conn-legend b { color: #334155; }
   .conn-legend .rule { display: block; }
   .conn-detail td { background: #fef2f2; color: #7f1d1d; font-size: 11.5px; line-height: 1.65; }
@@ -411,6 +411,26 @@
   .kpi-card strong.bad { color: #dc2626; }
   .kpi-card strong.good { color: #15803d; }
   .kpi-card em { font-style: normal; font-size: 11px; color: #94a3b8; margin-left: 5px; }
+  /* 账号管理：开号 / 新增 / 客户档案三组表单统一成栅格，窄屏自动折行 */
+  #sheet-accounts .panel > .controls {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    align-items: end; gap: 10px 14px; }
+  #sheet-accounts .panel > .controls .field { min-width: 0; }
+  #sheet-accounts .panel > .controls .field input,
+  #sheet-accounts .panel > .controls .field select { width: 100%; min-width: 0; }
+  #sheet-accounts .panel > .controls .btn { justify-self: start; }
+  #sheet-accounts .panel > .controls .err-meta { align-self: center; }
+  /* 表格内联控件（角色下拉等）不再把行撑高 */
+  .err-table select { height: 26px; padding: 0 6px; font-size: 12px; color: #334155;
+    border: 1px solid #d8e0ea; border-radius: 6px; background: #fff; }
+  .err-table .row-actions { gap: 12px; }
+  .err-table td:last-child .op-link + .op-link { margin-left: 10px; }
+  /* 没有 empty-row 的表格（账号/客户档案等）兜一个空态 */
+  .err-table tbody:empty::after {
+    content: "暂无数据"; display: block; padding: 26px 0; text-align: center;
+    color: #64748b; font-size: 12.5px; background: #fbfcfe; }
+  /* 工位页三块面板按内容高度排列，连接总览不拉满留白 */
+  #sheet-stations .split { align-items: flex-start; }
   .bug-title { font-weight: 600; color: #1e293b; }
   .bug-desc { white-space: pre-wrap; font-size: 12.5px; line-height: 1.65;
     color: #334155; background: #f8fafc; border: 1px solid #eef2f7;
