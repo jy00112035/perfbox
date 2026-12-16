@@ -522,6 +522,9 @@ body.video-sync .grid canvas { cursor: crosshair; }
 @media (max-width: 1180px) {
   #sheet-cases.active .cases-layout { height: auto; min-height: 0; }
   #sheet-cases.active .cases-main > .panel > .err-table-wrap { max-height: 440px; }
+  /* 用例表在窄屏给标题列留出可读宽度，其余列继续横向滚动 */
+  .err-table.w1080 { min-width: 1240px; }
+  #case-rows td:nth-child(5) { min-width: 210px; }
 }
 @media (max-width: 1100px) {
   #sheet-stations.active, #sheet-accounts.active { height: auto; min-height: 0; }
