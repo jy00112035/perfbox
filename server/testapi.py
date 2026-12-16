@@ -4089,7 +4089,11 @@ def _list_cases(handler, hub, query):
     enabled = _enabled_arg(query)
     page_size = _q(query, "page_size", "")
     page = _int_field(_q(query, "page", "1"), "page", 1)
-    if page_size:
+    fetch_all = _q(query, "all", "") in ("1", "true")
+    if fetch_all:
+        # 用例树要按整版勾选/计数，200 条的分页默认值不能静默截断。
+        limit, offset = -1, 0
+    elif page_size:
         limit = min(_int_field(page_size, "page_size", 1, 200), 200)
         offset = (page - 1) * limit
     else:

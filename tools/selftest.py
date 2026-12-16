@@ -1231,6 +1231,53 @@ def main():
               (len(ua_before_ids), ua_after.get("total"),
                ua_tree.get("total"), ua_types.get("total"), cid in ua_ids))
 
+        # ---- 回归：版本用例数超过分页默认值 200 时，树上「全选」要拿到整版 ----
+        # 独立项目隔离，避免影响上面按条数写死的断言；测完置为停用。
+        pg_tag = "分页" + tag
+        _, _, pg_proj_body = api("POST", "/api/test/projects",
+                                 {"name": "分页回归项目 " + pg_tag})
+        pg_proj = json.loads(pg_proj_body)
+        pg_pid = (pg_proj.get("project") or {}).get("id")
+        pg_base = (pg_proj.get("baseline") or {}).get("id")
+        pg_ids = []
+        for idx in range(312):
+            _, _, pg_row = api("POST", "/api/test/cases", {
+                "suite": "分页模块",
+                "title": "分页用例 %03d %s" % (idx + 1, pg_tag),
+                "steps": ["打开"], "module_l1": "分页模块",
+                "project_id": pg_pid, "version_id": pg_base})
+            pg_ids.append(json.loads(pg_row).get("id"))
+        _, _, pg_ver_body = api("POST", "/api/test/versions", {
+            "project_id": pg_pid, "name": "v1.0.6 " + pg_tag,
+            "case_ids": pg_ids})
+        pg_vid = json.loads(pg_ver_body).get("id")
+        pg_default = json.loads(api(
+            "GET", "/api/test/cases?version_id=%s&enabled=1" % pg_vid)[2])
+        pg_all = json.loads(api(
+            "GET", "/api/test/cases?version_id=%s&enabled=1&all=1" % pg_vid)[2])
+        pg_all_ids = json.loads(api(
+            "GET", "/api/test/cases/ids?version_id=%s&enabled=1"
+            % pg_vid)[2]).get("ids") or []
+        _, _, pg_asg_body = api("POST", "/api/test/assignments", {
+            "case_ids": pg_all_ids, "person_id": pid, "version_id": pg_vid})
+        pg_asg = json.loads(pg_asg_body)
+        pg_sum = json.loads(api(
+            "GET", "/api/test/assignments/summary?version_id=%s" % pg_vid)[2])
+        check("version tree select-all covers all 312 cases, not the first page",
+              pg_default.get("total") == 312
+              and len(pg_default.get("cases") or []) == 200
+              and pg_all.get("total") == 312
+              and len(pg_all.get("cases") or []) == 312
+              and len({c.get("id") for c in pg_all.get("cases") or []}) == 312
+              and len(pg_all_ids) == 312
+              and len(pg_asg.get("ids") or []) == 312
+              and pg_sum.get("assigned") == 312,
+              "default=%s all=%s ids=%s assigned=%s" %
+              (len(pg_default.get("cases") or []),
+               len(pg_all.get("cases") or []), len(pg_all_ids),
+               pg_sum.get("assigned")))
+        api("PUT", "/api/test/projects/%s" % pg_pid, {"active": 0})
+
         with urllib.request.urlopen(legacy_url("/api/devices"), timeout=3) as resp:
             dev0 = json.load(resp)["devices"][0]["device"]
         st, _, body = api("POST", "/api/test/stations", {"name": "自测工位-" + tag, "device": dev0})
