@@ -470,6 +470,9 @@ body.video-sync .grid canvas { cursor: crosshair; }
 }
 /* 回归看板：有数据时按内容高度，没数据时不要撑满半屏 */
 #sheet-regressions.active > #reg-board-panel { flex: 0 1 auto; }
+/* 看板/列表互斥：下面的 .panel 布局规则会盖掉 hidden 的默认 display:none，
+   不补这一条两边会同时排版，看板卡片溢出后压在列表上。 */
+#sheet-regressions.active > .panel[hidden] { display: none; }
 #sheet-regressions.active > #reg-list-panel { flex: 1; min-height: 0; }
 .board-cols:empty::after {
   content: "暂无回归任务：待回归的缺陷分配负责人后会出现在这里";
