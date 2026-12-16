@@ -1,0 +1,1101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>报错看板（原型） · PerfBox</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: #f5f7fa; color: #1e293b; font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app-shell { display: flex; min-height: 100vh; }
+  .sidebar {
+    width: 240px; flex: none; position: sticky; top: 0; height: 100vh;
+    display: flex; flex-direction: column; gap: 18px; padding: 20px 14px;
+    overflow-y: auto; background: #fff; border-right: 1px solid #e2e8f0;
+  }
+  .brand { display: flex; align-items: flex-start; gap: 11px; }
+  .dot-mark { width: 11px; height: 11px; border-radius: 50%; background: #2563eb;
+    box-shadow: 0 0 0 4px rgba(37,99,235,.12); margin-top: 5px; flex: none; }
+  .brand h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  .brand p { margin: 3px 0 0; color: #94a3b8; font-size: 11.5px; line-height: 1.45; }
+  .side-nav { display: flex; flex-direction: column; gap: 1px; }
+  .side-link { display: flex; align-items: center; gap: 10px; padding: 8px 11px;
+    border-radius: 8px; font-size: 13px; color: #475569; text-decoration: none; white-space: nowrap; }
+  .side-link:hover { background: #f1f5f9; color: #1d4ed8; }
+  .side-link.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+  .side-ico { width: 16px; text-align: center; color: #94a3b8; font-size: 14px; line-height: 1; }
+  .side-link.active .side-ico { color: #1d4ed8; }
+  .nav-divider { height: 1px; margin: 8px 4px; background: #eef2f7; }
+  .mock-note { margin-top: auto; font-size: 11px; line-height: 1.6; color: #92400e;
+    background: #fffbeb; border: 1px solid #fde68a; border-radius: 9px; padding: 9px 10px; }
+  .main { flex: 1; min-width: 0; }
+  .wrap { max-width: 1440px; margin: 0 auto; padding: 18px 24px 40px; }
+
+  .page-head { display: flex; align-items: flex-end; gap: 12px; margin: 2px 0 14px; flex-wrap: wrap; }
+  .page-head h2 { font-size: 19px; margin: 0; font-weight: 600; }
+  .page-head .sub { color: #64748b; font-size: 12px; padding-bottom: 2px; }
+  .badge-proto { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
+    border-radius: 999px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 11px; }
+  .badge-proto i { width: 6px; height: 6px; border-radius: 50%; background: #f59e0b; }
+  .head-right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+
+  .filters { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap;
+    background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field > span { font-size: 11px; color: #64748b; }
+  .field input, .field select { height: 32px; padding: 0 10px; border: 1px solid #d8e0ea;
+    border-radius: 7px; background: #fff; color: #1e293b; font-size: 13px; outline: none; min-width: 128px; }
+  .field input:focus, .field select:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37,99,235,.1); }
+  .field.wide input { min-width: 168px; }
+  .btn { height: 32px; padding: 0 14px; border: 1px solid #d8e0ea; background: #fff; color: #334155;
+    border-radius: 7px; cursor: pointer; font-size: 13px; }
+  .btn:hover { border-color: #94a3b8; background: #f8fafc; }
+  .btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .btn.primary:hover { background: #1d4ed8; }
+  .quick { display: flex; gap: 4px; background: #f1f5f9; border-radius: 8px; padding: 3px; }
+  .quick button { height: 26px; padding: 0 10px; border: 0; background: transparent; border-radius: 6px;
+    font-family: inherit; font-size: 12px; color: #475569; cursor: pointer; }
+  .quick button.on { background: #fff; color: #1d4ed8; font-weight: 600; box-shadow: 0 1px 2px rgba(15,23,42,.08); }
+  .spacer { flex: 1; }
+
+  .kpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 12px; }
+  .kpi { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 14px; }
+  .kpi .k-label { display: block; font-size: 11px; color: #64748b; margin-bottom: 4px; }
+  .kpi strong { font-size: 24px; font-weight: 600; line-height: 1.25; font-variant-numeric: tabular-nums; }
+  .kpi small { display: block; font-size: 11px; color: #94a3b8; margin-top: 2px; }
+  .kpi.danger strong { color: #dc2626; }
+  .kpi.warn strong { color: #d97706; }
+
+  .panel { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 14px 10px; margin-bottom: 12px; min-width: 0; }
+  .panel-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .panel-head h3 { font-size: 13px; font-weight: 600; margin: 0 auto 0 0; }
+  .hint { font-size: 11px; color: #94a3b8; margin: 6px 0 2px; line-height: 1.55; }
+  .err-meta { font-size: 11px; color: #94a3b8; }
+
+  .trend-box { position: relative; }
+  .trend-legend { display: flex; gap: 12px; font-size: 11px; color: #475569; }
+  .trend-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+  .trend-tip { position: absolute; pointer-events: none; background: #0f172a; color: #fff; font-size: 11px;
+    padding: 5px 8px; border-radius: 6px; opacity: 0; transition: opacity .1s; white-space: nowrap; z-index: 5; }
+
+  .tops { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+  .top-row { display: grid; grid-template-columns: 18px 1fr 56px; align-items: center; gap: 8px;
+    width: 100%; border: 1px solid transparent; background: #f8fafc; border-radius: 8px;
+    padding: 6px 8px; margin-bottom: 4px; cursor: pointer; font-family: inherit; text-align: left;
+    color: #1e293b; position: relative; overflow: hidden; }
+  .top-row:hover { border-color: #cbd5e1; }
+  .top-row.on { border-color: #2563eb; background: #eff6ff; }
+  .top-fill { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(37,99,235,.10); z-index: 0; }
+  .top-row > span { position: relative; z-index: 1; }
+  .top-no { font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums; }
+  .top-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .top-sub { display: block; font-size: 10.5px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .top-num { text-align: right; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .view-tabs { display: flex; gap: 4px; background: #f1f5f9; padding: 3px; border-radius: 8px; }
+  .view-tabs button { height: 26px; padding: 0 12px; border: 0; background: transparent; border-radius: 6px;
+    font-family: inherit; font-size: 12px; color: #475569; cursor: pointer; }
+  .view-tabs button.on { background: #fff; color: #1d4ed8; font-weight: 600; box-shadow: 0 1px 2px rgba(15,23,42,.08); }
+
+  .table-wrap { overflow: auto; max-height: 620px; }
+  table.grid { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.grid th { position: sticky; top: 0; z-index: 2; background: #f8fafc; text-align: left;
+    font-weight: 600; color: #475569; padding: 8px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
+  table.grid td { padding: 8px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
+  table.grid .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr.row { cursor: pointer; }
+  tr.row:hover td { background: #f8fafc; }
+  tr.row.open td { background: #eff6ff; }
+  .kind { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px; font-weight: 600; }
+  .kind.crash { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+  .kind.anr { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+  .kind.exc, .kind.line { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+  .lvl { display: inline-block; min-width: 18px; text-align: center; padding: 1px 4px; border-radius: 4px;
+    font-size: 10.5px; font-weight: 700; background: #fef2f2; color: #b91c1c; }
+  .lvl.w { background: #fffbeb; color: #b45309; }
+  .msg { color: #334155; }
+  .dim { color: #94a3b8; }
+  .tagchip { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #0f766e; }
+  .unbound { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px;
+    background: #f1f5f9; color: #64748b; border: 1px dashed #cbd5e1; }
+  .detail-row td { background: #f8fafc; }
+  .detail { padding: 6px 2px 10px; }
+  .detail h4 { margin: 6px 0 6px; font-size: 12px; color: #475569; }
+  .detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .mini { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  .mini td, .mini th { padding: 4px 6px; border-bottom: 1px solid #eef2f7; text-align: left; }
+  .mini th { color: #64748b; font-weight: 600; }
+  .mini .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .sess-link { color: #1d4ed8; cursor: pointer; text-decoration: none; border-bottom: 1px dashed #93c5fd; }
+  .sess-link:hover { color: #1e40af; }
+  .empty { text-align: center; padding: 34px 20px; }
+  .empty h4 { margin: 0 0 6px; font-size: 14px; }
+  .empty p { margin: 0 0 4px; color: #64748b; font-size: 12px; }
+  .empty ul { display: inline-block; text-align: left; margin: 10px 0 14px; padding-left: 18px; color: #64748b; font-size: 12px; line-height: 1.8; }
+  .notice { display: flex; gap: 8px; align-items: flex-start; background: #eff6ff; border: 1px solid #bfdbfe;
+    color: #1e40af; border-radius: 8px; padding: 9px 11px; font-size: 12px; line-height: 1.6; margin-bottom: 10px; }
+  .notice.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+
+  .explain { font-size: 12px; color: #475569; line-height: 1.75; }
+  .explain table { width: 100%; border-collapse: collapse; margin: 6px 0 12px; font-size: 12px; }
+  .explain th, .explain td { border: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; vertical-align: top; }
+  .explain th { background: #f8fafc; font-weight: 600; color: #475569; }
+  .explain code { background: #f1f5f9; border-radius: 4px; padding: 0 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  details.more > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #475569; }
+  .toast { position: fixed; left: 50%; bottom: 32px; transform: translateX(-50%) translateY(10px);
+    background: #0f172a; color: #fff; font-size: 12px; padding: 9px 14px; border-radius: 8px;
+    opacity: 0; pointer-events: none; transition: all .18s; z-index: 99; max-width: 620px; }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  @media (max-width: 1200px) {
+    .kpis { grid-template-columns: repeat(3, 1fr); }
+    .tops { grid-template-columns: 1fr 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="dot-mark"></span>
+      <div>
+        <h1>PerfBox</h1>
+        <p>安卓性能采集 · 测试任务 · 工位与监控</p>
+      </div>
+    </div>
+    <nav class="side-nav">
+      <a class="side-link" href="#"><span class="side-ico">⌂</span><span>首页</span></a>
+      <span class="nav-divider"></span>
+      <a class="side-link" href="#"><span class="side-ico">▣</span><span>测试用例管理</span></a>
+      <a class="side-link" href="#"><span class="side-ico">☑</span><span>测试任务分配</span></a>
+      <a class="side-link" href="#"><span class="side-ico">≡</span><span>测试结果</span></a>
+      <a class="side-link" href="#"><span class="side-ico">⚠</span><span>缺陷管理</span></a>
+      <a class="side-link" href="#"><span class="side-ico">∑</span><span>统计报表</span></a>
+      <span class="nav-divider"></span>
+      <a class="side-link active" href="#"><span class="side-ico">⛒</span><span>报错看板</span></a>
+      <a class="side-link" href="#"><span class="side-ico">▦</span><span>工位配置</span></a>
+      <a class="side-link" href="#"><span class="side-ico">◎</span><span>PerfBox 监控台</span></a>
+    </nav>
+    <div class="mock-note">
+      原型说明：本页数据全部为脚本生成的模拟数据，仅用于确认布局、筛选与下钻口径。
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="wrap">
+      <div class="page-head">
+        <h2>报错看板</h2>
+        <span class="sub">按工位 + 包名盘点 logcat 报错</span>
+        <span class="badge-proto"><i></i>原型 · 数据为模拟</span>
+        <div class="head-right">
+          <button class="btn" id="btn-export">导出 CSV</button>
+          <button class="btn" id="btn-refresh">刷新</button>
+        </div>
+      </div>
+
+      <section class="filters">
+        <div class="field">
+          <span>时间范围</span>
+          <div class="quick" id="quick">
+            <button data-days="0" class="on">今天</button>
+            <button data-days="1">昨天</button>
+            <button data-days="7">近 7 天</button>
+            <button data-days="30">近 30 天</button>
+          </div>
+        </div>
+        <label class="field"><span>起（含）</span><input type="date" id="f-from"></label>
+        <label class="field"><span>止（含）</span><input type="date" id="f-to"></label>
+        <label class="field"><span>工位</span><select id="f-station"></select></label>
+        <label class="field"><span>包名</span><select id="f-pkg"></select></label>
+        <label class="field"><span>类型</span>
+          <select id="f-kind">
+            <option value="all">全部</option>
+            <option value="crash">崩溃</option>
+            <option value="anr">ANR</option>
+            <option value="exc">普通错误（异常）</option>
+            <option value="line">普通错误（单行）</option>
+          </select>
+        </label>
+        <label class="field wide"><span>关键字</span><input id="f-q" type="text" placeholder="TAG 或消息内容"></label>
+        <div class="spacer"></div>
+        <button class="btn" id="btn-reset">重置</button>
+        <button class="btn primary" id="btn-query">查询</button>
+      </section>
+
+      <div id="banners"></div>
+
+      <section class="kpis" id="kpis"></section>
+
+      <article class="panel">
+        <div class="panel-head">
+          <h3>报错趋势</h3>
+          <span class="trend-legend">
+            <span><i style="background:#dc2626"></i>崩溃</span>
+            <span><i style="background:#d97706"></i>ANR</span>
+            <span><i style="background:#2563eb"></i>普通错误</span>
+          </span>
+        </div>
+        <div class="trend-box" id="trend-box">
+          <div class="trend-tip" id="trend-tip"></div>
+          <div id="trend"></div>
+        </div>
+        <div class="hint" id="trend-hint"></div>
+      </article>
+
+      <section class="tops">
+        <article class="panel">
+          <div class="panel-head"><h3>Top 指纹</h3><span class="err-meta">点条目加筛选</span></div>
+          <div id="top-fp"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-head"><h3>Top 包名</h3></div>
+          <div id="top-pkg"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-head"><h3>Top 工位</h3></div>
+          <div id="top-station"></div>
+        </article>
+      </section>
+
+      <article class="panel">
+        <div class="panel-head">
+          <h3>报错明细</h3>
+          <span class="err-meta" id="list-meta">—</span>
+          <div class="view-tabs" id="view-tabs">
+            <button data-view="fp" class="on">按指纹</button>
+            <button data-view="sp">按工位 × 包名</button>
+          </div>
+        </div>
+        <div class="table-wrap" id="list-wrap"></div>
+        <div class="hint">点击任意一行展开：工位 × 包名分布 + 具体会话（可跳监控台回放）</div>
+      </article>
+
+      <article class="panel">
+        <details class="more">
+          <summary>口径说明与数据来源（点开）</summary>
+          <div class="explain" style="margin-top:10px">
+            <p><strong>真实口径（照现有代码实现，开发可直接落地）：</strong></p>
+            <table>
+              <tr><th style="width:150px">项</th><th>说明</th></tr>
+              <tr><td>数据来源</td><td><code>errors</code> 表（<code>server/storage.py:90-102</code>），一行 = 一个指纹在一个上报批次里的累计条数。</td></tr>
+              <tr><td>报错总数</td><td><code>SUM(count)</code>，剔除栈帧行，与监控台 <code>errTotal()</code> 同口径。</td></tr>
+              <tr><td>崩溃 / ANR</td><td>用指纹前缀判定：<code>crash:</code> / <code>anr:</code> / <code>exc:</code> / <code>line:</code>（<code>agent/logprobe.py</code> 生成），不需要新字段。</td></tr>
+              <tr><td>工位归属</td><td>优先 <code>errors.session_id → sessions.case_run_id → runs.station_id</code>；没有 run 时兜底 <code>errors.device → stations.device</code>；都兜不到显示「未关联工位」。</td></tr>
+              <tr><td>包名归属</td><td>现状只有会话级 <code>sessions.pkg</code>，且会被中途换包改写；本看板要求给 <code>errors</code> 补 <code>pkg</code> 字段（见 plan.md 第 3.1 节）。</td></tr>
+              <tr><td>时间落桶</td><td>跨度 &gt; 2 天按自然日，≤ 2 天按小时，用 <code>errors.ts</code>（采集端时钟）。</td></tr>
+            </table>
+            <p><strong>占位部分（仅原型）：</strong></p>
+            <table>
+              <tr><th style="width:150px">项</th><th>说明</th></tr>
+              <tr><td>全部数据</td><td>脚本生成：6 个工位（其中 1 个「未关联」）、4 个包名、近 7 天、若干次执行；不代表生产分布。</td></tr>
+              <tr><td>工位名 / 包名 / 消息</td><td>示例值，非真实项目。</td></tr>
+              <tr><td>查询按钮</td><td>只做前端重算，不请求后端；导出 CSV 只弹提示。</td></tr>
+              <tr><td>会话跳转</td><td>只弹提示，真实实现为 <code>/?session=&lt;sid&gt;#session=&lt;sid&gt;</code> 深链。</td></tr>
+            </table>
+            <p><strong>已知差异（MVP 不做，需产品拍板）：</strong>系统噪声（ActivityManager / lowmemorykiller / Choreographer）目前只在浏览器里做「应用/系统」启发式判断，没有落库，所以本看板<strong>无法过滤系统来源</strong>，这些行会出现在排名里。</p>
+          </div>
+        </details>
+      </article>
+    </div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------- 模拟数据（固定种子，保证每次打开一致） --------------------------
+  var seed = 20261216;
+  function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+  function ri(a, b) { return a + Math.floor(rnd() * (b - a + 1)); }
+  function pick(arr) { return arr[Math.floor(rnd() * arr.length)]; }
+
+  var STATIONS = [
+    { id: 1, name: "工位 01 · A 区", device: "192.168.1.101:5555" },
+    { id: 2, name: "工位 02 · A 区", device: "192.168.1.102:5555" },
+    { id: 3, name: "工位 03 · B 区", device: "192.168.1.103:5555" },
+    { id: 4, name: "工位 04 · B 区", device: "192.168.1.104:5555" },
+    { id: 5, name: "工位 05 · C 区", device: "192.168.1.105:5555" }
+  ];
+  var STATION_NAME = {};
+  STATIONS.forEach(function (s) { STATION_NAME[s.id] = s.name; });
+  STATION_NAME[0] = "未关联工位";
+
+  var PKGS = [
+    "com.yd.game.arena",
+    "com.yd.game.racing",
+    "com.yd.sdk.demo",
+    "com.yd.game.arena.pad"
+  ];
+
+  // kind 由指纹前缀决定，与 agent/logprobe.py 的真实前缀一致
+  var FPS = [
+    { fp: "crash:java.lang.NullPointerException@com.unity3d.player.UnityPlayer", kind: "crash", level: "E", tag: "AndroidRuntime",
+      msg: "FATAL EXCEPTION: main java.lang.NullPointerException: Attempt to invoke virtual method on a null object reference", stack: true },
+    { fp: "crash:java.lang.OutOfMemoryError@com.yd.game.core.SceneManager", kind: "crash", level: "E", tag: "AndroidRuntime",
+      msg: "FATAL EXCEPTION: main java.lang.OutOfMemoryError: Failed to allocate a 16777232 byte allocation", stack: true },
+    { fp: "crash:Fatal signal 11 (SIGSEGV)@libunity.so", kind: "crash", level: "E", tag: "DEBUG",
+      msg: "Fatal signal 11 (SIGSEGV), code 1, fault addr 0x0 in tid 8321 (RenderThread)", stack: true },
+    { fp: "anr:Input dispatching timed out (com.yd.game.arena)", kind: "anr", level: "E", tag: "am_anr",
+      msg: "ANR in com.yd.game.arena: Input dispatching timed out (Waiting to send key event)", stack: true },
+    { fp: "anr:Broadcast of Intent { act=android.intent.action.SCREEN_ON }", kind: "anr", level: "E", tag: "am_anr",
+      msg: "ANR in com.yd.game.racing: Broadcast of Intent (5000ms)", stack: true },
+    { fp: "exc:java.lang.IllegalStateException@com.yd.sdk.PayManager", kind: "exc", level: "E", tag: "Unity",
+      msg: "java.lang.IllegalStateException: Cannot pay before init finished", stack: true },
+    { fp: "exc:android.database.sqlite.SQLiteException@com.yd.game.db.SaveDao", kind: "exc", level: "E", tag: "System.err",
+      msg: "android.database.sqlite.SQLiteException: database is locked (code 5)", stack: true },
+    { fp: "exc:java.net.SocketTimeoutException@com.yd.sdk.net.Http", kind: "exc", level: "E", tag: "Unity",
+      msg: "java.net.SocketTimeoutException: timeout (connect failed after 10000ms)", stack: true },
+    { fp: "exc:java.lang.IndexOutOfBoundsException@com.yd.game.ui.RankAdapter", kind: "exc", level: "E", tag: "Unity",
+      msg: "java.lang.IndexOutOfBoundsException: Index: 12, Size: 8", stack: true },
+    { fp: "line:ENullReferenceException Object reference not set to an instance of an object", kind: "line", level: "E", tag: "Unity",
+      msg: "NullReferenceException: Object reference not set to an instance of an object", stack: false },
+    { fp: "line:EFailed to load asset bundle <n> from patch", kind: "line", level: "E", tag: "Unity",
+      msg: "Failed to load asset bundle ui_battle_1024 from patch dir", stack: false },
+    { fp: "line:EAssetBundle download failed code <n>", kind: "line", level: "E", tag: "Unity",
+      msg: "AssetBundle download failed, code 404, url=/patch/ui_login.ab", stack: false },
+    { fp: "line:Elowmemorykiller Kill 'com.yd.game.arena' (<n>, <n> kB)", kind: "line", level: "E", tag: "lowmemorykiller",
+      msg: "Kill 'com.yd.game.arena' (12841), uid 10231, oom_adj 900", stack: false },
+    { fp: "line:EActivityManager ANR in com.yd.sdk.demo", kind: "line", level: "E", tag: "ActivityManager",
+      msg: "ANR in com.yd.sdk.demo (com.yd.sdk.demo/.MainActivity)", stack: false },
+    { fp: "line:WChoreographer Skipped <n> frames", kind: "line", level: "W", tag: "Choreographer",
+      msg: "Skipped 132 frames! The application may be doing too much work on its main thread.", stack: false }
+  ];
+
+  var DAY = 86400000;
+  var today = new Date(); today.setHours(0, 0, 0, 0);
+  function dayDate(offset) { return new Date(today.getTime() - offset * DAY); }
+
+  var sessions = [];
+  var errors = [];
+  var sidSeq = 0;
+
+  (function build() {
+    var weights = [1, 1, 2, 2, 3, 3, 4, 5, 5, 0];   // 0 = 未关联工位（少量）
+    for (var d = 6; d >= 0; d--) {
+      if (d === 3) continue;                         // 故意留一天没数据，便于看空态
+      var n = ri(5, 10);
+      for (var i = 0; i < n; i++) {
+        var stId = pick(weights);
+        var pkg = pick(PKGS);
+        var startHour = ri(9, 17);
+        var start = dayDate(d).getTime() + startHour * 3600000 + ri(0, 59) * 60000;
+        var nowMs = Date.now();
+        if (start > nowMs - 20 * 60000) start = nowMs - ri(25, 90) * 60000;
+        var dur = ri(8, 46) * 60000;
+        var sess = {
+          sid: "S" + (20261200 + (sidSeq++)),
+          station_id: stId,
+          pkg: pkg,
+          t0: start,
+          t1: start + dur
+        };
+        sessions.push(sess);
+
+        var fpCount = ri(1, 5);
+        var used = {};
+        for (var k = 0; k < fpCount; k++) {
+          var f = pick(FPS);
+          if (used[f.fp]) continue;
+          used[f.fp] = 1;
+          var c = f.kind === "crash" ? ri(1, 4)
+                : f.kind === "anr" ? ri(1, 3)
+                : f.kind === "exc" ? ri(2, 40)
+                : ri(5, 260);
+          errors.push({
+            ts: sess.t0 + Math.floor(rnd() * (sess.t1 - sess.t0)),
+            sid: sess.sid,
+            station_id: stId,
+            pkg: pkg,
+            fp: f.fp,
+            kind: f.kind,
+            level: f.level,
+            tag: f.tag,
+            msg: f.msg,
+            stack: f.stack,
+            hasEvidence: f.kind === "crash" || f.kind === "anr",
+            count: c
+          });
+        }
+      }
+    }
+  })();
+
+  // ---------- 工具 ----------------------------------------------------------
+  function pad(n) { return n < 10 ? "0" + n : "" + n; }
+  function ymd(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
+  function parseYmd(s) {
+    var p = String(s || "").split("-");
+    if (p.length !== 3) return null;
+    var d = new Date(+p[0], +p[1] - 1, +p[2]);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  function fmtTime(ts) {
+    var d = new Date(ts);
+    return pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  function fmtNum(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function kindLabel(k) {
+    return k === "crash" ? "崩溃" : k === "anr" ? "ANR" : k === "exc" ? "异常" : "单行";
+  }
+  var toastTimer = null;
+  function toast(text) {
+    var el = document.getElementById("toast");
+    el.textContent = text;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2600);
+  }
+
+  // ---------- 状态 ----------------------------------------------------------
+  var state = {
+    from: ymd(today),
+    to: ymd(today),
+    quickDays: 0,
+    station: "all",
+    pkg: "all",
+    kind: "all",
+    q: "",
+    view: "fp",
+    expanded: {}
+  };
+
+  // ---------- 筛选与聚合 ----------------------------------------------------
+  function rangeBounds() {
+    var a = parseYmd(state.from), b = parseYmd(state.to);
+    if (!a || !b) return null;
+    var start = a.getTime(), end = b.getTime() + DAY;
+    if (end <= start) return null;
+    return { start: start, end: end, days: Math.round((end - start) / DAY) };
+  }
+
+  function filtered() {
+    var r = rangeBounds();
+    if (!r) return [];
+    var q = state.q.trim().toLowerCase();
+    return errors.filter(function (e) {
+      if (e.ts < r.start || e.ts >= r.end) return false;
+      if (state.station !== "all" && String(e.station_id) !== state.station) return false;
+      if (state.pkg === "__unknown") { if (e.pkg) return false; }
+      else if (state.pkg !== "all" && e.pkg !== state.pkg) return false;
+      if (state.kind !== "all" && e.kind !== state.kind) return false;
+      if (q && (e.msg + " " + e.tag).toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+  }
+
+  function summarize(rows) {
+    var k = { total: 0, crash: 0, anr: 0, sessions: {}, stations: {}, fps: {}, unmatched: {} };
+    rows.forEach(function (e) {
+      k.total += e.count;
+      if (e.kind === "crash") k.crash += e.count;
+      if (e.kind === "anr") k.anr += e.count;
+      k.sessions[e.sid] = 1;
+      k.stations[e.station_id] = 1;
+      k.fps[e.fp] = 1;
+      if (e.station_id === 0) k.unmatched[e.sid] = 1;
+    });
+    return {
+      total: k.total, crash: k.crash, anr: k.anr,
+      sessions: Object.keys(k.sessions).length,
+      stations: Object.keys(k.stations).filter(function (x) { return x !== "0"; }).length,
+      fps: Object.keys(k.fps).length,
+      unmatchedSessions: Object.keys(k.unmatched).length
+    };
+  }
+
+  function groupBy(rows, keyFn) {
+    var map = {};
+    rows.forEach(function (e) {
+      var key = keyFn(e);
+      var g = map[key];
+      if (!g) {
+        g = map[key] = {
+          key: key, fp: e.fp, kind: e.kind, level: e.level, tag: e.tag, msg: e.msg,
+          station_id: e.station_id, pkg: e.pkg,
+          count: 0, sessions: {}, stations: {}, first: e.ts, last: e.ts, evidence: 0
+        };
+      }
+      g.count += e.count;
+      g.sessions[e.sid] = 1;
+      g.stations[e.station_id] = 1;
+      if (e.ts < g.first) g.first = e.ts;
+      if (e.ts > g.last) g.last = e.ts;
+      if (e.hasEvidence) g.evidence = 1;
+    });
+    return Object.keys(map).map(function (k) {
+      var g = map[k];
+      g.sessionCount = Object.keys(g.sessions).length;
+      g.stationCount = Object.keys(g.stations).filter(function (x) { return x !== "0"; }).length;
+      return g;
+    }).sort(function (a, b) { return b.count - a.count; });
+  }
+
+  function topN(rows, keyFn, labelFn, subFn, n) {
+    var map = {};
+    rows.forEach(function (e) {
+      var k = keyFn(e);
+      var g = map[k] || (map[k] = { key: k, count: 0, sessions: {} });
+      g.count += e.count;
+      g.sessions[e.sid] = 1;
+    });
+    return Object.keys(map).map(function (k) {
+      return {
+        key: k, count: map[k].count, sessions: Object.keys(map[k].sessions).length,
+        label: labelFn(k), sub: subFn ? subFn(k) : ""
+      };
+    }).sort(function (a, b) { return b.count - a.count; }).slice(0, n || 99);
+  }
+
+  // ---------- 渲染 ----------------------------------------------------------
+  function renderKpis(rows, sum) {
+    var avg = sum.sessions ? (sum.total / sum.sessions) : 0;
+    var cards = [
+      { label: "报错总数", value: fmtNum(sum.total), sub: "条 · 已剔除栈帧", cls: "" },
+      { label: "崩溃", value: fmtNum(sum.crash), sub: "FATAL / SIGSEGV", cls: "danger" },
+      { label: "ANR", value: fmtNum(sum.anr), sub: "无响应", cls: "warn" },
+      { label: "涉及会话", value: fmtNum(sum.sessions), sub: sum.sessions ? "平均 " + avg.toFixed(1) + " 条 / 会话" : "—", cls: "" },
+      { label: "涉及工位", value: fmtNum(sum.stations), sub: sum.unmatchedSessions ? "另有 " + sum.unmatchedSessions + " 个会话未关联工位" : "全部已关联", cls: "" },
+      { label: "独立指纹", value: fmtNum(sum.fps), sub: "不同问题数", cls: "" }
+    ];
+    document.getElementById("kpis").innerHTML = cards.map(function (c) {
+      return '<div class="kpi ' + c.cls + '"><span class="k-label">' + esc(c.label) +
+        '</span><strong>' + esc(c.value) + '</strong><small>' + esc(c.sub) + '</small></div>';
+    }).join("");
+  }
+
+  function renderBanners(rows, sum) {
+    var box = document.getElementById("banners");
+    var html = "";
+    if (state.station === "0") {
+      html += '<div class="notice">当前只看「未关联工位」：这些会话没有绑定测试执行（手动开会话或 Agent 自起），' +
+              '设备也不在工位配置里，因此无法归到具体工位。数据没有被隐藏。</div>';
+    }
+    if (state.pkg === "__unknown") {
+      html += '<div class="notice">当前只看「未知包名」：这些老数据的 <code>errors.pkg</code> 是空的，回填也查不到会话包名。</div>';
+    }
+    if (sum.unmatchedSessions && state.station !== "0") {
+      html += '<div class="notice warn">本次结果里有 ' + sum.unmatchedSessions +
+              ' 个会话未关联工位，已单独统计（不并入「涉及工位」）。可在工位筛选里选「未关联工位」单独查看。</div>';
+    }
+    box.innerHTML = html;
+  }
+
+  function renderTrend(rows) {
+    var r = rangeBounds();
+    var box = document.getElementById("trend");
+    var hint = document.getElementById("trend-hint");
+    if (!rows.length) {
+      box.innerHTML = '<div class="empty" style="padding:22px"><p class="dim">这段时间没有报错，趋势为空。</p></div>';
+      hint.textContent = "";
+      return;
+    }
+    var byDay = r.days > 2;
+    var bucket = byDay ? DAY : 3600000;
+    var start = byDay ? r.start : Math.floor(r.start / bucket) * bucket;
+    var slots = [];
+    var labels = [];
+    for (var t = start; t < r.end; t += bucket) {
+      slots.push({ ts: t, crash: 0, anr: 0, other: 0 });
+      var d = new Date(t);
+      labels.push(byDay ? (pad(d.getMonth() + 1) + "-" + pad(d.getDate()))
+                        : (pad(d.getHours()) + ":00"));
+    }
+    var idx = {};
+    slots.forEach(function (s, i) { idx[s.ts] = i; });
+    rows.forEach(function (e) {
+      var b = Math.floor(e.ts / bucket) * bucket;
+      var i = idx[b];
+      if (i == null) return;
+      if (e.kind === "crash") slots[i].crash += e.count;
+      else if (e.kind === "anr") slots[i].anr += e.count;
+      else slots[i].other += e.count;
+    });
+
+    var W = Math.max(320, box.clientWidth || 900);
+    var H = 200, padL = 44, padR = 10, padT = 10, padB = 26;
+    var innerW = W - padL - padR, innerH = H - padT - padB;
+    var maxV = 1;
+    slots.forEach(function (s) { maxV = Math.max(maxV, s.crash + s.anr + s.other); });
+    var step = innerW / slots.length;
+    var bw = Math.max(3, Math.min(38, step * 0.62));
+
+    var svg = ['<svg width="' + W + '" height="' + H + '" role="img" aria-label="报错趋势">'];
+    for (var g = 0; g <= 3; g++) {
+      var y = padT + innerH * g / 3;
+      var val = Math.round(maxV * (3 - g) / 3);
+      svg.push('<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y +
+               '" stroke="#eef2f7" stroke-width="1"/>');
+      svg.push('<text x="' + (padL - 6) + '" y="' + (y + 3.5) + '" text-anchor="end" font-size="10" fill="#94a3b8">' +
+               val + '</text>');
+    }
+    var labelEvery = Math.ceil(slots.length / 12);
+    slots.forEach(function (s, i) {
+      var x = padL + i * step + (step - bw) / 2;
+      var total = s.crash + s.anr + s.other;
+      var cx = padL + i * step + step / 2;
+      var tip = labels[i] + " · 崩溃 " + s.crash + " · ANR " + s.anr + " · 普通 " + s.other + " · 合计 " + total;
+      var segs = [
+        { v: s.other, color: "#2563eb" },
+        { v: s.anr, color: "#d97706" },
+        { v: s.crash, color: "#dc2626" }
+      ];
+      var acc = 0;
+      var rects = "";
+      segs.forEach(function (sg) {
+        if (!sg.v) return;
+        var h = innerH * sg.v / maxV;
+        var y2 = padT + innerH - h - innerH * acc / maxV;
+        rects += '<rect x="' + x + '" y="' + y2 + '" width="' + bw + '" height="' + h +
+                 '" fill="' + sg.color + '" rx="1"/>';
+        acc += sg.v;
+      });
+      svg.push('<g class="bar" data-tip="' + esc(tip) + '">' +
+               '<rect x="' + (padL + i * step) + '" y="' + padT + '" width="' + step + '" height="' + innerH +
+               '" fill="transparent"/>' + rects + '</g>');
+      if (i % labelEvery === 0) {
+        svg.push('<text x="' + cx + '" y="' + (H - 8) + '" text-anchor="middle" font-size="10" fill="#94a3b8">' +
+                 esc(labels[i]) + '</text>');
+      }
+    });
+    svg.push('<line x1="' + padL + '" y1="' + (padT + innerH) + '" x2="' + (W - padR) + '" y2="' +
+             (padT + innerH) + '" stroke="#cbd5e1" stroke-width="1"/>');
+    svg.push("</svg>");
+    box.innerHTML = svg.join("");
+    hint.textContent = byDay
+      ? "按自然日汇总 · 单位：条 · 跨度超过 2 天自动切日"
+      : "按小时汇总 · 单位：条 · 跨度 2 天以内按小时";
+
+    var tipEl = document.getElementById("trend-tip");
+    box.querySelectorAll("g.bar").forEach(function (g) {
+      g.addEventListener("mousemove", function (ev) {
+        var r = box.getBoundingClientRect();
+        tipEl.textContent = g.getAttribute("data-tip");
+        tipEl.style.opacity = 1;
+        tipEl.style.left = Math.max(4, ev.clientX - r.left - 90) + "px";
+        tipEl.style.top = Math.max(2, ev.clientY - r.top - 30) + "px";
+      });
+      g.addEventListener("mouseleave", function () { tipEl.style.opacity = 0; });
+    });
+  }
+
+  function topRowHtml(item, active, onClickKind) {
+    return '<button type="button" class="top-row' + (active ? " on" : "") + '" data-kind="' + onClickKind +
+      '" data-key="' + esc(item.key) + '">' +
+      '<span class="top-fill" style="width:' + item.pct + '%"></span>' +
+      '<span class="top-no">' + item.no + '</span>' +
+      '<span class="top-name">' + esc(item.label) +
+      (item.sub ? '<span class="top-sub">' + esc(item.sub) + '</span>' : "") + '</span>' +
+      '<span class="top-num">' + fmtNum(item.count) + '</span></button>';
+  }
+
+  function renderTops(rows) {
+    var fpTop = topN(rows, function (e) { return e.fp; },
+      function (k) {
+        var f = FPS.filter(function (x) { return x.fp === k; })[0] || {};
+        return (f.tag || "—") + " · " + (f.msg || k);
+      }, null, 8);
+    fpTop.forEach(function (it, i) {
+      var f = FPS.filter(function (x) { return x.fp === it.key; })[0] || {};
+      it.no = i + 1;
+      it.pct = Math.max(5, Math.round(it.count / fpTop[0].count * 100));
+      it.label = "[" + kindLabel(f.kind) + "] " + (f.tag || "—");
+      it.sub = f.msg || it.key;
+    });
+    document.getElementById("top-fp").innerHTML = fpTop.length ? fpTop.map(function (it) {
+      return topRowHtml(it, false, "fp");
+    }).join("") : '<div class="dim" style="padding:10px 4px">无数据</div>';
+
+    var pkgTop = topN(rows, function (e) { return e.pkg; }, function (k) { return k || "未知包名"; },
+      function (k) {
+        var n = rows.filter(function (e) { return e.pkg === k; }).length;
+        return n + " 个指纹行";
+      }, 6);
+    pkgTop.forEach(function (it, i) {
+      it.no = i + 1; it.pct = Math.max(5, Math.round(it.count / pkgTop[0].count * 100));
+    });
+    document.getElementById("top-pkg").innerHTML = pkgTop.length ? pkgTop.map(function (it) {
+      return topRowHtml(it, state.pkg === (it.key || "__unknown"), "pkg");
+    }).join("") : '<div class="dim" style="padding:10px 4px">无数据</div>';
+
+    var stTop = topN(rows, function (e) { return String(e.station_id); },
+      function (k) { return STATION_NAME[k] || ("工位 " + k); },
+      function (k) {
+        var ss = {};
+        rows.forEach(function (e) { if (String(e.station_id) === k) ss[e.sid] = 1; });
+        return Object.keys(ss).length + " 个会话";
+      }, 8);
+    stTop.forEach(function (it, i) {
+      it.no = i + 1; it.pct = Math.max(5, Math.round(it.count / stTop[0].count * 100));
+    });
+    document.getElementById("top-station").innerHTML = stTop.length ? stTop.map(function (it) {
+      return topRowHtml(it, state.station === it.key, "station");
+    }).join("") : '<div class="dim" style="padding:10px 4px">无数据</div>';
+  }
+
+  function fpDetailHtml(g, rows) {
+    var mine = rows.filter(function (e) { return e.fp === g.fp; });
+    var bySP = {};
+    mine.forEach(function (e) {
+      var k = e.station_id + "|" + e.pkg;
+      var o = bySP[k] || (bySP[k] = { station_id: e.station_id, pkg: e.pkg, count: 0, sessions: {} });
+      o.count += e.count; o.sessions[e.sid] = 1;
+    });
+    var spRows = Object.keys(bySP).map(function (k) { return bySP[k]; })
+      .sort(function (a, b) { return b.count - a.count; });
+    var bySess = {};
+    mine.forEach(function (e) {
+      var o = bySess[e.sid] || (bySess[e.sid] = {
+        sid: e.sid, station_id: e.station_id, pkg: e.pkg, count: 0, first: e.ts, last: e.ts
+      });
+      o.count += e.count;
+      if (e.ts < o.first) o.first = e.ts;
+      if (e.ts > o.last) o.last = e.ts;
+    });
+    var sessRows = Object.keys(bySess).map(function (k) { return bySess[k]; })
+      .sort(function (a, b) { return b.last - a.last; });
+
+    var left = ['<table class="mini"><thead><tr><th>工位</th><th>包名</th>' +
+      '<th class="num">条数</th><th class="num">会话</th></tr></thead><tbody>'];
+    spRows.forEach(function (r) {
+      left.push("<tr><td>" + (r.station_id === 0 ? '<span class="unbound">未关联工位</span>' : esc(STATION_NAME[r.station_id])) +
+        "</td><td>" + (r.pkg ? esc(r.pkg) : '<span class="unbound">未知包名</span>') +
+        '</td><td class="num">' + fmtNum(r.count) + '</td><td class="num">' +
+        Object.keys(r.sessions).length + "</td></tr>");
+    });
+    left.push("</tbody></table>");
+
+    var right = ['<table class="mini"><thead><tr><th>会话</th><th>工位</th><th class="num">条数</th>' +
+      '<th class="num">最近</th></tr></thead><tbody>'];
+    sessRows.slice(0, 8).forEach(function (r) {
+      right.push('<tr><td><a class="sess-link" data-session="' + esc(r.sid) + '">' + esc(r.sid) + "</a></td><td>" +
+        (r.station_id === 0 ? '<span class="unbound">未关联</span>' : esc(STATION_NAME[r.station_id])) +
+        '</td><td class="num">' + fmtNum(r.count) + '</td><td class="num dim">' +
+        fmtTime(r.last) + "</td></tr>");
+    });
+    right.push("</tbody></table>");
+    if (sessRows.length > 8) {
+      right.push('<div class="hint">只列最近 8 个会话，共 ' + sessRows.length + " 个</div>");
+    }
+
+    return '<div class="detail"><div class="detail-head hint" style="margin-bottom:8px">首次 ' +
+      fmtTime(g.first) + " · 最近 " + fmtTime(g.last) + " · 共 " + fmtNum(g.count) + " 条" +
+      (g.evidence ? " · 有崩溃证据包（采集机本地 crashlogs/）" : "") +
+      '</div><div class="detail-grid"><div><h4>工位 × 包名分布</h4>' + left.join("") +
+      '</div><div><h4>涉及会话</h4>' + right.join("") + "</div></div></div>";
+  }
+
+  function spDetailHtml(g, rows) {
+    var mine = rows.filter(function (e) {
+      return e.station_id === g.station_id && e.pkg === g.pkg;
+    });
+    var fps = groupBy(mine, function (e) { return e.fp; });
+    var head = '<div class="detail"><div class="detail-head hint" style="margin-bottom:8px">' +
+      esc(STATION_NAME[g.station_id]) + " · " + esc(g.pkg || "未知包名") + " · 共 " +
+      fmtNum(g.count) + " 条 / " + fps.length + " 个指纹</div>";
+    var t = ['<table class="mini"><thead><tr><th>类型</th><th>TAG</th><th>消息</th>' +
+      '<th class="num">条数</th><th class="num">最近</th></tr></thead><tbody>'];
+    fps.slice(0, 10).forEach(function (f) {
+      t.push('<tr><td><span class="kind ' + f.kind + '">' + kindLabel(f.kind) + "</span></td><td>" +
+        '<span class="tagchip">' + esc(f.tag || "—") + "</span></td><td>" + esc(f.msg) +
+        '</td><td class="num">' + fmtNum(f.count) + '</td><td class="num dim">' +
+        fmtTime(f.last) + "</td></tr>");
+    });
+    t.push("</tbody></table>");
+    if (fps.length > 10) t.push('<div class="hint">只列前 10 个指纹，共 ' + fps.length + " 个</div>");
+    return head + t.join("") + "</div>";
+  }
+
+  function renderList(rows) {
+    var wrap = document.getElementById("list-wrap");
+    var meta = document.getElementById("list-meta");
+    if (!rows.length) {
+      meta.textContent = "0 行";
+      wrap.innerHTML = '<div class="empty">' +
+        "<h4>当前筛选条件下没有报错</h4>" +
+        "<p>可以试试放宽时间范围或清除筛选。</p>" +
+        '<button class="btn primary" style="margin-top:10px" id="empty-reset">清除筛选</button></div>';
+      var b = document.getElementById("empty-reset");
+      if (b) b.addEventListener("click", resetFilters);
+      return;
+    }
+
+    if (state.view === "fp") {
+      var groups = groupBy(rows, function (e) { return e.fp; });
+      meta.textContent = groups.length + " 个指纹 · " + fmtNum(summarize(rows).total) + " 条";
+      var html = ['<table class="grid"><thead><tr><th style="width:64px">类型</th>' +
+        '<th style="width:42px">级别</th><th style="width:120px">TAG</th><th>消息</th>' +
+        '<th class="num" style="width:64px">次数</th><th class="num" style="width:72px">涉及会话</th>' +
+        '<th class="num" style="width:72px">涉及工位</th><th class="num" style="width:92px">最近</th>' +
+        '<th style="width:44px">证据</th></tr></thead><tbody>'];
+      groups.forEach(function (g) {
+        var open = !!state.expanded[g.key];
+        html.push('<tr class="row' + (open ? " open" : "") + '" data-view="fp" data-key="' + esc(g.key) + '">' +
+          '<td><span class="kind ' + g.kind + '">' + kindLabel(g.kind) + "</span></td>" +
+          '<td><span class="lvl' + (g.level === "W" ? " w" : "") + '">' + esc(g.level) + "</span></td>" +
+          '<td><span class="tagchip">' + esc(g.tag || "—") + "</span></td>" +
+          '<td class="msg" title="' + esc(g.msg) + '">' + esc(g.msg) + "</td>" +
+          '<td class="num">' + fmtNum(g.count) + "</td>" +
+          '<td class="num">' + g.sessionCount + "</td>" +
+          '<td class="num">' + (g.stationCount || '<span class="dim">0</span>') + "</td>" +
+          '<td class="num dim">' + fmtTime(g.last) + "</td>" +
+          '<td class="dim">' + (g.evidence ? "有" : "—") + "</td></tr>");
+        if (open) {
+          html.push('<tr class="detail-row"><td colspan="9">' + fpDetailHtml(g, rows) + "</td></tr>");
+        }
+      });
+      html.push("</tbody></table>");
+      wrap.innerHTML = html.join("");
+    } else {
+      var sgroups = groupBy(rows, function (e) { return e.station_id + "|" + e.pkg; });
+      meta.textContent = sgroups.length + " 个工位/包名组合 · " + fmtNum(summarize(rows).total) + " 条";
+      var h2 = ['<table class="grid"><thead><tr><th style="width:170px">工位</th><th>包名</th>' +
+        '<th class="num" style="width:70px">报错数</th><th class="num" style="width:64px">崩溃</th>' +
+        '<th class="num" style="width:64px">ANR</th><th class="num" style="width:64px">会话</th>' +
+        '<th class="num" style="width:64px">指纹</th><th>Top 指纹</th>' +
+        '<th class="num" style="width:92px">最近</th></tr></thead><tbody>'];
+      sgroups.forEach(function (g) {
+        var mine = rows.filter(function (e) { return e.station_id === g.station_id && e.pkg === g.pkg; });
+        var crash = 0, anr = 0, fpSet = {}, sessSet = {};
+        mine.forEach(function (e) {
+          if (e.kind === "crash") crash += e.count;
+          if (e.kind === "anr") anr += e.count;
+          fpSet[e.fp] = 1; sessSet[e.sid] = 1;
+        });
+        var topFp = groupBy(mine, function (e) { return e.fp; })[0] || {};
+        var open = !!state.expanded[g.key];
+        h2.push('<tr class="row' + (open ? " open" : "") + '" data-view="sp" data-key="' + esc(g.key) + '">' +
+          "<td>" + (g.station_id === 0 ? '<span class="unbound">未关联工位</span>' : esc(STATION_NAME[g.station_id])) + "</td>" +
+          "<td>" + (g.pkg ? esc(g.pkg) : '<span class="unbound">未知包名</span>') + "</td>" +
+          '<td class="num"><strong>' + fmtNum(g.count) + "</strong></td>" +
+          '<td class="num' + (crash ? '" style="color:#b91c1c;font-weight:600"' : ' dim"') + ">" + fmtNum(crash) + "</td>" +
+          '<td class="num' + (anr ? '" style="color:#b45309;font-weight:600"' : ' dim"') + ">" + fmtNum(anr) + "</td>" +
+          '<td class="num">' + Object.keys(sessSet).length + "</td>" +
+          '<td class="num">' + Object.keys(fpSet).length + "</td>" +
+          '<td class="msg"><span class="tagchip">' + esc(topFp.tag || "—") + "</span> " +
+          esc(topFp.msg || "") + "</td>" +
+          '<td class="num dim">' + fmtTime(g.last) + "</td></tr>");
+        if (open) {
+          h2.push('<tr class="detail-row"><td colspan="9">' + spDetailHtml(g, rows) + "</td></tr>");
+        }
+      });
+      h2.push("</tbody></table>");
+      wrap.innerHTML = h2.join("");
+    }
+  }
+
+  function renderEmptyPage() {
+    document.getElementById("kpis").innerHTML = "";
+    document.getElementById("top-fp").innerHTML = "";
+    document.getElementById("top-pkg").innerHTML = "";
+    document.getElementById("top-station").innerHTML = "";
+    document.getElementById("trend").innerHTML = "";
+    document.getElementById("trend-hint").textContent = "";
+    document.getElementById("list-meta").textContent = "0 行";
+    document.getElementById("list-wrap").innerHTML =
+      '<div class="empty"><h4>这段时间没有采集到报错</h4>' +
+      "<p>" + esc(state.from) + " ~ " + esc(state.to) + " 没有任何报错数据。常见原因：</p>" +
+      "<ul><li>工位没开 logcat 报错采集（启动参数 <code>--run-logcat-devices</code> 未包含该设备）</li>" +
+      "<li>这段时间没有任何工位在执行，或执行端 / Agent 离线</li>" +
+      "<li>数据超过保留期已被清理（服务端 <code>--keep-days</code>）</li></ul>" +
+      '<div><button class="btn primary" id="widen">放宽到近 7 天</button> ' +
+      '<button class="btn" id="empty-reset2">重置筛选</button></div></div>';
+    var w = document.getElementById("widen");
+    if (w) w.addEventListener("click", function () {
+      setQuick(7);
+      apply();
+    });
+    var r2 = document.getElementById("empty-reset2");
+    if (r2) r2.addEventListener("click", resetFilters);
+  }
+
+  // ---------- 交互 ----------------------------------------------------------
+  function apply() {
+    var rows = filtered();
+    var sum = summarize(rows);
+    if (!rows.length) {
+      renderBanners(rows, sum);
+      renderEmptyPage();
+      return;
+    }
+    renderBanners(rows, sum);
+    renderKpis(rows, sum);
+    renderTrend(rows);
+    renderTops(rows);
+    renderList(rows);
+  }
+
+  function setQuick(days) {
+    state.quickDays = days;
+    var from, to;
+    if (days === 0) {
+      from = to = ymd(today);
+    } else if (days === 1) {
+      from = to = ymd(dayDate(1));
+    } else {
+      from = ymd(dayDate(days - 1));
+      to = ymd(today);
+    }
+    state.from = from;
+    state.to = to;
+    document.getElementById("f-from").value = from;
+    document.getElementById("f-to").value = to;
+    document.querySelectorAll("#quick button").forEach(function (b) {
+      b.classList.toggle("on", +b.getAttribute("data-days") === days);
+    });
+  }
+
+  function resetFilters() {
+    state.station = "all";
+    state.pkg = "all";
+    state.kind = "all";
+    state.q = "";
+    state.expanded = {};
+    document.getElementById("f-station").value = "all";
+    document.getElementById("f-pkg").value = "all";
+    document.getElementById("f-kind").value = "all";
+    document.getElementById("f-q").value = "";
+    setQuick(0);
+    apply();
+  }
+
+  function initSelects() {
+    var st = ['<option value="all">全部工位</option>'];
+    STATIONS.forEach(function (s) { st.push('<option value="' + s.id + '">' + esc(s.name) + "</option>"); });
+    st.push('<option value="0">未关联工位</option>');
+    document.getElementById("f-station").innerHTML = st.join("");
+
+    var pk = ['<option value="all">全部包名</option>'];
+    PKGS.forEach(function (p) { pk.push('<option value="' + esc(p) + '">' + esc(p) + "</option>"); });
+    pk.push('<option value="__unknown">未知包名</option>');
+    document.getElementById("f-pkg").innerHTML = pk.join("");
+  }
+
+  function bind() {
+    document.getElementById("quick").addEventListener("click", function (ev) {
+      var b = ev.target.closest("button[data-days]");
+      if (!b) return;
+      setQuick(+b.getAttribute("data-days"));
+      apply();
+    });
+    document.getElementById("f-from").addEventListener("change", function () {
+      state.from = this.value;
+      document.querySelectorAll("#quick button").forEach(function (b) { b.classList.remove("on"); });
+    });
+    document.getElementById("f-to").addEventListener("change", function () {
+      state.to = this.value;
+      document.querySelectorAll("#quick button").forEach(function (b) { b.classList.remove("on"); });
+    });
+    document.getElementById("f-station").addEventListener("change", function () {
+      state.station = this.value; state.expanded = {}; apply();
+    });
+    document.getElementById("f-pkg").addEventListener("change", function () {
+      state.pkg = this.value; state.expanded = {}; apply();
+    });
+    document.getElementById("f-kind").addEventListener("change", function () {
+      state.kind = this.value; state.expanded = {}; apply();
+    });
+    document.getElementById("f-q").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { state.q = this.value; state.expanded = {}; apply(); }
+    });
+    document.getElementById("btn-query").addEventListener("click", function () {
+      state.q = document.getElementById("f-q").value;
+      state.from = document.getElementById("f-from").value;
+      state.to = document.getElementById("f-to").value;
+      state.expanded = {};
+      apply();
+    });
+    document.getElementById("btn-reset").addEventListener("click", resetFilters);
+    document.getElementById("btn-refresh").addEventListener("click", function () {
+      apply();
+      toast("原型：真实实现会重新请求 /api/test/errors/board");
+    });
+    document.getElementById("btn-export").addEventListener("click", function () {
+      toast("原型：导出将按当前筛选条件生成 CSV（真实实现走服务端导出）");
+    });
+
+    document.getElementById("view-tabs").addEventListener("click", function (ev) {
+      var b = ev.target.closest("button[data-view]");
+      if (!b) return;
+      state.view = b.getAttribute("data-view");
+      state.expanded = {};
+      document.querySelectorAll("#view-tabs button").forEach(function (x) {
+        x.classList.toggle("on", x === b);
+      });
+      apply();
+    });
+
+    // 明细行展开 / 下钻
+    document.getElementById("list-wrap").addEventListener("click", function (ev) {
+      var sess = ev.target.closest("[data-session]");
+      if (sess) {
+        var sid = sess.getAttribute("data-session");
+        toast("原型：将跳转监控台回放 /?session=" + sid + "#session=" + sid);
+        return;
+      }
+      var row = ev.target.closest("tr.row");
+      if (row) {
+        var key = row.getAttribute("data-key");
+        if (state.expanded[key]) delete state.expanded[key];
+        else state.expanded[key] = 1;
+        renderList(filtered());
+      }
+    });
+
+    // Top 榜点击 → 加筛选
+    function bindTop(id, kind) {
+      document.getElementById(id).addEventListener("click", function (ev) {
+        var b = ev.target.closest("button.top-row");
+        if (!b) return;
+        var key = b.getAttribute("data-key");
+        if (kind === "station") {
+          state.station = (state.station === key) ? "all" : key;
+          document.getElementById("f-station").value = state.station;
+        } else if (kind === "pkg") {
+          var v = key === "" ? "__unknown" : key;
+          state.pkg = (state.pkg === v) ? "all" : v;
+          document.getElementById("f-pkg").value = state.pkg;
+        } else if (kind === "fp") {
+          var f = FPS.filter(function (x) { return x.fp === key; })[0];
+          if (f) {
+            state.kind = (state.kind === f.kind) ? "all" : f.kind;
+            document.getElementById("f-kind").value = state.kind;
+            state.q = "";
+            document.getElementById("f-q").value = "";
+          }
+        }
+        state.expanded = {};
+        apply();
+      });
+    }
+    bindTop("top-fp", "fp");
+    bindTop("top-pkg", "pkg");
+    bindTop("top-station", "station");
+
+    var rt = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(rt);
+      rt = setTimeout(function () { renderTrend(filtered()); }, 180);
+    });
+  }
+
+  initSelects();
+  setQuick(0);
+  bind();
+  apply();
+})();
+</script>
+</body>
+</html>
