@@ -302,6 +302,52 @@ def shared_navigation_check():
         len(expect_roles["tester"]))
 
 
+def check_bug_flow_migration():
+    """老库增量迁移：补列 + stage 回填 + stage/state 巡检，不重建表。"""
+    tmp = Path(tempfile.mkdtemp(prefix="perfbox-migrate-"))
+    path = tmp / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+    CREATE TABLE bugs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT, description TEXT, severity TEXT, state TEXT,
+        source TEXT, run_id TEXT, case_id INTEGER, version_id INTEGER,
+        project_id INTEGER, case_no_snapshot TEXT, case_title_snapshot TEXT,
+        module_snapshot TEXT, reporter_person_id INTEGER,
+        assignee_person_id INTEGER, client_uid TEXT, resolution TEXT,
+        probability TEXT, probability_detail TEXT, environment TEXT,
+        created_at REAL, updated_at REAL, closed_at REAL DEFAULT 0,
+        deleted_at REAL DEFAULT 0, bug_no TEXT
+    );
+    """)
+    conn.execute("INSERT INTO bugs(title,state,created_at,updated_at,closed_at,"
+                 "deleted_at) VALUES('修复中','fixing',100,100,0,0)")
+    conn.execute("INSERT INTO bugs(title,state,created_at,updated_at,closed_at,"
+                 "deleted_at) VALUES('已关闭','closed',300,300,200,0)")
+    conn.execute("INSERT INTO bugs(title,state,created_at,updated_at,closed_at,"
+                 "deleted_at) VALUES('已拒绝','rejected',400,400,0,0)")
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    rows = {r["title"]: dict(r) for r in store.db.execute(
+        "SELECT * FROM bugs").fetchall()}
+    ok = (rows["修复中"]["stage"] == "sent"
+          and rows["已关闭"]["stage"] == "closed"
+          and abs(float(rows["已关闭"]["stage_since"]) - 200) < 0.01
+          and rows["已拒绝"]["stage"] == "review_rejected"
+          and rows["修复中"]["state"] == "fixing")
+    # stage 是真相：手工把 state 改脏后重启应被巡检改回。
+    store.db.execute("UPDATE bugs SET stage='closed', state='fixing' "
+                     "WHERE title='修复中'")
+    store.db.commit()
+    store.db.close()
+    store2 = Store(path)
+    fixed = store2.get_bug(rows["修复中"]["id"])
+    ok = ok and fixed.get("state") == "closed"
+    store2.db.close()
+    return ok, "rows=%s" % rows
+
+
 def main():
     global PORT, TOKEN, BASE
     PORT = pick_port()
@@ -374,6 +420,8 @@ def main():
                               (" - " + detail) if detail else ""))
 
     try:
+        mig_ok, mig_msg = check_bug_flow_migration()
+        check("legacy DB gets bug flow columns and stage backfill", mig_ok, mig_msg)
         check("server health", wait_health())
         if not checks[-1][1]:
             return 1
@@ -1188,6 +1236,7 @@ def main():
         st, _, body = api("POST", "/api/test/stations", {"name": "自测工位-" + tag, "device": dev0})
         station = json.loads(body)
         sid = station.get("id")
+        station_row_id = int(sid or 0)
         st_run, _, body_run = api("POST", "/api/test/runs", {
             "case_id": cid, "person_id": pid, "station_id": sid, "assignment_id": aid,
             "version_id": avid, "executor_version": "1.2.0", "executor_code": 10200})
@@ -1873,9 +1922,9 @@ def main():
               and reg.get("assignment_id") == reg.get("id"),
               "status=%s person=%s reporter=%s" %
               (st_reg, reg.get("person_id"), bug.get("reporter_person_id")))
-        check("regression station falls back to the source run station",
-              int(reg.get("station_id") or 0) == sid,
-              "station=%s expected=%s" % (reg.get("station_id"), sid))
+        check("regression assignment only picks a person (station left empty)",
+              int(reg.get("station_id") or 0) == 0,
+              "station=%s expected=0" % reg.get("station_id"))
         reg_aid = reg.get("id")
 
         # 「没工位的回归仍下发本人」放到文件末尾验证：带 station_id 的请求
@@ -1927,7 +1976,9 @@ def main():
         passed_bug = json.loads(pass_body).get("bug") or {}
         _, _, ev_body = api_auth("GET", "/api/test/bugs/%s" % bug["id"])
         evs = json.loads(ev_body).get("events") or []
-        reg_ev = next((e for e in evs if e.get("event_type") == "regression"), {})
+        reg_ev = next((e for e in reversed(evs)
+                       if e.get("event_type") == "regression"
+                       and e.get("to_state") in ("closed", "fixing")), {})
         check("regression pass closes the bug with a regression event + run_id",
               st_pass == 200 and passed_bug.get("state") == "closed"
               and reg_ev.get("to_state") == "closed"
@@ -1935,6 +1986,152 @@ def main():
               "status=%s state=%s event=%s run=%s" %
               (st_pass, passed_bug.get("state"), reg_ev.get("to_state"),
                reg_ev.get("run_id")))
+
+        # ---- V1 缺陷流程：审核 / 批次 / 回填 / 重开 / 作废 ---------------
+        st_cust, _, cust_body = api_auth("POST", "/api/test/bug-customers", {
+            "name": "自测客户-" + tag, "code": "CUS"})
+        cust = (json.loads(cust_body) or {}).get("customer") or {}
+        check("V1 customer registry create",
+              st_cust == 201 and bool(cust.get("id")),
+              "status=%s body=%s" % (st_cust, cust_body[:80]))
+
+        st_fb, _, fb_body = api_auth("POST", "/api/test/bugs", {
+            "title": "流程缺陷-" + tag, "severity": "major",
+            "description": "V1 手动闭环", "version_id": avid})
+        flow_bug = (json.loads(fb_body) or {}).get("bug") or {}
+        fid = int(flow_bug.get("id") or 0)
+        check("manual bug stores the selected version",
+              st_fb == 201 and int(flow_bug.get("version_id") or 0) == avid
+              and flow_bug.get("stage") == "pending_review",
+              "status=%s version=%s stage=%s" %
+              (st_fb, flow_bug.get("version_id"), flow_bug.get("stage")))
+
+        st_rv, _, rv_body = api_auth(
+            "POST", "/api/test/bugs/%s/review" % fid,
+            {"decision": "approve", "severity": "critical"})
+        rv_bug = (json.loads(rv_body) or {}).get("bug") or {}
+        check("review approve moves to to_send and corrects severity",
+              st_rv == 200 and rv_bug.get("stage") == "to_send"
+              and rv_bug.get("severity") == "critical",
+              "status=%s stage=%s sev=%s" %
+              (st_rv, rv_bug.get("stage"), rv_bug.get("severity")))
+        st_rv2, _, _ = api_auth(
+            "POST", "/api/test/bugs/%s/review" % fid, {"decision": "approve"})
+        check("reviewing the same bug twice returns not_reviewable",
+              st_rv2 == 409, "status=%s" % st_rv2)
+
+        st_bt, _, bt_body = api_auth("POST", "/api/test/bug-batches", {
+            "customer_id": cust.get("id"), "version_id": avid,
+            "bug_ids": [fid]})
+        batch = (json.loads(bt_body) or {}).get("batch") or {}
+        flow_bid = int(batch.get("id") or 0)
+        check("send-customer batch is created as draft",
+              st_bt == 201 and flow_bid > 0 and batch.get("state") == "draft"
+              and batch.get("item_count") == 1,
+              "status=%s body=%s" % (st_bt, bt_body[:100]))
+
+        st_exp, exp_hdr, exp_blob = api_auth(
+            "GET", "/api/test/bug-batches/%s/export?format=xlsx" % flow_bid)
+        check("batch export returns a real xlsx",
+              st_exp == 200 and exp_blob[:2] == b"PK",
+              "status=%s bytes=%s" % (st_exp, len(exp_blob)))
+
+        st_sb, _, sb_body = api_auth(
+            "POST", "/api/test/bug-batches/%s/submit" % flow_bid, {})
+        sb_bug = (json.loads(sb_body) or {}).get("items") or []
+        check("batch submit moves its bugs to sent",
+              st_sb == 200 and sb_bug
+              and sb_bug[0].get("bug_stage") == "sent",
+              "status=%s stage=%s" %
+              (st_sb, (sb_bug[0] or {}).get("bug_stage") if sb_bug else ""))
+
+        st_ext, _, ext_body = api_auth(
+            "POST", "/api/test/bugs/%s/external" % fid,
+            {"issue_no": "CUS-1001", "status": "sent"})
+        ext_bug = (json.loads(ext_body) or {}).get("bug") or {}
+        check("single bug issue number fill keeps sent stage",
+              st_ext == 200 and ext_bug.get("external_issue_no") == "CUS-1001"
+              and ext_bug.get("stage") == "sent",
+              "status=%s issue=%s stage=%s" %
+              (st_ext, ext_bug.get("external_issue_no"), ext_bug.get("stage")))
+
+        st_dup, _, dup_body = api_auth(
+            "POST", "/api/test/bugs/%s/external" % fid,
+            {"issue_no": "CUS-2002", "status": "sent"})
+        check("a bug cannot open a second customer issue without replace",
+              st_dup == 409
+              and (json.loads(dup_body) or {}).get("error") == "bug_link_exists",
+              "status=%s body=%s" % (st_dup, dup_body[:100]))
+
+        _, _, flow_detail = api_auth("GET", "/api/test/bugs/%s" % fid)
+        flow_bug = (json.loads(flow_detail) or {}).get("bug") or {}
+        st_fill, _, fill_body = api_auth(
+            "POST", "/api/test/bug-batches/%s/issues" % flow_bid,
+            {"pairs": [{"bug_no": flow_bug.get("bug_no"),
+                        "issue_no": "CUS-1001"}], "status": "fixed"})
+        fill_bug = (json.loads(
+            api_auth("GET", "/api/test/bugs/%s" % fid)[2]) or {}).get("bug") or {}
+        check("batch fill fixed moves the bug to to_regress",
+              st_fill == 200 and (json.loads(fill_body) or {}).get("updated") == 1
+              and fill_bug.get("stage") == "to_regress",
+              "status=%s stage=%s body=%s" %
+              (st_fill, fill_bug.get("stage"), fill_body[:100]))
+
+        st_ro, _, ro_body = api_auth(
+            "POST", "/api/test/bugs/%s/reopen" % bug["id"],
+            {"reason": "客户又复现", "to": "to_regress"})
+        ro_bug = (json.loads(ro_body) or {}).get("bug") or {}
+        check("closed bug reopens to to_regress with a reason",
+              st_ro == 200 and ro_bug.get("stage") == "to_regress"
+              and int(ro_bug.get("reopened_count") or 0) >= 1,
+              "status=%s stage=%s reopened=%s" %
+              (st_ro, ro_bug.get("stage"), ro_bug.get("reopened_count")))
+
+        st_cn, _, cn_body = api_auth(
+            "POST", "/api/test/bugs/%s/cancel" % bug["id"],
+            {"reason": "需求取消"})
+        cn_bug = (json.loads(cn_body) or {}).get("bug") or {}
+        check("bug cancel requires a reason and lands in cancelled",
+              st_cn == 200 and cn_bug.get("stage") == "cancelled"
+              and cn_bug.get("state") == "rejected",
+              "status=%s stage=%s state=%s" %
+              (st_cn, cn_bug.get("stage"), cn_bug.get("state")))
+        st_cn2, _, _ = api_auth(
+            "POST", "/api/test/bugs/%s/cancel" % bug["id"], {"reason": "再次作废"})
+        check("cancelled bug cannot be cancelled twice", st_cn2 == 409,
+              "status=%s" % st_cn2)
+
+        st_met, _, met_body = api_auth(
+            "GET", "/api/test/bug-metrics?project_id=%s" % pid0)
+        metrics = json.loads(met_body) or {}
+        check("bug flow metrics returns a cutoff and no fabricated averages",
+              st_met == 200 and metrics.get("cutoff", 0) > 0
+              and "avg_review_hours" in metrics,
+              "status=%s body=%s" % (st_met, met_body[:120]))
+
+        tester_principal = {"role": "tester", "person_id": pid,
+                            "legacy": False}
+        lead_principal = {"role": "lead", "person_id": pid, "legacy": False}
+        admin_principal = {"role": "admin", "person_id": pid, "legacy": False}
+        perm_cases = [
+            (tester_principal, "GET", "bugs/stages", ""),
+            (tester_principal, "POST", "bugs/%s/submit" % fid, ""),
+            (tester_principal, "PUT", "bugs/%s" % fid, ""),
+            (tester_principal, "POST", "bugs/%s/review" % fid, "forbidden"),
+            (tester_principal, "POST", "bug-batches", "forbidden"),
+            (tester_principal, "POST", "regressions/assign", "forbidden"),
+            (lead_principal, "POST", "bugs/%s/review" % fid, ""),
+            (lead_principal, "POST", "bug-batches", ""),
+            (lead_principal, "POST", "bug-customers", "forbidden"),
+            (lead_principal, "DELETE", "bugs/%s" % fid, "forbidden"),
+            (admin_principal, "DELETE", "bugs/%s" % fid, ""),
+            (admin_principal, "POST", "bug-customers", ""),
+        ]
+        perm_bad = [(p[0]["role"], p[1], p[2], p[3],
+                     testapi._permission_problem(*p[:3]))
+                    for p in perm_cases
+                    if testapi._permission_problem(*p[:3]) != p[3]]
+        check("V1 permissions match design 6.3", not perm_bad, "bad=%s" % perm_bad)
 
         stats_after = json.loads(api_auth("GET", "/api/test/stats/summary")[2])
         check("regression runs stay out of executed/pass-rate stats",
@@ -3902,12 +4099,80 @@ def main():
 
         st_a4run, _, a4run_body = api(
             "POST", "/api/test/assignments/%s/rerun" % a4_id, {})
+        check("regression rerun without a station is rejected",
+              st_a4run == 400
+              and json.loads(a4run_body).get("error") == "station_id_required",
+              "status=%s body=%s" % (st_a4run, a4run_body[:80]))
+
+        _, _, sl0_body = api_auth("GET", "/api/test/stations")
+        sl0 = json.loads(sl0_body) or {}
+        bound_devices = {s.get("device") for s in (sl0.get("stations") or [])}
+        free_device = next((d.get("device") for d in (sl0.get("devices") or [])
+                            if d.get("agent_online")
+                            and d.get("device") not in bound_devices), "")
+        st_st2, _, st2_body = (0, {}, b"{}") if not free_device else api_auth(
+            "POST", "/api/test/stations", {
+                "name": "自测回归工位-" + tag, "device": free_device})
+        sid2 = (json.loads(st2_body) or {}).get("id") or 0
+        if st_st2 != 201:
+            # 没有第二台在线设备时，退回已存在工位列表里的第二台；仍没有就跳过。
+            other = next((s for s in (sl0.get("stations") or [])
+                          if int(s.get("id") or 0) != station_row_id), {})
+            sid2 = int(other.get("id") or 0)
+        check("second station available for regression station switching",
+              sid2 > 0,
+              "status=%s body=%s" % (st_st2, st2_body[:80]))
+
+        st_a4run, _, a4run_body = api(
+            "POST", "/api/test/assignments/%s/rerun" % a4_id,
+            {"station_id": station_row_id})
         a4run = json.loads(a4run_body)
-        check("regression rerun without a station falls back to the owner's station",
+        check("regression run records the station chosen at start",
               st_a4run == 201 and a4run.get("kind") == "regression"
-              and bool(a4run.get("run_id")),
-              "status=%s run=%s" % (st_a4run, a4run.get("run_id")))
+              and (a4run.get("station") or {}).get("id") == station_row_id,
+              "status=%s station=%s expected=%s" %
+              (st_a4run, (a4run.get("station") or {}).get("id"), station_row_id))
         api("POST", "/api/test/runs/%s/cancel" % a4run.get("run_id"), {})
+
+        st_a4run2, _, a4run2_body = api(
+            "POST", "/api/test/assignments/%s/rerun" % a4_id,
+            {"station_id": sid2})
+        a4run2 = json.loads(a4run2_body)
+        check("switching station records the new station on the new run",
+              st_a4run2 == 201
+              and (a4run2.get("station") or {}).get("id") == sid2,
+              "status=%s station=%s expected=%s" %
+              (st_a4run2, (a4run2.get("station") or {}).get("id"), sid2))
+        api("POST", "/api/test/runs/%s/cancel" % a4run2.get("run_id"), {})
+
+        st_nb, _, nb_body = api_auth("POST", "/api/test/bugs", {
+            "title": "批量回归分配-" + tag, "severity": "major",
+            "description": "批量分配只选人"})
+        nb_id = (json.loads(nb_body).get("bug") or {}).get("id") or 0
+        for want in ("confirmed", "fixing", "verifying"):
+            api_auth("POST", "/api/test/bugs/%s/state" % nb_id, {"state": want})
+        st_ba, _, ba_body = api_auth("POST", "/api/test/regressions/assign", {
+            "bug_ids": [nb_id], "person_id": pid2})
+        ba_data = json.loads(ba_body)
+        ba_reg = (ba_data.get("assigned") or [{}])[0].get("assignment") or {}
+        check("batch regression assignment picks a person without a station",
+              st_ba in (200, 201) and ba_data.get("count") == 1
+              and int(ba_reg.get("station_id") or 0) == 0,
+              "status=%s count=%s station=%s" %
+              (st_ba, ba_data.get("count"), ba_reg.get("station_id")))
+        if ba_reg.get("id"):
+            api("DELETE", "/api/test/assignments/%s" % ba_reg["id"], {})
+
+        st_legacy, _, legacy_body = api_auth(
+            "POST", "/api/test/bugs/%s/regression" % nb_id,
+            {"person_id": pid2, "station_id": station_row_id, "reassign": True})
+        legacy_reg = json.loads(legacy_body).get("assignment") or {}
+        check("historical regression assignment with a station still works",
+              st_legacy == 201
+              and int(legacy_reg.get("station_id") or 0) == station_row_id,
+              "status=%s station=%s" % (st_legacy, legacy_reg.get("station_id")))
+        if legacy_reg.get("id"):
+            api("DELETE", "/api/test/assignments/%s" % legacy_reg["id"], {})
 
         return 0 if all(ok for _, ok, _ in checks) else 1
     finally:

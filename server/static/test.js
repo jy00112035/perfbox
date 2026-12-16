@@ -43,6 +43,11 @@
     permissions: (SESSION && SESSION.permissions) || null,
     bugs: [], bugPage: 1, bugTotal: 0, bugFilters: {}, bugFocus: null,
     bugNewRunId: '', bugRegression: {},
+    bugStage: '', bugView: 'list', bugSelected: new Set(),
+    bugStages: {}, bugCustomers: [], bugBatches: [],
+    batchPage: 1, batchTotal: 0, batchId: 0, batchSelected: [],
+    reviewQueue: [], reviewIndex: 0, reviewBug: null,
+    reasonAction: null, regView: 'list', regBoardSelected: new Set(),
     regressions: [], regPage: 1, regTotal: 0,
     accounts: [], accountRoles: [],
     stats: null,
@@ -144,6 +149,31 @@
   const BUG_STATE_TEXT = {
     pending: '待确认', confirmed: '已确认', fixing: '修复中',
     verifying: '待验证', closed: '已关闭', rejected: '已拒绝',
+  };
+  const BUG_STAGE_TEXT = {
+    pending_review: '待审核', review_rejected: '审核驳回', to_send: '待送客户',
+    sent: '客户修复中', customer_rejected: '客户拒绝/不修', to_regress: '待回归',
+    regressing: '回归中', regress_failed: '回归不通过', closed: '已关闭',
+    cancelled: '已作废',
+  };
+  const BUG_STAGE_ORDER = ['pending_review', 'review_rejected', 'to_send', 'sent',
+    'customer_rejected', 'to_regress', 'regressing', 'regress_failed', 'closed',
+    'cancelled'];
+  const STAGE_OVERDUE_SECONDS = {
+    pending_review: 24 * 3600, to_send: 24 * 3600, sent: 7 * 86400,
+    to_regress: 48 * 3600,
+  };
+  const REVIEW_REASON_TEXT = {
+    duplicate: '重复缺陷', not_reproducible: '无法复现', info_missing: '信息不足',
+    not_a_bug: '非缺陷', out_of_scope: '不属于本版本', other: '其他',
+  };
+  const LINK_STATE_TEXT = {
+    pending: '待送出', sent: '修复中', fixed: '已修复', rejected: '拒绝/不修',
+    superseded: '已替代',
+  };
+  const BATCH_STATE_TEXT = {
+    draft: '草稿', sent: '已送出', partial: '部分回填', done: '已完成',
+    cancelled: '已作废',
   };
   const SEVERITY_TEXT = {
     blocker: '致命', critical: '严重', major: '一般', minor: '轻微', trivial: '提示',
@@ -4535,6 +4565,11 @@
     return state.role === 'admin' || state.role === 'lead';
   }
 
+  function can(key) {
+    if (!state.me || state.me.legacy) return true;
+    return !!(state.permissions && state.permissions[key]);
+  }
+
   function versionOptions(projectId, keep) {
     const list = state.versions.filter((v) => !projectId || v.project_id === projectId);
     return ['<option value="">全部版本</option>'].concat(list.map((v) =>
@@ -4573,6 +4608,50 @@
             (c.title || '')) + '</option>')).join('');
       bnCase.value = keep;
     }
+    const bnVer = $('bn-version');
+    if (bnVer) {
+      const keep = bnVer.value;
+      bnVer.innerHTML = ['<option value="">不指定版本</option>'].concat(
+        (state.versions || []).map((v) =>
+          '<option value="' + v.id + '">' + esc(v.name) +
+          (v.kind === 'baseline' ? '（基线）' : '') + '</option>')).join('');
+      if (Array.from(bnVer.options).some((o) => o.value === keep)) bnVer.value = keep;
+    }
+    const cust = $('bug-customer');
+    if (cust) {
+      const keep = cust.value;
+      cust.innerHTML = ['<option value="">全部客户</option>'].concat(
+        (state.bugCustomers || []).map((c) =>
+          '<option value="' + c.id + '">' + esc(c.name) + '</option>')).join('');
+      if (Array.from(cust.options).some((o) => o.value === keep)) cust.value = keep;
+    }
+    const batch = $('bug-batch');
+    if (batch) {
+      const keep = batch.value;
+      batch.innerHTML = ['<option value="">全部批次</option>'].concat(
+        (state.bugBatches || []).map((b) =>
+          '<option value="' + b.id + '">' + esc(b.batch_no || ('#' + b.id)) +
+          '</option>')).join('');
+      if (Array.from(batch.options).some((o) => o.value === keep)) batch.value = keep;
+    }
+    const bc = $('batch-customer-filter');
+    if (bc) {
+      const keep = bc.value;
+      bc.innerHTML = ['<option value="">全部客户</option>'].concat(
+        (state.bugCustomers || []).map((c) =>
+          '<option value="' + c.id + '">' + esc(c.name) + '</option>')).join('');
+      if (Array.from(bc.options).some((o) => o.value === keep)) bc.value = keep;
+    }
+    ['bb-customer', 'bx-customer'].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      const keep = el.value;
+      el.innerHTML = (id === 'bx-customer'
+        ? ['<option value="">沿用当前客户</option>'] : []).concat(
+        (state.bugCustomers || []).filter((c) => c.active !== 0).map((c) =>
+          '<option value="' + c.id + '">' + esc(c.name) + '</option>')).join('');
+      if (Array.from(el.options).some((o) => o.value === keep)) el.value = keep;
+    });
   }
 
   // 缺陷列表表头筛选：控件只读写服务端已有的筛选参数
@@ -4637,13 +4716,17 @@
     const params = new URLSearchParams();
     params.set('page', String(state.bugPage));
     params.set('page_size', '50');
+    if (state.bugStage) params.set('stage', state.bugStage);
     if ($('bug-state-filter').value) params.set('state', $('bug-state-filter').value);
     if ($('bug-severity-filter').value) params.set('severity', $('bug-severity-filter').value);
     if ($('bug-probability-filter').value) params.set('probability', $('bug-probability-filter').value);
     if ($('bug-regression-filter').value) params.set('regression', $('bug-regression-filter').value);
+    if ($('bug-customer') && $('bug-customer').value) params.set('customer_id', $('bug-customer').value);
+    if ($('bug-batch') && $('bug-batch').value) params.set('batch_id', $('bug-batch').value);
     if ($('bug-project').value) params.set('project_id', $('bug-project').value);
     if ($('bug-version').value) params.set('version_id', $('bug-version').value);
     if ($('bug-q').value.trim()) params.set('q', $('bug-q').value.trim());
+    if ($('bug-order') && $('bug-order').value === 'stage') params.set('order', 'stage');
     if ($('bf-reporter') && $('bf-reporter').value) params.set('reporter_person_id', $('bf-reporter').value);
     if (state.bugFilters.run_id) params.set('run_id', state.bugFilters.run_id);
     return params.toString();
@@ -4655,33 +4738,97 @@
     const data = await api('/api/test/bugs?' + bugQuery());
     state.bugs = data.bugs || [];
     state.bugTotal = data.total || 0;
-    const rows = state.bugs.map((b) => '<tr>' +
-      '<td class="mono">' + esc(b.bug_no || ('#' + b.id)) + '</td>' +
-      '<td><button class="op-link bug-title" data-bug="' + b.id + '">' +
-      esc(b.title) + '</button></td>' +
-      '<td><span class="severity-tag ' + esc(b.severity) + '">' +
-      esc(SEVERITY_TEXT[b.severity] || b.severity) + '</span></td>' +
-      '<td>' + esc(PROBABILITY_TEXT[b.probability || ''] || '未标注') +
-      (b.probability_detail ? '<div class="mono">' + esc(b.probability_detail) + '</div>' : '') +
-      '</td>' +
-      '<td><span class="status-tag bug-state ' + esc(b.state) + '">' +
-      esc(BUG_STATE_TEXT[b.state] || b.state) + '</span></td>' +
-      '<td>' + regBadge(b.regression) + '</td>' +
-      '<td>' + esc(b.case_no_snapshot || (b.case_id ? '#' + b.case_id : '—')) +
-      '<div class="mono">' + esc(b.case_title_snapshot || '') + '</div></td>' +
-      '<td>' + esc(b.version_name || '—') + '</td>' +
-      '<td>' + esc(b.reporter_name || '—') + '</td>' +
-      '<td class="mono">' + fmtTime(b.created_at) + '</td>' +
-      '<td><button class="op-link" data-bug="' + b.id + '">详情</button></td>' +
-      '</tr>');
+    fillBugScope();
+    fillBugHeaderFilters();
+    const rows = state.bugs.map((b) => {
+      const stage = b.stage || '';
+      const stay = fmtStay(b.stage_since || b.created_at);
+      const overdue = STAGE_OVERDUE_SECONDS[stage] &&
+        (Date.now() / 1000 - Number(b.stage_since || b.created_at || 0)) >
+        STAGE_OVERDUE_SECONDS[stage];
+      const canReview = stage === 'pending_review' && can('review_bugs');
+      const canFill = ['to_send', 'sent', 'regress_failed'].includes(stage) &&
+        can('fill_external');
+      return '<tr>' +
+        '<td><input type="checkbox" class="bug-pick" data-id="' + b.id + '"' +
+        (state.bugSelected.has(Number(b.id)) ? ' checked' : '') + '></td>' +
+        '<td class="mono">' + esc(b.bug_no || ('#' + b.id)) + '</td>' +
+        '<td><button class="op-link bug-title" data-bug="' + b.id + '">' +
+        esc(b.title) + '</button>' +
+        (b.case_no_snapshot ? '<div class="mono">' + esc(b.case_no_snapshot) +
+          ' · ' + esc(b.version_name || '未指定版本') + '</div>' : '') + '</td>' +
+        '<td><span class="severity-tag ' + esc(b.severity) + '">' +
+        esc(SEVERITY_TEXT[b.severity] || b.severity) + '</span></td>' +
+        '<td>' + (b.customer_name ? esc(b.customer_name) : '—') +
+        (b.issue_no ? '<div class="mono">' + esc(b.issue_no) + '</div>' : '') + '</td>' +
+        '<td><span class="stage-tag ' + esc(stage) + '">' +
+        esc(BUG_STAGE_TEXT[stage] || '历史数据') + '</span></td>' +
+        '<td>' + regBadge(b.regression) + '</td>' +
+        '<td>' + esc(b.reporter_name || '—') +
+        '<div class="mono">' + esc(b.version_name || '未指定版本') + '</div></td>' +
+        '<td class="mono' + (overdue ? ' stay-over' : '') + '">' + esc(stay) + '</td>' +
+        '<td><button class="op-link" data-bug="' + b.id + '">详情</button>' +
+        (canReview ? ' <button class="op-link" data-review-bug="' + b.id +
+          '">审核</button>' : '') +
+        (canFill ? ' <button class="op-link" data-external-bug="' + b.id +
+          '">回填</button>' : '') + '</td>' +
+        '</tr>';
+    });
     $('bug-rows').innerHTML = rows.length ? rows.join('')
-      : '<tr class="empty-row"><td colspan="11">' +
+      : '<tr class="empty-row"><td colspan="10">' +
         (state.bugFilters.run_id ? '这条执行记录没有关联缺陷' : '没有符合条件的缺陷') +
         '</td></tr>';
     const pages = Math.max(1, Math.ceil(state.bugTotal / 50));
     $('bug-page-info').textContent = '第 ' + state.bugPage + ' / ' + pages + ' 页';
     $('bug-meta').textContent = '共 ' + state.bugTotal + ' 条' +
       (state.bugFilters.run_id ? ' · 已按执行记录过滤' : '');
+    updateBugBulk();
+    loadBugStages();
+  }
+
+  async function loadBugStages() {
+    try {
+      const params = new URLSearchParams();
+      if ($('bug-project').value) params.set('project_id', $('bug-project').value);
+      if ($('bug-version').value) params.set('version_id', $('bug-version').value);
+      const data = await api('/api/test/bugs/stages?' + params.toString());
+      state.bugStages = data.counts || {};
+      const total = Number(state.bugStages.total || 0);
+      const tabs = ['<button class="stage-tab' + (state.bugStage === '' ? ' on' : '') +
+        '" data-stage="">全部<b>' + total + '</b></button>'];
+      BUG_STAGE_ORDER.forEach((key) => {
+        const n = Number(state.bugStages[key] || 0);
+        tabs.push('<button class="stage-tab' + (state.bugStage === key ? ' on' : '') +
+          '" data-stage="' + key + '">' + esc(BUG_STAGE_TEXT[key]) +
+          '<b>' + n + '</b></button>');
+      });
+      if (Number(state.bugStages.pending_review || 0) && can('review_bugs')) {
+        tabs.push('<button class="stage-tab" data-review-queue="1">审核队列</button>');
+      }
+      $('bug-stage-tabs').innerHTML = tabs.join('');
+      if (data.overdue) {
+        $('bug-meta').textContent += ' · 超时 ' + data.overdue + ' 条';
+      }
+    } catch (err) { /* 统计失败不影响列表 */ }
+  }
+
+  function fmtStay(ts) {
+    const sec = Math.max(0, Date.now() / 1000 - Number(ts || 0));
+    if (!ts) return '—';
+    if (sec < 3600) return Math.max(1, Math.round(sec / 60)) + ' 分钟';
+    if (sec < 86400) return (sec / 3600).toFixed(1) + ' 小时';
+    return Math.floor(sec / 86400) + ' 天' +
+      (Math.floor((sec % 86400) / 3600) ? ' ' + Math.floor((sec % 86400) / 3600) + ' 小时' : '');
+  }
+
+  function selectedBugIds() {
+    return Array.from(state.bugSelected);
+  }
+
+  function updateBugBulk() {
+    const n = state.bugSelected.size;
+    $('bug-bulk').hidden = n === 0;
+    $('bug-bulk-count').textContent = '已选 ' + n + ' 条';
   }
 
   async function downloadXlsx(btn, url, fallbackName) {
@@ -4778,6 +4925,8 @@
       run ? ('执行记录 ' + run.id + ' · ' + (STATUS_TEXT[run.status] || run.status))
         : '无关联执行记录',
     ].join(' · ');
+    renderBugStage(data);
+    renderBugCustomer(data);
     const box = $('bm-run-box');
     box.hidden = !run;
     const partsBox = $('bm-package-parts');
@@ -4788,6 +4937,7 @@
     if (run) {
       $('bm-run-meta').textContent = [
         '执行人 ' + (run.person_name || ('#' + (run.person_id || '—'))),
+        '工位 ' + (run.station_name || ('#' + (run.station_id || '—'))),
         '录像 ' + (VIDEO_TEXT[run.video_state] || run.video_state),
         '日志 ' + (LOG_STATE_TEXT[run.log_state] || run.log_state) +
           (run.log_segments ? ' · ' + run.log_segments + ' 段' : ''),
@@ -4812,17 +4962,86 @@
       $('bm-run-links').innerHTML = '';
     }
     $('bm-events').innerHTML = (data.events || []).map((ev) =>
-      '<li><b>' + esc(BUG_STATE_TEXT[ev.to_state] || ev.to_state) + '</b> ' +
+      '<li><b>' + esc(BUG_STAGE_TEXT[ev.stage] ||
+        BUG_STATE_TEXT[ev.to_state] || ev.to_state || '') + '</b> ' +
       esc(ev.comment || '') + '<div class="ev-meta">' +
-      esc(ev.actor_name || '系统') + ' · ' + fmtTime(ev.created_at) + '</div></li>')
-      .join('') || '<li class="dim">暂无流转记录</li>';
-    const canMove = state.permissions && state.permissions.manage_bugs_state;
+      esc(ev.actor_name || '系统') + ' · ' + fmtTime(ev.created_at) +
+      (ev.event_type && ev.event_type !== 'state' ? ' · ' + esc(ev.event_type) : '') +
+      '</div></li>').join('') || '<li class="dim">暂无流转记录</li>';
+    const canMove = state.role === 'admin' &&
+      (!state.permissions || state.permissions.manage_bugs_state !== false);
+    $('bm-advanced').hidden = !canMove;
     const actions = canMove ? (BUG_NEXT[data.bug.state] || []).map((pair) =>
       '<button class="btn" data-bug-state="' + pair[0] + '">' + esc(pair[1]) + '</button>')
-      .join('') : '<span class="hint">只有测试负责人可以修改缺陷状态</span>';
+      .join('') : '';
     $('bm-actions').innerHTML = actions;
     renderBugRegression(data);
+    const editable = state.role !== 'tester' ||
+      (Number(data.bug.reporter_person_id || 0) === Number((state.me || {}).person_id) &&
+       ['pending_review', 'review_rejected'].includes(data.bug.stage || ''));
+    $('bm-save').hidden = !editable;
     $('bug-modal').hidden = false;
+  }
+
+  function renderBugStage(data) {
+    const stage = data.bug.stage || '';
+    const flow = ['pending_review', 'to_send', 'sent', 'to_regress', 'regressing',
+      'closed'];
+    const rejected = ['review_rejected', 'customer_rejected', 'regress_failed',
+      'cancelled'].includes(stage);
+    let html = flow.map((key) => '<span class="' +
+      (key === stage ? 'on' : '') + '">' + esc(BUG_STAGE_TEXT[key]) + '</span>').join('');
+    if (rejected) {
+      html += '<span class="bad">' + esc(BUG_STAGE_TEXT[stage] || stage) + '</span>';
+    }
+    $('bm-stage').innerHTML = html;
+  }
+
+  function renderBugCustomer(data) {
+    const bug = data.bug || {};
+    const links = data.links || [];
+    const active = links.find((l) => l.state !== 'superseded') || {};
+    const name = active.customer_name || data.customer_name ||
+      (bug.customer_id ? '客户 #' + bug.customer_id : '尚未送客户');
+    const issue = active.issue_no || bug.external_issue_no || '';
+    $('bm-customer-meta').innerHTML = [
+      '客户 ' + esc(name),
+      '有效单号 ' + esc(issue || '未回填'),
+      '客户状态 ' + esc(LINK_STATE_TEXT[active.state] || '—'),
+      '轮次 ' + esc(String(active.round_no || 0) || '—'),
+    ].join(' · ');
+    const stage = bug.stage || '';
+    const mine = state.me && Number(bug.reporter_person_id) ===
+      Number(state.me.person_id);
+    const actions = [];
+    if (stage === 'review_rejected' && (mine || can('review_bugs'))) {
+      actions.push('<button class="btn primary" data-bug-resubmit="' + bug.id +
+        '">修改后重新提交</button>');
+    }
+    if (can('fill_external') && ['to_send', 'sent', 'regress_failed'].includes(stage)) {
+      actions.push('<button class="btn primary" data-bug-external="' + bug.id +
+        '">回填 / 更新客户信息</button>');
+      if (stage === 'sent') {
+        actions.push('<button class="btn" data-bug-external-quick="fixed" data-bug-id="' +
+          bug.id + '">标记客户已修复</button>');
+        actions.push('<button class="btn" data-bug-external-quick="rejected" data-bug-id="' +
+          bug.id + '">客户拒绝 / 不修</button>');
+      }
+    }
+    if (stage === 'closed' && can('review_bugs')) {
+      actions.push('<button class="btn" data-bug-reopen="' + bug.id + '">重开缺陷</button>');
+    }
+    if (!['closed', 'cancelled'].includes(stage) && can('review_bugs')) {
+      actions.push('<button class="btn" data-bug-cancel="' + bug.id + '">作废缺陷</button>');
+    }
+    $('bm-customer-actions').innerHTML = actions.join(' ');
+    $('bm-links').innerHTML = links.length ? links.map((l) =>
+      '<li>' + esc(l.batch_no || ('批次 #' + (l.batch_id || '—'))) +
+      ' · ' + esc(l.issue_no || '未回填') + ' · ' +
+      esc(LINK_STATE_TEXT[l.state] || l.state) +
+      '<div class="ev-meta">第 ' + esc(String(l.round_no || 1)) + ' 轮 · ' +
+      fmtTime(l.updated_at) + (l.note ? ' · ' + esc(l.note) : '') + '</div></li>')
+      .join('') : '<li class="dim">还没有客户单记录</li>';
   }
 
   // 缺陷详情里的「回归」区块：分配 / 改派 / 取消，仅 admin/lead 可操作。
@@ -4831,7 +5050,6 @@
     const st = reg.state || 'none';
     const bits = ['状态 ' + (REG_STATE_TEXT[st] || st)];
     if (reg.person_name) bits.push('回归人 ' + reg.person_name);
-    if (reg.station_name) bits.push('工位 ' + reg.station_name);
     if (reg.assignment_id) bits.push('任务 #' + reg.assignment_id);
     $('bm-regression-meta').textContent = bits.join(' · ');
     const personSel = $('bm-regression-person');
@@ -4841,7 +5059,8 @@
       (state.persons[0] || {}).id || 0;
     if (defaultPerson) personSel.value = String(defaultPerson);
     const canAssign = canAssignRegression();
-    const assignable = data.bug.state === 'fixing' || data.bug.state === 'verifying';
+    const assignable = ['to_regress', 'regress_failed', 'sent'].includes(
+      data.bug.stage || '');
     const form = $('bm-regression-form');
     form.hidden = !canAssign;
     const actions = [];
@@ -4852,14 +5071,15 @@
         actions.push('<button class="btn" data-bug-reg="cancel">取消回归</button>');
       }
     } else if (!assignable) {
-      actions.push('<span class="hint">只有「修复中 / 待验证」的缺陷可以分配回归</span>');
+      actions.push('<span class="hint">只有「待回归 / 回归不通过」的缺陷可以分配回归</span>');
     } else {
       actions.push('<span class="hint">只有管理员 / 测试负责人可以分配回归</span>');
     }
     $('bm-regression-actions').innerHTML = actions.join(' ');
     $('bm-regression-runs').innerHTML = (data.regression_runs || []).map((r) =>
       '<li><b>' + esc(STATUS_TEXT[r.status] || r.status) + '</b> ' +
-      esc(r.person_name || '') + ' · ' + fmtTime(r.ended_at || r.started_at) +
+      esc(r.person_name || '') + ' · 工位 ' + esc(r.station_name || '—') +
+      ' · ' + fmtTime(r.ended_at || r.started_at) +
       (r.note ? '<div class="ev-meta">' + esc(r.note) + '</div>' : '') + '</li>').join('') ||
       '<li class="dim">还没有回归执行记录</li>';
   }
@@ -4937,12 +5157,12 @@
       esc(r.bug_title || '') + '</button></td>' +
       '<td><span class="severity-tag ' + esc(r.bug_severity || 'major') + '">' +
       esc(SEVERITY_TEXT[r.bug_severity] || r.bug_severity || '—') + '</span></td>' +
-      '<td><span class="status-tag bug-state ' + esc(r.bug_state) + '">' +
-      esc(BUG_STATE_TEXT[r.bug_state] || r.bug_state) + '</span></td>' +
+      '<td><span class="stage-tag ' + esc(r.bug_stage || '') + '">' +
+      esc(BUG_STAGE_TEXT[r.bug_stage] || '—') + '</span></td>' +
       '<td><span class="status-tag ' + (r.regression_state === 'todo' ? 'running' : '') + '">' +
       esc(REG_STATE_TEXT[r.regression_state] || r.regression_state) + '</span></td>' +
+      '<td class="mono">' + esc(String(r.round_no || 1)) + '</td>' +
       '<td>' + esc(r.person_name || '—') + '</td>' +
-      '<td>' + esc(r.station_name || '—') + '</td>' +
       '<td>' + esc(r.version_name || '—') + '</td>' +
       '<td class="mono">' + (r.due_at ? fmtTime(r.due_at) : '—') + '</td>' +
       '<td><button class="op-link" data-bug="' + r.bug_id + '">详情</button></td>' +
@@ -5011,6 +5231,14 @@
     $('bn-probability').value = run ? '' : 'occasional';
     $('bn-probability-detail').value = '';
     $('bn-environment').value = environmentFromRun(run);
+    const versionId = run && run.case && run.case.version_id
+      ? run.case.version_id : (run && run.version_id ? run.version_id
+        : (state.versionId || ''));
+    if (versionId) {
+      const opt = Array.from($('bn-version').options)
+        .find((o) => Number(o.value) === Number(versionId));
+      if (opt) $('bn-version').value = String(versionId);
+    }
     if (run && run.case && run.case.id) {
       const opt = Array.from($('bn-case').options)
         .find((o) => Number(o.value) === Number(run.case.id));
@@ -5023,6 +5251,7 @@
     const title = $('bn-title').value.trim();
     if (!title) { toast('请填写缺陷标题', true); return; }
     const caseId = Number($('bn-case').value) || 0;
+    const versionId = Number($('bn-version').value) || 0;
     await api('/api/test/bugs', {
       method: 'POST',
       body: JSON.stringify({ title: title, severity: $('bn-severity').value,
@@ -5031,6 +5260,7 @@
                              environment: $('bn-environment').value.trim(),
                              description: $('bn-description').value,
                              case_id: caseId,
+                             version_id: versionId,
                              run_id: state.bugNewRunId || '' }),
     });
     toast('缺陷已创建');
@@ -5040,8 +5270,639 @@
   }
 
   // ---------------------------------------------------------------------
-  // M5: statistics
+  // V1 手动闭环：审核 / 送客户批次 / 回填 / 回归分配
   // ---------------------------------------------------------------------
+  async function loadBugCustomersAndBatches() {
+    try {
+      const data = await api('/api/test/bug-customers');
+      state.bugCustomers = data.customers || [];
+    } catch (err) { state.bugCustomers = []; }
+    if (can('send_bugs')) {
+      try {
+        const data = await api('/api/test/bug-batches?page_size=200');
+        state.bugBatches = data.batches || [];
+      } catch (err) { state.bugBatches = []; }
+    }
+    fillBugScope();
+  }
+
+  function switchBugView(view) {
+    state.bugView = view;
+    document.querySelectorAll('[data-bug-view]').forEach((el) => {
+      el.classList.toggle('on', el.dataset.bugView === view);
+    });
+    $('bug-list-view').hidden = view !== 'list';
+    $('bug-batches-view').hidden = view !== 'batches';
+    if (view === 'batches') {
+      loadBatches().catch((e) => toast(e.message, true));
+    } else {
+      loadBugs().catch((e) => toast(e.message, true));
+    }
+  }
+
+  function fillReviewOptions() {
+    const reason = $('rv-reason-code');
+    if (reason && !reason.options.length) {
+      reason.innerHTML = ['<option value="">请选择</option>'].concat(
+        Object.keys(REVIEW_REASON_TEXT).map((k) =>
+          '<option value="' + k + '">' + esc(REVIEW_REASON_TEXT[k]) + '</option>')
+      ).join('');
+    }
+    ['rv-severity', 'bm-severity'].forEach((id) => {
+      const el = $(id);
+      if (!el || el.options.length) return;
+      el.innerHTML = ['blocker', 'critical', 'major', 'minor', 'trivial'].map((k) =>
+        '<option value="' + k + '">' + esc(SEVERITY_TEXT[k]) + '</option>').join('');
+    });
+    ['rv-probability', 'bm-probability'].forEach((id) => {
+      const el = $(id);
+      if (!el || el.options.length) return;
+      el.innerHTML = ['<option value="">不修改</option>'].concat(
+        ['always', 'high', 'occasional', 'rare', 'once'].map((k) =>
+          '<option value="' + k + '">' + esc(PROBABILITY_TEXT[k]) + '</option>')).join('');
+    });
+  }
+
+  function openReviewQueue(ids, summaries) {
+    state.reviewQueue = (ids || []).map(Number).filter(Boolean);
+    state.reviewIndex = 0;
+    state.reviewSummaries = summaries || state.bugs || [];
+    fillReviewOptions();
+    $('bug-review-modal').hidden = false;
+    showReviewItem().catch((e) => toast(e.message, true));
+  }
+
+  async function openPendingReviewQueue() {
+    const data = await api('/api/test/bugs?stage=pending_review&page_size=200&order=stage');
+    if (!(data.bugs || []).length) { toast('没有待审核的缺陷'); return; }
+    openReviewQueue((data.bugs || []).map((b) => b.id), data.bugs || []);
+  }
+
+  async function showReviewItem() {
+    if (state.reviewIndex >= state.reviewQueue.length) {
+      $('bug-review-modal').hidden = true;
+      await loadBugs();
+      return;
+    }
+    const id = state.reviewQueue[state.reviewIndex];
+    const data = await api('/api/test/bugs/' + id);
+    const bug = data.bug || {};
+    state.reviewBug = bug;
+    $('rv-title').textContent = '缺陷审核 · ' + (state.reviewIndex + 1) + ' / ' +
+      state.reviewQueue.length;
+    $('rv-summary').textContent = [
+      bug.bug_no || ('#' + bug.id),
+      '提交人 ' + (bug.reporter_name || '—'),
+      '严重级 ' + (SEVERITY_TEXT[bug.severity] || bug.severity),
+      '概率 ' + (PROBABILITY_TEXT[bug.probability || ''] || '未标注') +
+        (bug.probability_detail ? '（' + bug.probability_detail + '）' : ''),
+      '版本 ' + (bug.version_name || '未指定'),
+      '用例 ' + (bug.case_no_snapshot || '—'),
+    ].join(' · ');
+    $('rv-detail').innerHTML = '<b>' + esc(bug.title || '') + '</b><br>' +
+      esc(bug.description || '（未填写描述）').replace(/\n/g, '<br>') +
+      (bug.environment ? '<br><span class="dim">环境：' + esc(bug.environment) + '</span>' : '');
+    if ($('rv-severity')) $('rv-severity').value = bug.severity || 'major';
+    if ($('rv-probability')) $('rv-probability').value = bug.probability || '';
+    $('rv-reason').value = '';
+    $('rv-reason-code').value = '';
+    setReviewDecision('approve');
+    const summaries = state.reviewSummaries || [];
+    $('rv-queue').innerHTML = state.reviewQueue.map((bid, idx) => {
+      const item = summaries.find((b) => Number(b.id) === bid) || {};
+      return '<div class="' + (idx === state.reviewIndex ? 'on' : '') +
+        '" data-rv-id="' + bid + '" data-rv-idx="' + idx + '">' +
+        esc(item.bug_no || ('#' + bid)) + ' ' + esc(item.title || '') + '</div>';
+    }).join('');
+  }
+
+  function setReviewDecision(value) {
+    document.querySelectorAll('input[name="rv-decision"]').forEach((el) => {
+      el.checked = el.value === value;
+      const line = el.closest('.radio-line');
+      if (line) line.classList.toggle('on', el.checked);
+    });
+  }
+
+  async function submitReview(decision) {
+    const bug = state.reviewBug;
+    if (!bug) return;
+    if (decision === 'reject') {
+      const reason = $('rv-reason').value.trim();
+      if (!reason) { toast('驳回必须填写原因', true); return; }
+      await api('/api/test/bugs/' + bug.id + '/review', {
+        method: 'POST',
+        body: JSON.stringify({ decision: 'reject', reason: reason,
+                               reason_code: $('rv-reason-code').value,
+                               severity: $('rv-severity').value,
+                               probability: $('rv-probability').value,
+                               expected_updated_at: bug.updated_at }),
+      });
+    } else {
+      await api('/api/test/bugs/' + bug.id + '/review', {
+        method: 'POST',
+        body: JSON.stringify({ decision: 'approve',
+                               severity: $('rv-severity').value,
+                               probability: $('rv-probability').value,
+                               expected_updated_at: bug.updated_at }),
+      });
+    }
+    toast(decision === 'approve' ? '已通过审核' : '已驳回');
+    state.reviewIndex += 1;
+    state.bugSelected.delete(Number(bug.id));
+    await showReviewItem();
+  }
+
+  async function bulkReview(decision, reason) {
+    const ids = selectedBugIds();
+    if (!ids.length) return;
+    const body = { ids: ids, decision: decision };
+    if (decision === 'reject') {
+      body.reason = reason || '';
+      body.reason_code = 'other';
+    }
+    const data = await api('/api/test/bugs/review', {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    toast('已审核 ' + (data.count || 0) + ' 条' +
+      ((data.conflicts || []).length ? '，冲突 ' + data.conflicts.length + ' 条' : ''));
+    state.bugSelected.clear();
+    await loadBugs();
+  }
+
+  function runBulkAction(action) {
+    const ids = selectedBugIds();
+    if (!ids.length) return;
+    if (action === 'clear') {
+      state.bugSelected.clear();
+      loadBugs();
+    } else if (action === 'approve') {
+      bulkReview('approve').catch((e) => toast(e.message, true));
+    } else if (action === 'reject') {
+      openReason('批量驳回原因', {
+        onSave: (reason) => bulkReview('reject', reason),
+      });
+    } else if (action === 'batch') {
+      openBatchCreate(ids);
+    } else if (action === 'fill') {
+      openFill('bugs', 0, ids, 'sent');
+    } else if (action === 'fixed') {
+      openFill('bugs', 0, ids, 'fixed');
+    } else if (action === 'assign') {
+      openAssign(ids).catch((e) => toast(e.message, true));
+    }
+  }
+
+  function openBatchCreate(ids) {
+    const eligible = (ids || []).filter((id) => {
+      const bug = (state.bugs || []).find((b) => Number(b.id) === Number(id));
+      return bug && ['to_send', 'regress_failed'].includes(bug.stage || '');
+    });
+    if (!eligible.length) {
+      toast('勾选的缺陷里没有「待送客户 / 回归不通过」，不能生成批次', true);
+      return;
+    }
+    ids = eligible;
+    state.batchSelected = ids;
+    fillBugScope();
+    const active = (state.bugCustomers || []).filter((c) => c.active !== 0);
+    if (!active.length) { toast('请先让管理员维护客户档案', true); return; }
+    $('bb-customer').innerHTML = active.map((c) =>
+      '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
+    $('bb-version').innerHTML = ['<option value="">不指定版本</option>'].concat(
+      (state.versions || []).map((v) =>
+        '<option value="' + v.id + '">' + esc(v.name) + '</option>')).join('');
+    if ($('bug-version').value) $('bb-version').value = $('bug-version').value;
+    $('bb-note').value = '';
+    $('bb-count').textContent = '已选 ' + ids.length + ' 条（仅待送客户 / 回归不通过可入批次）';
+    $('bug-batch-modal').hidden = false;
+  }
+
+  async function submitBatchCreate() {
+    const ids = state.batchSelected || [];
+    if (!ids.length) return;
+    const data = await api('/api/test/bug-batches', {
+      method: 'POST',
+      body: JSON.stringify({ customer_id: Number($('bb-customer').value) || 0,
+                             version_id: Number($('bb-version').value) || 0,
+                             note: $('bb-note').value.trim(),
+                             bug_ids: ids }),
+    });
+    toast('批次 ' + data.batch.batch_no + ' 已生成');
+    $('bug-batch-modal').hidden = true;
+    state.bugSelected.clear();
+    await loadBugCustomersAndBatches();
+    switchBugView('batches');
+    openBatch(Number(data.batch.id)).catch((e) => toast(e.message, true));
+  }
+
+  async function loadBatches() {
+    const params = new URLSearchParams();
+    params.set('page', String(state.batchPage));
+    params.set('page_size', '50');
+    if ($('batch-customer-filter').value) params.set('customer_id', $('batch-customer-filter').value);
+    if ($('batch-state-filter').value) params.set('state', $('batch-state-filter').value);
+    const data = await api('/api/test/bug-batches?' + params.toString());
+    state.bugBatches = data.batches || [];
+    state.batchTotal = data.total || 0;
+    $('batch-rows').innerHTML = (data.batches || []).map((b) => '<tr>' +
+      '<td class="mono">' + esc(b.batch_no) + '</td>' +
+      '<td>' + esc(b.customer_name || '—') + '</td>' +
+      '<td>' + esc(b.version_name || '—') + '</td>' +
+      '<td>' + esc(String(b.item_count || 0)) + '</td>' +
+      '<td>' + esc(String(b.filled_count || 0)) + '</td>' +
+      '<td><span class="status-tag">' + esc(BATCH_STATE_TEXT[b.state] || b.state) + '</span></td>' +
+      '<td>' + esc(b.exporter_name || '—') + '</td>' +
+      '<td class="mono">' + (b.exported_at ? fmtTime(b.exported_at) : '—') + '</td>' +
+      '<td><button class="op-link" data-batch-open="' + b.id + '">详情</button> ' +
+      '<button class="op-link" data-batch-export="' + b.id + '">导出</button> ' +
+      '<button class="op-link" data-batch-fill="' + b.id + '">回填</button></td>' +
+      '</tr>').join('') || '<tr class="empty-row"><td colspan="9">还没有送客户批次</td></tr>';
+    const pages = Math.max(1, Math.ceil(state.batchTotal / 50));
+    $('batch-page-info').textContent = '第 ' + state.batchPage + ' / ' + pages + ' 页';
+    $('batch-meta').textContent = '共 ' + state.batchTotal + ' 个批次';
+    fillBugScope();
+  }
+
+  async function openBatch(id) {
+    const data = await api('/api/test/bug-batches/' + id);
+    state.batchId = Number(id);
+    state.batchDetail = data.batch;
+    $('batch-detail').hidden = false;
+    $('batch-detail-title').textContent = '批次 ' + data.batch.batch_no + ' · ' +
+      BATCH_STATE_TEXT[data.batch.state];
+    $('batch-detail-meta').textContent = [
+      '客户 ' + (data.batch.customer_name || '—'),
+      '版本 ' + (data.batch.version_name || '未指定'),
+      '条数 ' + (data.batch.item_count || 0),
+      '已回填 ' + (data.batch.filled_count || 0),
+      '导出人 ' + (data.batch.exporter_name || '—'),
+      '导出时间 ' + (data.batch.exported_at ? fmtTime(data.batch.exported_at) : '—'),
+    ].join(' · ');
+    const canFill = ['sent', 'partial', 'done'].includes(data.batch.state);
+    $('batch-detail-rows').innerHTML = (data.items || []).map((it) => '<tr>' +
+      '<td class="mono">' + esc(it.bug_no) + '</td>' +
+      '<td><button class="op-link" data-bug="' + it.bug_id + '">' +
+      esc(it.bug_title || '') + '</button></td>' +
+      '<td><span class="stage-tag ' + esc(it.bug_stage || '') + '">' +
+      esc(BUG_STAGE_TEXT[it.bug_stage] || '—') + '</span></td>' +
+      '<td class="mono">' + esc(it.issue_no || '—') + '</td>' +
+      '<td>' + esc(LINK_STATE_TEXT[it.state] || it.state) + '</td>' +
+      '<td class="mono">' + fmtTime(it.updated_at) + '</td>' +
+      '<td>' + (canFill ? '<button class="op-link" data-external-bug="' + it.bug_id +
+        '">回填</button>' : '—') + '</td>' +
+      '</tr>').join('') || '<tr class="empty-row"><td colspan="7">批次里没有缺陷</td></tr>';
+    $('batch-submit').hidden = data.batch.state !== 'draft';
+    $('batch-fill').hidden = !['sent', 'partial', 'done'].includes(data.batch.state);
+    $('batch-cancel').hidden = ['cancelled', 'done'].includes(data.batch.state);
+    $('batch-detail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  async function exportBatch(fmt, btn) {
+    if (!state.batchId) return;
+    await downloadXlsx(btn, '/api/test/bug-batches/' + state.batchId +
+      '/export?format=' + fmt, 'batch.' + fmt);
+    await loadBatches();
+    await openBatch(state.batchId);
+  }
+
+  async function submitBatch(id) {
+    if (!confirm('确认这批缺陷已经送到客户系统？送出后本批次不能加缺陷。')) return;
+    await api('/api/test/bug-batches/' + id + '/submit', { method: 'POST',
+      body: '{}' });
+    toast('已标记为送出');
+    await loadBatches();
+    await openBatch(id);
+    await loadBugs();
+  }
+
+  function openFill(mode, batchId, ids, status) {
+    state.fillMode = mode;
+    state.fillTarget = Number(batchId) || 0;
+    state.fillBugIds = ids || [];
+    $('bf-title').textContent = mode === 'batch'
+      ? '回填客户单号' : ('批量回填 · 已选 ' + (ids || []).length + ' 条');
+    $('bfill-status').value = status || 'sent';
+    $('bfill-note').value = '';
+    $('bfill-text').value = '';
+    $('bfill-file').value = '';
+    $('bfill-result').textContent = '先解析预览，确认后再写入；失败行会逐条列出。';
+    $('bug-fill-modal').hidden = false;
+  }
+
+  function parseIssuePairs(text) {
+    const out = [];
+    String(text || '').replace(/\r\n/g, '\n').split('\n').forEach((line) => {
+      line = line.trim();
+      if (!line) return;
+      const bits = line.split(/[\s,，;；\t]+/);
+      if (bits.length >= 2) out.push([bits[0], bits[1]]);
+    });
+    return out;
+  }
+
+  function fillPreview() {
+    const pairs = parseIssuePairs($('bfill-text').value);
+    const file = $('bfill-file').files[0];
+    $('bfill-result').textContent = '识别到 ' + pairs.length + ' 行' +
+      (file ? '，并附带文件 ' + file.name + '（以服务端解析为准）' : '') + '。';
+  }
+
+  function readFileBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+      reader.onerror = () => reject(new Error('读取文件失败'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function saveFill() {
+    const status = $('bfill-status').value;
+    const note = $('bfill-note').value.trim();
+    if (status === 'rejected' && !note) { toast('拒绝必须填写说明', true); return; }
+    const file = $('bfill-file').files[0];
+    const fileB64 = file ? await readFileBase64(file) : '';
+    if (state.fillMode === 'batch') {
+      const data = await api('/api/test/bug-batches/' + state.fillTarget + '/issues', {
+        method: 'POST',
+        body: JSON.stringify({ text: $('bfill-text').value, file_b64: fileB64,
+                               file_name: file ? file.name : '',
+                               status: status, note: note }),
+      });
+      $('bfill-result').textContent = '成功 ' + (data.updated || 0) +
+        ' 条；未找到 ' + ((data.not_found || []).length) +
+        ' 条；冲突 ' + ((data.conflicts || []).length) + ' 条；跳过 ' +
+        (data.skipped || 0) + ' 条。';
+      toast('回填完成：成功 ' + (data.updated || 0) + ' 条');
+      await loadBatches();
+      await openBatch(state.fillTarget);
+      return;
+    }
+    const pairs = parseIssuePairs($('bfill-text').value);
+    if (!pairs.length) { toast('请粘贴「PerfBox 编号 + 客户单号」两列', true); return; }
+    let ok = 0;
+    const conflicts = [];
+    for (const pair of pairs) {
+      const bug = (state.bugs || []).find((b) =>
+        String(b.bug_no || '').toUpperCase() === String(pair[0]).toUpperCase());
+      if (!bug) { conflicts.push(pair[0] + ' 不在当前列表'); continue; }
+      try {
+        await api('/api/test/bugs/' + bug.id + '/external', {
+          method: 'POST',
+          body: JSON.stringify({ issue_no: pair[1], status: status, note: note }),
+        });
+        ok += 1;
+      } catch (err) { conflicts.push(pair[0] + '：' + err.message); }
+    }
+    $('bfill-result').textContent = '成功 ' + ok + ' 条；失败 ' + conflicts.length + ' 条' +
+      (conflicts.length ? '：' + conflicts.join('；') : '');
+    toast('回填完成：成功 ' + ok + ' 条');
+  }
+
+  async function openExternal(bugId, presetStatus) {
+    let bug = state.bugDetail && Number(state.bugDetail.id) === Number(bugId)
+      ? state.bugDetail : null;
+    if (!bug) {
+      const data = await api('/api/test/bugs/' + bugId);
+      bug = data.bug;
+      state.bugDetail = bug;
+    }
+    fillBugScope();
+    $('bx-title').textContent = '回填客户信息 · ' + (bug.bug_no || '#' + bug.id);
+    $('bx-issue-no').value = bug.external_issue_no || '';
+    $('bx-status').value = presetStatus || (bug.external_status === 'fixed'
+      ? 'fixed' : bug.external_status === 'rejected' ? 'rejected' : 'sent');
+    if (bug.customer_id) $('bx-customer').value = String(bug.customer_id);
+    $('bx-note').value = '';
+    $('bx-no-issue').checked = false;
+    $('bx-replace').checked = false;
+    state.externalBugId = Number(bugId);
+    $('bug-external-modal').hidden = false;
+  }
+
+  async function saveExternal() {
+    const id = state.externalBugId;
+    const status = $('bx-status').value;
+    const note = $('bx-note').value.trim();
+    if (status === 'rejected' && !note) { toast('客户拒绝必须填写说明', true); return; }
+    if ($('bx-no-issue').checked && !note) { toast('无单号修复必须填写说明', true); return; }
+    await api('/api/test/bugs/' + id + '/external', {
+      method: 'POST',
+      body: JSON.stringify({ issue_no: $('bx-issue-no').value.trim(),
+                             status: status, note: note,
+                             customer_id: Number($('bx-customer').value) || 0,
+                             replace: $('bx-replace').checked,
+                             no_issue: $('bx-no-issue').checked }),
+    });
+    toast('客户信息已更新');
+    $('bug-external-modal').hidden = true;
+    $('bug-modal').hidden = true;
+    await loadBugs();
+    if (state.batchId) openBatch(state.batchId).catch(() => {});
+  }
+
+  function openReason(title, options) {
+    const opts = options || {};
+    state.reasonAction = opts.onSave || null;
+    $('br-title').textContent = title || '填写原因';
+    $('br-target-field').hidden = !opts.withTarget;
+    $('br-reason').value = '';
+    $('br-target').value = opts.target || 'to_send';
+    $('bug-reason-modal').hidden = false;
+  }
+
+  async function saveReason() {
+    const reason = $('br-reason').value.trim();
+    if (!reason) { toast('原因必填', true); return; }
+    const action = state.reasonAction;
+    $('bug-reason-modal').hidden = true;
+    state.reasonAction = null;
+    if (action) await action(reason, $('br-target').value);
+  }
+
+  async function openAssign(ids) {
+    const active = (state.persons || []).filter((p) => p.active !== 0);
+    if (!active.length) { toast('没有可选的人员', true); return; }
+    let list = (ids || []).map(Number).filter(Boolean);
+    let source = state.bugs || [];
+    if (!list.length) {
+      const data = await api('/api/test/bugs?stage=to_regress&page_size=200&order=stage');
+      list = (data.bugs || []).map((b) => Number(b.id));
+      source = data.bugs || [];
+    }
+    if (!list.length) { toast('没有待回归的缺陷'); return; }
+    const bugs = source.filter((b) => list.includes(Number(b.id)));
+    $('ba-bugs').innerHTML = list.map((id) => {
+      const bug = bugs.find((b) => Number(b.id) === id) || { id: id };
+      return '<label style="display:flex;gap:6px;padding:3px 0">' +
+        '<input type="checkbox" class="ba-pick" value="' + id + '" checked>' +
+        '<span>' + esc(bug.bug_no || ('#' + id)) + ' ' +
+        esc(bug.title || '') + '</span></label>';
+    }).join('');
+    $('ba-person').innerHTML = active.map((p) =>
+      '<option value="' + p.id + '">' + esc(p.name) + '</option>').join('');
+    const bug = source.find((b) => Number(b.id) === Number(list[0]));
+    const fallback = bug && bug.reporter_person_id ? bug.reporter_person_id : active[0].id;
+    $('ba-person').value = String(fallback);
+    $('ba-due').value = '';
+    $('ba-count').textContent = '已选 ' + list.length + ' 条待回归缺陷';
+    state.assignIds = list;
+    $('bug-assign-modal').hidden = false;
+  }
+
+  async function saveAssign() {
+    const ids = Array.from(document.querySelectorAll('.ba-pick:checked'))
+      .map((el) => Number(el.value)).filter(Boolean);
+    if (!ids.length) { toast('请至少勾选一条待回归缺陷', true); return; }
+    const due = $('ba-due').value
+      ? new Date($('ba-due').value).getTime() / 1000 : null;
+    const data = await api('/api/test/regressions/assign', {
+      method: 'POST',
+      body: JSON.stringify({ bug_ids: ids, person_id: Number($('ba-person').value),
+                             due_at: due }),
+    });
+    toast('已分配 ' + (data.count || 0) + ' 条' +
+      ((data.conflicts || []).length ? '，冲突 ' + data.conflicts.length + ' 条' : ''));
+    $('bug-assign-modal').hidden = true;
+    state.bugSelected.clear();
+    state.regBoardSelected.clear();
+    await loadBugs();
+    if (state.regView === 'board') loadRegBoard().catch(() => {});
+  }
+
+  function openReopen(id) {
+    openReason('重开缺陷', {
+      withTarget: true,
+      onSave: async (reason, target) => {
+        await api('/api/test/bugs/' + id + '/reopen', {
+          method: 'POST', body: JSON.stringify({ reason: reason, to: target }),
+        });
+        toast('缺陷已重开');
+        $('bug-modal').hidden = true;
+        await loadBugs();
+      },
+    });
+  }
+
+  function openCancelBug(id) {
+    openReason('作废缺陷', {
+      onSave: async (reason) => {
+        await api('/api/test/bugs/' + id + '/cancel', {
+          method: 'POST', body: JSON.stringify({ reason: reason }),
+        });
+        toast('缺陷已作废');
+        $('bug-modal').hidden = true;
+        await loadBugs();
+      },
+    });
+  }
+
+  async function resubmitBug(id) {
+    await api('/api/test/bugs/' + id + '/submit', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: $('bm-title').value.trim(),
+        description: $('bm-description').value,
+        severity: $('bm-severity').value,
+        probability: $('bm-probability').value,
+        probability_detail: $('bm-probability-detail').value.trim(),
+        environment: $('bm-environment').value.trim(),
+      }),
+    });
+    toast('已修改并重新提交审核');
+    $('bug-modal').hidden = true;
+    await loadBugs();
+  }
+
+  function switchRegView(view) {
+    state.regView = view;
+    document.querySelectorAll('[data-reg-view]').forEach((el) => {
+      el.classList.toggle('active', el.dataset.regView === view);
+    });
+    $('reg-list-panel').hidden = view !== 'list';
+    $('reg-board-panel').hidden = view !== 'board';
+    if (view === 'board') loadRegBoard().catch((e) => toast(e.message, true));
+    else loadRegressions().catch((e) => toast(e.message, true));
+  }
+
+  async function loadRegBoard() {
+    const params = new URLSearchParams();
+    params.set('page_size', '200');
+    params.set('order', 'stage');
+    if ($('reg-project').value) params.set('project_id', $('reg-project').value);
+    if ($('reg-version').value) params.set('version_id', $('reg-version').value);
+    const base = params.toString();
+    const stages = ['to_regress', 'regressing', 'regress_failed', 'closed'];
+    const [metrics, ...lists] = await Promise.all([
+      api('/api/test/bug-metrics?' + base),
+      ...stages.map((s) => api('/api/test/bugs?stage=' + s + '&' + base)),
+    ]);
+    const byStage = {};
+    stages.forEach((s, idx) => { byStage[s] = lists[idx].bugs || []; });
+    const personId = Number($('reg-person-filter').value) || 0;
+    const filterPerson = (rows) => personId
+      ? rows.filter((b) => b.regression && Number(b.regression.person_id) === personId)
+      : rows;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const passedToday = byStage.closed.filter((b) =>
+      Number(b.closed_at || 0) >= today.getTime() / 1000);
+    renderRegKpi(metrics, byStage, passedToday);
+    const card = (bug, cls) => {
+      const reg = bug.regression || {};
+      const selectable = ['to_regress', 'regress_failed'].includes(bug.stage);
+      return '<div class="board-card ' + (cls || '') + '">' +
+        '<label style="display:flex;gap:6px;align-items:flex-start">' +
+        (selectable ? '<input type="checkbox" class="reg-board-pick" data-id="' +
+          bug.id + '"' + (state.regBoardSelected.has(Number(bug.id)) ? ' checked' : '') +
+          '>' : '<span style="width:13px"></span>') +
+        '<span><button class="op-link" data-bug="' + bug.id + '">' +
+        esc(bug.bug_no || ('#' + bug.id)) + '</button> ' + esc(bug.title || '') +
+        '</span></label>' +
+        '<div class="dim">' + esc(reg.person_name || '未分配') +
+        (reg.state ? ' · ' + esc(REG_STATE_TEXT[reg.state] || reg.state) : '') +
+        (bug.issue_no ? ' · 单号 ' + esc(bug.issue_no) : '') +
+        ' · 第 ' + esc(String(bug.round_no || 1)) + ' 轮</div>' +
+        '<div class="dim">' + esc(bug.version_name || '未指定版本') + ' · ' +
+        fmtStay(bug.stage_since) + '</div></div>';
+    };
+    const col = (title, cards) => '<div class="board-col"><h4><span>' + title +
+      '</span><span>' + cards.length + '</span></h4>' +
+      (cards.join('') || '<div class="dim" style="font-size:12px">暂无</div>') + '</div>';
+    const cardList = (rows, cls) => rows.map((b) => card(b, cls));
+    $('reg-board').innerHTML =
+      col('待回归', cardList(filterPerson(byStage.to_regress), '')) +
+      col('回归中', cardList(filterPerson(byStage.regressing), '')) +
+      col('不通过 / 今日已通过',
+        cardList(filterPerson(byStage.regress_failed), 'bad')
+          .concat(cardList(passedToday, 'ok')));
+    $('reg-meta').textContent = '看板数据来自缺陷阶段，执行工位请看执行记录';
+    updateBoardBulk();
+  }
+
+  function renderRegKpi(metrics, byStage, passedToday) {
+    const pct = (v) => v == null ? '—' : (v * 100).toFixed(0) + '%';
+    const hours = (v) => v == null ? '—' : Number(v).toFixed(1) + 'h';
+    const cards = [
+      ['待回归', (byStage.to_regress || []).length + ' 条'],
+      ['回归中', (byStage.regressing || []).length + ' 条'],
+      ['回归不通过', (byStage.regress_failed || []).length + ' 条'],
+      ['今日已通过', passedToday.length + ' 条'],
+      ['回归通过率', pct(metrics.regression_pass_rate)],
+      ['客户修复均值', hours(metrics.avg_fix_hours)],
+    ];
+    $('reg-kpis').innerHTML = cards.map((pair) =>
+      kpiCard(pair[0], pair[1])).join('');
+  }
+
+  function updateBoardBulk() {
+    const n = state.regBoardSelected.size;
+    $('reg-board-bulk').hidden = n === 0;
+    $('reg-board-count').textContent = '已选 ' + n + ' 条';
+  }
+
+
   function kpiCard(label, value, extra, tone) {
     return '<div class="kpi-card"><small>' + esc(label) + '</small>' +
       '<strong class="' + (tone || '') + '">' + esc(value) + '</strong>' +
@@ -5084,11 +5945,78 @@
       (cutoff ? (' 跳过语义切点：' + fmtTime(data.skip_cutoff) +
                  ' 之前的跳过仍算执行，之后的跳过是暂缓，回到待执行。') : '');
     $('stat-meta').textContent = '统计完成 · ' + fmtTime(Date.now() / 1000);
+    await loadBugFlow(params);
+  }
+
+  async function loadBugFlow(params) {
+    try {
+      const flow = await api('/api/test/bug-metrics?' + params.toString());
+      const hours = (v) => v == null ? '—' : Number(v).toFixed(1) + 'h';
+      $('stat-flow-cards').innerHTML = [
+        kpiCard('待审核', flow.pending_review, '', flow.pending_review ? 'warn' : ''),
+        kpiCard('超时未推进', flow.overdue, '审核/送客 24h、修复 7d、回归 48h',
+                flow.overdue ? 'bad' : ''),
+        kpiCard('首审通过率', pct(flow.first_review_pass_rate), '首次审核结论'),
+        kpiCard('审核均值', hours(flow.avg_review_hours), '提交 → 首次通过'),
+        kpiCard('送客户均值', hours(flow.avg_send_hours), '通过 → 首次送出'),
+        kpiCard('客户修复均值', hours(flow.avg_fix_hours), '送出 → 客户修复'),
+        kpiCard('回归通过率', pct(flow.regression_pass_rate),
+                (flow.regression_pass || 0) + ' 通过 / ' + (flow.regression_fail || 0) + ' 不通过'),
+        kpiCard('重送率', pct(flow.resend_rate), '有客户单缺陷中送过 ≥2 次'),
+        kpiCard('平均轮次', flow.avg_rounds == null ? '—' : Number(flow.avg_rounds).toFixed(1),
+                '每缺陷客户单轮次'),
+      ].join('');
+      $('stat-flow-customers').innerHTML = (flow.by_customer || []).map((c) =>
+        '<tr><td>' + esc(c.customer_name) + '</td>' +
+        '<td class="num">' + esc(String(c.sent || 0)) + '</td>' +
+        '<td class="num">' + esc(String(c.fixed || 0)) + '</td>' +
+        '<td class="num">' + esc(String(c.rejected || 0)) + '</td></tr>').join('') ||
+        '<tr class="empty-row"><td colspan="4">本期还没有送客户记录</td></tr>';
+      $('stat-flow-note').textContent = flow.cutoff
+        ? '自 ' + fmtTime(flow.cutoff) + ' 起只统计新缺陷；历史缺口不补假数据，空值显示 —'
+        : '暂无流转切点数据';
+    } catch (err) {
+      $('stat-flow-cards').innerHTML = '<div class="hint">缺陷流转指标加载失败：' +
+        esc(err.message) + '</div>';
+    }
   }
 
   // ---------------------------------------------------------------------
   // M1: accounts
   // ---------------------------------------------------------------------
+  async function loadCustomers() {
+    const data = await api('/api/test/bug-customers');
+    state.bugCustomers = data.customers || [];
+    $('cust-rows').innerHTML = state.bugCustomers.map((c) => '<tr>' +
+      '<td class="mono">' + c.id + '</td>' +
+      '<td>' + esc(c.name) + '</td>' +
+      '<td class="mono">' + esc(c.code || '—') + '</td>' +
+      '<td>' + (c.active ? '<span class="status-tag pass">启用</span>'
+        : '<span class="status-tag expired">停用</span>') + '</td>' +
+      '<td>' + esc(c.note || '') + '</td>' +
+      '<td><button class="op-link" data-cust-toggle="' + c.id + '" data-next="' +
+      (c.active ? '0' : '1') + '">' + (c.active ? '停用' : '启用') + '</button></td>' +
+      '</tr>').join('') || '<tr class="empty-row"><td colspan="6">还没有客户档案</td></tr>';
+    $('cust-meta').textContent = '共 ' + state.bugCustomers.length + ' 个客户';
+    fillBugScope();
+  }
+
+  async function createCustomer() {
+    const name = $('cust-name').value.trim();
+    if (!name) { toast('客户名称必填', true); return; }
+    await api('/api/test/bug-customers', {
+      method: 'POST',
+      body: JSON.stringify({ name: name, code: $('cust-code').value.trim(),
+                             note: $('cust-note').value.trim(),
+                             active: Number($('cust-active').value) }),
+    });
+    $('cust-name').value = '';
+    $('cust-code').value = '';
+    $('cust-note').value = '';
+    toast('客户已新增');
+    await loadCustomers();
+  }
+
   async function loadAccounts() {
     const data = await api('/api/auth/accounts');
     state.accounts = data.accounts || [];
@@ -5121,6 +6049,9 @@
     $('acct-rows').innerHTML = rows.length ? rows.join('')
       : '<tr class="empty-row"><td colspan="8">还没有人员，先新增人员并开号</td></tr>';
     $('acct-meta').textContent = '共 ' + state.accounts.length + ' 人 · 初始密码首次登录必须修改';
+    if (can('manage_customers')) {
+      await loadCustomers();
+    }
   }
 
   async function batchAccounts() {
@@ -5199,10 +6130,15 @@
   function bindNewTabs() {
     $('logout-btn').addEventListener('click', logout);
     document.querySelectorAll('.tab[data-tab="bugs"]').forEach((tab) => {
-      tab.addEventListener('click', () => loadBugs().catch((e) => toast(e.message, true)));
+      tab.addEventListener('click', () => {
+        loadBugCustomersAndBatches()
+          .then(() => (state.bugView === 'batches' ? loadBatches() : loadBugs()))
+          .catch((e) => toast(e.message, true));
+      });
     });
     document.querySelectorAll('.tab[data-tab="regressions"]').forEach((tab) => {
-      tab.addEventListener('click', () => loadRegressions()
+      tab.addEventListener('click', () => (state.regView === 'board'
+        ? loadRegBoard() : loadRegressions())
         .catch((e) => toast(e.message, true)));
     });
     $('reg-search').addEventListener('click', () => {
@@ -5339,6 +6275,200 @@
     $('bn-cancel').addEventListener('click', () => { $('bug-new-modal').hidden = true; });
     $('bn-save').addEventListener('click', () => submitBugManual()
       .catch((e) => toast(e.message, true)));
+
+    // ---- V1 缺陷流程交互 ----
+    document.querySelectorAll('[data-bug-view]').forEach((el) => {
+      el.addEventListener('click', () => switchBugView(el.dataset.bugView));
+    });
+    $('bug-stage-tabs').addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-review-queue]')) {
+        openPendingReviewQueue().catch((e) => toast(e.message, true));
+        return;
+      }
+      const hit = ev.target.closest('[data-stage]');
+      if (hit) {
+        state.bugStage = hit.dataset.stage;
+        state.bugPage = 1;
+        loadBugs().catch((e) => toast(e.message, true));
+      }
+    });
+    ['bug-customer', 'bug-batch', 'bug-order'].forEach((id) => {
+      if ($(id)) $(id).addEventListener('change', () => {
+        state.bugPage = 1;
+        loadBugs().catch((e) => toast(e.message, true));
+      });
+    });
+    $('bug-rows').addEventListener('change', (ev) => {
+      const pick = ev.target.closest('.bug-pick');
+      if (!pick) return;
+      const id = Number(pick.dataset.id);
+      if (pick.checked) state.bugSelected.add(id);
+      else state.bugSelected.delete(id);
+      updateBugBulk();
+    });
+    $('bug-check-page').addEventListener('change', (ev) => {
+      (state.bugs || []).forEach((b) => {
+        if (ev.target.checked) state.bugSelected.add(Number(b.id));
+        else state.bugSelected.delete(Number(b.id));
+      });
+      loadBugs().catch((e) => toast(e.message, true));
+    });
+    $('bug-bulk').addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-bug-bulk]');
+      if (hit) runBulkAction(hit.dataset.bugBulk);
+    });
+    $('bug-rows').addEventListener('click', (ev) => {
+      const review = ev.target.closest('[data-review-bug]');
+      if (review) {
+        openReviewQueue([Number(review.dataset.reviewBug)]);
+        return;
+      }
+      const external = ev.target.closest('[data-external-bug]');
+      if (external) {
+        openExternal(Number(external.dataset.externalBug)).catch((e) =>
+          toast(e.message, true));
+      }
+    });
+    // 审核抽屉
+    $('rv-close').addEventListener('click', () => { $('bug-review-modal').hidden = true; });
+    $('rv-approve').addEventListener('click', () => submitReview('approve')
+      .catch((e) => toast(e.message, true)));
+    $('rv-reject').addEventListener('click', () => submitReview('reject')
+      .catch((e) => toast(e.message, true)));
+    $('rv-prev').addEventListener('click', () => {
+      if (state.reviewIndex > 0) { state.reviewIndex -= 1; showReviewItem(); }
+    });
+    $('rv-next').addEventListener('click', () => {
+      if (state.reviewIndex < state.reviewQueue.length - 1) {
+        state.reviewIndex += 1;
+        showReviewItem().catch((e) => toast(e.message, true));
+      }
+    });
+    $('rv-queue').addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-rv-idx]');
+      if (hit) {
+        state.reviewIndex = Number(hit.dataset.rvIdx);
+        showReviewItem().catch((e) => toast(e.message, true));
+      }
+    });
+    document.querySelectorAll('input[name="rv-decision"]').forEach((el) => {
+      el.addEventListener('change', () => setReviewDecision(el.value));
+    });
+    // 批次
+    $('batch-search').addEventListener('click', () => {
+      state.batchPage = 1;
+      loadBatches().catch((e) => toast(e.message, true));
+    });
+    ['batch-customer-filter', 'batch-state-filter'].forEach((id) => {
+      $(id).addEventListener('change', () => {
+        state.batchPage = 1;
+        loadBatches().catch((e) => toast(e.message, true));
+      });
+    });
+    $('batch-prev').addEventListener('click', () => {
+      if (state.batchPage > 1) { state.batchPage -= 1; loadBatches(); }
+    });
+    $('batch-next').addEventListener('click', () => {
+      const pages = Math.max(1, Math.ceil(state.batchTotal / 50));
+      if (state.batchPage < pages) { state.batchPage += 1; loadBatches(); }
+    });
+    $('batch-rows').addEventListener('click', (ev) => {
+      const open = ev.target.closest('[data-batch-open]');
+      if (open) { openBatch(Number(open.dataset.batchOpen)).catch((e) => toast(e.message, true)); return; }
+      const fill = ev.target.closest('[data-batch-fill]');
+      if (fill) { openFill('batch', Number(fill.dataset.batchFill)); return; }
+      const exp = ev.target.closest('[data-batch-export]');
+      if (exp) {
+        openBatch(Number(exp.dataset.batchExport)).then(() =>
+          exportBatch('xlsx', $('batch-export-xlsx'))).catch((e) => toast(e.message, true));
+      }
+    });
+    $('batch-new').addEventListener('click', () => {
+      if (!state.bugSelected.size) { toast('先在缺陷列表勾选待送客户的缺陷', true); return; }
+      openBatchCreate(selectedBugIds());
+    });
+    $('batch-export-xlsx').addEventListener('click', () => exportBatch('xlsx',
+      $('batch-export-xlsx')).catch((e) => toast(e.message, true)));
+    $('batch-export-csv').addEventListener('click', () => exportBatch('csv',
+      $('batch-export-csv')).catch((e) => toast(e.message, true)));
+    $('batch-submit').addEventListener('click', () => submitBatch(state.batchId)
+      .catch((e) => toast(e.message, true)));
+    $('batch-fill').addEventListener('click', () => openFill('batch', state.batchId));
+    $('batch-cancel').addEventListener('click', () => openReason('作废批次', {
+      onSave: async (reason) => {
+        await api('/api/test/bug-batches/' + state.batchId + '/cancel', {
+          method: 'POST', body: JSON.stringify({ reason: reason }),
+        });
+        toast('批次已作废');
+        await loadBatches();
+        await openBatch(state.batchId);
+        await loadBugs();
+      },
+    }));
+    $('bb-cancel').addEventListener('click', () => { $('bug-batch-modal').hidden = true; });
+    $('bb-save').addEventListener('click', () => submitBatchCreate()
+      .catch((e) => toast(e.message, true)));
+    // 回填 / 客户信息
+    $('bfill-preview').addEventListener('click', fillPreview);
+    $('bfill-cancel').addEventListener('click', () => { $('bug-fill-modal').hidden = true; });
+    $('bfill-save').addEventListener('click', () => saveFill()
+      .catch((e) => toast(e.message, true)));
+    $('bx-cancel').addEventListener('click', () => { $('bug-external-modal').hidden = true; });
+    $('bx-save').addEventListener('click', () => saveExternal()
+      .catch((e) => toast(e.message, true)));
+    $('br-cancel').addEventListener('click', () => { $('bug-reason-modal').hidden = true; });
+    $('br-save').addEventListener('click', () => saveReason()
+      .catch((e) => toast(e.message, true)));
+    $('ba-cancel').addEventListener('click', () => { $('bug-assign-modal').hidden = true; });
+    $('ba-save').addEventListener('click', () => saveAssign()
+      .catch((e) => toast(e.message, true)));
+    $('bm-customer-actions').addEventListener('click', (ev) => {
+      const ext = ev.target.closest('[data-bug-external]');
+      if (ext) { openExternal(Number(ext.dataset.bugExternal)).catch((e) => toast(e.message, true)); return; }
+      const quick = ev.target.closest('[data-bug-external-quick]');
+      if (quick) {
+        openExternal(Number(quick.dataset.bugId), quick.dataset.bugExternalQuick)
+          .catch((e) => toast(e.message, true));
+        return;
+      }
+      const reopen = ev.target.closest('[data-bug-reopen]');
+      if (reopen) { openReopen(Number(reopen.dataset.bugReopen)); return; }
+      const resubmit = ev.target.closest('[data-bug-resubmit]');
+      if (resubmit) {
+        resubmitBug(Number(resubmit.dataset.bugResubmit))
+          .catch((e) => toast(e.message, true));
+        return;
+      }
+      const cancel = ev.target.closest('[data-bug-cancel]');
+      if (cancel) { openCancelBug(Number(cancel.dataset.bugCancel)); }
+    });
+    // 回归看板
+    document.querySelectorAll('[data-reg-view]').forEach((el) => {
+      el.addEventListener('click', () => switchRegView(el.dataset.regView));
+    });
+    $('reg-board').addEventListener('click', (ev) => {
+      const hit = ev.target.closest('[data-bug]');
+      if (hit) openBug(Number(hit.dataset.bug)).catch((e) => toast(e.message, true));
+    });
+    $('reg-board').addEventListener('change', (ev) => {
+      const pick = ev.target.closest('.reg-board-pick');
+      if (!pick) return;
+      const id = Number(pick.dataset.id);
+      if (pick.checked) state.regBoardSelected.add(id);
+      else state.regBoardSelected.delete(id);
+      updateBoardBulk();
+    });
+    $('reg-board-clear').addEventListener('click', () => {
+      state.regBoardSelected.clear();
+      loadRegBoard().catch((e) => toast(e.message, true));
+    });
+    $('reg-board-assign').addEventListener('click', () => {
+      openAssign(Array.from(state.regBoardSelected))
+        .catch((e) => toast(e.message, true));
+    });
+    $('reg-assign-open').addEventListener('click', () => {
+      openAssign([]).catch((e) => toast(e.message, true));
+    });
     $('stat-query').addEventListener('click', () => loadStats()
       .catch((e) => toast(e.message, true)));
     $('stat-project').addEventListener('change', () => {
@@ -5348,6 +6478,17 @@
       .catch((e) => toast(e.message, true)));
     $('acct-create').addEventListener('click', () => createAccount()
       .catch((e) => toast(e.message, true)));
+    if ($('cust-create')) {
+      $('cust-create').addEventListener('click', () => createCustomer()
+        .catch((e) => toast(e.message, true)));
+      $('cust-rows').addEventListener('click', (ev) => {
+        const hit = ev.target.closest('[data-cust-toggle]');
+        if (!hit) return;
+        api('/api/test/bug-customers/' + hit.dataset.custToggle, {
+          method: 'PUT', body: JSON.stringify({ active: hit.dataset.next === '1' }),
+        }).then(() => loadCustomers()).catch((e) => toast(e.message, true));
+      });
+    }
     $('acct-rows').addEventListener('click', (ev) => {
       const reset = ev.target.closest('[data-acct-reset]');
       if (reset) { resetAccount(Number(reset.dataset.acctReset)).catch((e) => toast(e.message, true)); return; }
@@ -5385,6 +6526,7 @@
       if (perms.view_board) jobs.push(loadHome());
       if (perms.manage_cases) jobs.push(loadCases());
       await Promise.all(jobs);
+      await loadBugCustomersAndBatches();
       fillBugScope();
     } catch (err) {
       toast('加载失败：' + err.message, true);
@@ -5395,6 +6537,12 @@
     const initialTab = (location.hash || '').slice(1);
     if (initialTab && initialTab !== 'home') {
       showTab(initialTab, true);
+      if (initialTab === 'bugs') loadBugs().catch((e) => toast(e.message, true));
+      if (initialTab === 'regressions') {
+        (state.regView === 'board' ? loadRegBoard() : loadRegressions())
+          .catch((e) => toast(e.message, true));
+      }
+      if (initialTab === 'stats') loadStats().catch((e) => toast(e.message, true));
     }
     setInterval(() => { loadBootstrap().catch(() => {}); }, 30000);
     loadStorage();

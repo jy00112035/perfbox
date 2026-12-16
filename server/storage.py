@@ -328,7 +328,9 @@ CREATE TABLE IF NOT EXISTS assignments (
     version_id INTEGER DEFAULT 0,
     station_id INTEGER DEFAULT 0,
     kind TEXT NOT NULL DEFAULT 'case',
-    bug_id INTEGER DEFAULT 0
+    bug_id INTEGER DEFAULT 0,
+    round_no INTEGER NOT NULL DEFAULT 1,
+    finish_kind TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -492,7 +494,15 @@ CREATE TABLE IF NOT EXISTS bugs (
     environment TEXT DEFAULT '',
     created_at REAL, updated_at REAL,
     closed_at REAL DEFAULT 0,
-    deleted_at REAL DEFAULT 0
+    deleted_at REAL DEFAULT 0,
+    -- 缺陷流程 V1（增量列）：stage 是业务真相，state 是兼容投影。
+    stage TEXT NOT NULL DEFAULT '',
+    stage_since REAL DEFAULT 0,
+    review_state TEXT NOT NULL DEFAULT '',
+    customer_id INTEGER NOT NULL DEFAULT 0,
+    external_issue_no TEXT NOT NULL DEFAULT '',
+    external_status TEXT NOT NULL DEFAULT '',
+    reopened_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bugs_no ON bugs(bug_no) WHERE bug_no <> '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bugs_client
@@ -510,9 +520,111 @@ CREATE TABLE IF NOT EXISTS bug_events (
     comment TEXT DEFAULT '',
     created_at REAL,
     event_type TEXT NOT NULL DEFAULT 'state',
-    run_id TEXT DEFAULT ''
+    run_id TEXT DEFAULT '',
+    stage TEXT DEFAULT '',
+    ref_type TEXT DEFAULT '',
+    ref_id INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_bug_events_bug ON bug_events(bug_id, created_at);
+
+-- ---- 缺陷流程 V1（审核 / 送客户批次 / 客户单） -----------------------------
+CREATE TABLE IF NOT EXISTS bug_customers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    code TEXT DEFAULT '',
+    project_id INTEGER DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    api_enabled INTEGER NOT NULL DEFAULT 0,
+    api_kind TEXT DEFAULT '',
+    api_base TEXT DEFAULT '',
+    api_token TEXT DEFAULT '',
+    field_map TEXT DEFAULT '',
+    status_map TEXT DEFAULT '',
+    severity_map TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    created_at REAL, updated_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS bug_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bug_id INTEGER NOT NULL,
+    reviewer_person_id INTEGER DEFAULT 0,
+    decision TEXT NOT NULL,
+    reason_code TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    severity_before TEXT DEFAULT '',
+    severity_after TEXT DEFAULT '',
+    created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_bug_reviews_bug ON bug_reviews(bug_id, created_at);
+
+CREATE TABLE IF NOT EXISTS bug_external_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_no TEXT NOT NULL DEFAULT '',
+    customer_id INTEGER NOT NULL DEFAULT 0,
+    project_id INTEGER DEFAULT 0,
+    version_id INTEGER DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'draft',
+    format TEXT DEFAULT 'xlsx',
+    exported_by INTEGER DEFAULT 0,
+    exported_at REAL DEFAULT 0,
+    sent_at REAL DEFAULT 0,
+    item_count INTEGER DEFAULT 0,
+    filled_count INTEGER DEFAULT 0,
+    file_name TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_batches_no
+    ON bug_external_batches(batch_no) WHERE batch_no <> '';
+CREATE INDEX IF NOT EXISTS idx_bug_batches_state
+    ON bug_external_batches(state, created_at);
+
+CREATE TABLE IF NOT EXISTS bug_external_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bug_id INTEGER NOT NULL,
+    batch_id INTEGER DEFAULT 0,
+    customer_id INTEGER DEFAULT 0,
+    issue_no TEXT DEFAULT '',
+    issue_url TEXT DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'pending',
+    round_no INTEGER NOT NULL DEFAULT 1,
+    sent_at REAL DEFAULT 0,
+    customer_status TEXT DEFAULT '',
+    customer_status_at REAL DEFAULT 0,
+    last_sync_at REAL DEFAULT 0,
+    sync_state TEXT DEFAULT '',
+    sync_error TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_links_batch
+    ON bug_external_links(batch_id, bug_id) WHERE batch_id > 0;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_links_issue
+    ON bug_external_links(customer_id, issue_no)
+    WHERE issue_no <> '' AND state <> 'superseded';
+-- 一个 bug 同一时刻只能有一条有效客户单；历史轮次置 superseded 保留可查。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_links_active
+    ON bug_external_links(bug_id) WHERE state <> 'superseded';
+CREATE INDEX IF NOT EXISTS idx_bug_links_bug
+    ON bug_external_links(bug_id, round_no);
+
+-- V2 预留：客户系统推送日志，V1 建表不使用。
+CREATE TABLE IF NOT EXISTS bug_push_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER DEFAULT 0,
+    link_id INTEGER DEFAULT 0,
+    action TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    ok INTEGER NOT NULL DEFAULT 0,
+    idem_key TEXT DEFAULT '',
+    request TEXT DEFAULT '',
+    status_code INTEGER DEFAULT 0,
+    response TEXT DEFAULT '',
+    created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_push_idem
+    ON bug_push_logs(idem_key) WHERE idem_key <> '';
 
 -- ---- 存储保留二期 ---------------------------------------------------------
 -- 策略入库：key 一条，source 记录这条值来自界面(ui)还是启动参数(arg)。
@@ -691,6 +803,42 @@ BUG_STATE_LABELS = {
     "verifying": "待验证", "closed": "已关闭", "rejected": "已拒绝",
 }
 BUG_TERMINAL_STATES = ("closed", "rejected")
+# 缺陷业务阶段（V1 手动闭环）：state 是给老执行端的兼容投影，stage 才是流程真相。
+BUG_STAGES = ("pending_review", "review_rejected", "to_send", "sent",
+              "customer_rejected", "to_regress", "regressing",
+              "regress_failed", "closed", "cancelled")
+BUG_STAGE_LABELS = {
+    "pending_review": "待审核", "review_rejected": "审核驳回",
+    "to_send": "待送客户", "sent": "客户修复中",
+    "customer_rejected": "客户拒绝/不修", "to_regress": "待回归",
+    "regressing": "回归中", "regress_failed": "回归不通过",
+    "closed": "已关闭", "cancelled": "已作废",
+}
+# stage -> state：唯一投影表，set_bug_stage 与启动巡检都用它。
+STAGE_STATE = {
+    "pending_review": "pending", "review_rejected": "rejected",
+    "to_send": "confirmed", "sent": "fixing",
+    "customer_rejected": "rejected", "to_regress": "verifying",
+    "regressing": "verifying", "regress_failed": "fixing",
+    "closed": "closed", "cancelled": "rejected",
+}
+# 停留在这些阶段超过阈值只标红提示，不阻断流程（design §2.5）。
+STAGE_OVERDUE_SECONDS = {
+    "pending_review": 24 * 3600, "to_send": 24 * 3600,
+    "sent": 7 * 86400, "to_regress": 48 * 3600,
+}
+BUG_REVIEW_DECISIONS = ("approve", "reject")
+BUG_REVIEW_REASONS = {
+    "duplicate": "重复缺陷", "not_reproducible": "无法复现",
+    "info_missing": "信息不足", "not_a_bug": "非缺陷",
+    "out_of_scope": "不属于本版本", "other": "其他",
+}
+BUG_LINK_STATES = ("pending", "sent", "fixed", "rejected", "superseded")
+BUG_BATCH_STATES = ("draft", "sent", "partial", "done", "cancelled")
+BUG_FLOW_CUTOFF_KEY = "bug_flow_cutoff"
+BUG_STAGE_BACKFILL_KEY = "bug_stage_backfill_v1"
+BUG_EVENT_TYPES = ("state", "submit", "resubmit", "review", "external",
+                   "regression", "close", "reopen", "cancel")
 BUG_SEVERITIES = ("blocker", "critical", "major", "minor", "trivial")
 BUG_SEVERITY_LABELS = {
     "blocker": "致命", "critical": "严重", "major": "一般",
@@ -814,6 +962,28 @@ class Store:
             self._ensure_column("runs", "dup_bug_no", "TEXT DEFAULT ''")
             self._ensure_column("bug_events", "event_type", "TEXT NOT NULL DEFAULT 'state'")
             self._ensure_column("bug_events", "run_id", "TEXT DEFAULT ''")
+            # 缺陷流程 V1：只加列，不动 state 枚举；老库补列后由
+            # _migrate_bug_flow 一次性回填 stage（幂等开关在 app_meta）。
+            for column, decl in (
+                    ("stage", "TEXT NOT NULL DEFAULT ''"),
+                    ("stage_since", "REAL DEFAULT 0"),
+                    ("review_state", "TEXT NOT NULL DEFAULT ''"),
+                    ("customer_id", "INTEGER NOT NULL DEFAULT 0"),
+                    ("external_issue_no", "TEXT NOT NULL DEFAULT ''"),
+                    ("external_status", "TEXT NOT NULL DEFAULT ''"),
+                    ("reopened_count", "INTEGER NOT NULL DEFAULT 0")):
+                self._ensure_column("bugs", column, decl)
+            self._ensure_column("bug_events", "stage", "TEXT DEFAULT ''")
+            self._ensure_column("bug_events", "ref_type", "TEXT DEFAULT ''")
+            self._ensure_column("bug_events", "ref_id", "INTEGER DEFAULT 0")
+            self._ensure_column("assignments", "round_no",
+                                "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column("assignments", "finish_kind",
+                                "TEXT NOT NULL DEFAULT ''")
+            # 索引必须在补列之后建：老库的 bugs 还没有 stage 列。
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_bugs_stage "
+                            "ON bugs(stage, stage_since)")
+            self._migrate_bug_flow()
             # 工位会话（V1）：工位维修状态 + 录制停止时间（可选增强）。
             self._ensure_column("stations", "status", "TEXT NOT NULL DEFAULT 'NORMAL'")
             self._ensure_column("stations", "lock_note", "TEXT DEFAULT ''")
@@ -835,6 +1005,81 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}
         if column not in cols:
             self.db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
+
+    def _migrate_bug_flow(self):
+        """缺陷流程 V1 的历史回填与一致性巡检（design §3.6 / §8.4）。
+
+        只从现有 state / 回归事件 / 客户单推导 stage，不补审核、批次、单号
+        等不存在的凭据；幂等开关写在 app_meta，重启不会重复改历史行。
+        """
+        now = time.time()
+        cutoff = self.db.execute(
+            "SELECT value FROM app_meta WHERE key=?", (BUG_FLOW_CUTOFF_KEY,)).fetchone()
+        if cutoff is None:
+            self.db.execute(
+                "INSERT OR IGNORE INTO app_meta(key,value,updated_at) VALUES(?,?,?)",
+                (BUG_FLOW_CUTOFF_KEY, "%.3f" % now, now))
+        done = self.db.execute(
+            "SELECT value FROM app_meta WHERE key=?",
+            (BUG_STAGE_BACKFILL_KEY,)).fetchone()
+        if done is not None and str(done["value"]) == "1":
+            self._sync_bug_states()
+            return
+        rows = self.db.execute(
+            "SELECT id, state, stage, created_at, updated_at, closed_at "
+            "FROM bugs WHERE COALESCE(deleted_at,0)=0").fetchall()
+        for row in rows:
+            if str(row["stage"] or ""):
+                continue
+            state = str(row["state"] or "pending")
+            stage = {
+                "pending": "pending_review", "confirmed": "to_send",
+                "closed": "closed", "rejected": "review_rejected",
+            }.get(state, "")
+            if state == "fixing":
+                last = self.db.execute(
+                    "SELECT to_state FROM bug_events WHERE bug_id=? "
+                    "AND event_type='regression' ORDER BY created_at DESC, id DESC "
+                    "LIMIT 1", (int(row["id"]),)).fetchone()
+                stage = "regress_failed" if last and last["to_state"] == "fixing" \
+                    else "sent"
+            elif state == "verifying":
+                active = self.db.execute(
+                    "SELECT 1 FROM assignments WHERE kind='regression' AND bug_id=? "
+                    "AND state IN (0,1) LIMIT 1", (int(row["id"]),)).fetchone()
+                stage = "regressing" if active else "to_regress"
+            if not stage:
+                continue
+            since = float(row["updated_at"] or row["created_at"] or 0)
+            if stage == "closed" and float(row["closed_at"] or 0) > 0:
+                since = float(row["closed_at"])
+            self.db.execute(
+                "UPDATE bugs SET stage=?, stage_since=? WHERE id=?",
+                (stage, since or now, int(row["id"])))
+        self.db.execute(
+            "INSERT INTO app_meta(key,value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+            "updated_at=excluded.updated_at",
+            (BUG_STAGE_BACKFILL_KEY, "1", now))
+        self._sync_bug_states()
+
+    def _sync_bug_states(self):
+        """stage 是真相：发现 state 漂移就按投影表改回 state 并记日志。"""
+        fixed = 0
+        rows = self.db.execute(
+            "SELECT id, stage, state, closed_at FROM bugs "
+            "WHERE COALESCE(deleted_at,0)=0 AND COALESCE(stage,'')<>''").fetchall()
+        for row in rows:
+            want = STAGE_STATE.get(str(row["stage"] or ""))
+            if not want or want == row["state"]:
+                continue
+            closed = time.time() if row["stage"] == "closed" else 0
+            self.db.execute(
+                "UPDATE bugs SET state=?, closed_at=? WHERE id=?",
+                (want, closed, int(row["id"])))
+            fixed += 1
+        if fixed:
+            print("[storage] bug stage/state drift repaired: %d row(s)" % fixed)
 
     def _migrate_workstation_sessions(self):
         """建唯一索引前先清理历史重复占用（E29）：同一账号 / 同一工位只保留
@@ -2295,28 +2540,34 @@ class Store:
             "probability": str(fields.get("probability") or "")[:16],
             "probability_detail": str(fields.get("probability_detail") or "")[:200],
             "environment": str(fields.get("environment") or "")[:500],
+            "stage": str(fields.get("stage") or "pending_review"),
+            "review_state": str(fields.get("review_state") or "pending"),
         }
         cur = self.db.execute(
             "INSERT INTO bugs(title,description,severity,state,source,run_id,"
             "case_id,version_id,project_id,case_no_snapshot,case_title_snapshot,"
             "module_snapshot,reporter_person_id,assignee_person_id,client_uid,"
             "resolution,probability,probability_detail,environment,"
-            "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "created_at,updated_at,stage,stage_since,review_state) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (data["title"], data["description"], data["severity"], data["state"],
              data["source"], data["run_id"], data["case_id"], data["version_id"],
              data["project_id"], data["case_no_snapshot"],
              data["case_title_snapshot"], data["module_snapshot"],
              data["reporter_person_id"], data["assignee_person_id"],
              data["client_uid"], data["resolution"], data["probability"],
-             data["probability_detail"], data["environment"], now, now))
+             data["probability_detail"], data["environment"], now, now,
+             data["stage"], now, data["review_state"]))
         bug_id = int(cur.lastrowid)
         self.db.execute("UPDATE bugs SET bug_no=? WHERE id=?",
                         ("BUG-%06d" % bug_id, bug_id))
         self.db.execute(
             "INSERT INTO bug_events(bug_id,from_state,to_state,actor_person_id,"
-            "comment,created_at) VALUES(?,?,?,?,?,?)",
+            "comment,created_at,event_type,stage,ref_type,ref_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (bug_id, "", data["state"], int(actor_person_id or 0),
-             "创建" if data["source"] == "manual" else "执行中发现", now))
+             "创建" if data["source"] == "manual" else "执行中发现", now,
+             "submit", data["stage"], "", 0))
         return bug_id
 
     def create_bug(self, fields, actor_person_id=0, now=None):
@@ -2327,21 +2578,57 @@ class Store:
         return self.get_bug(bug_id)
 
     def get_bug(self, bug_id, include_deleted=False):
-        sql = "SELECT * FROM bugs WHERE id=?"
+        sql = ("SELECT b.*, COALESCE(v.name,'') AS version_name, "
+               "COALESCE(c.name,'') AS customer_name FROM bugs b "
+               "LEFT JOIN project_versions v ON v.id=b.version_id "
+               "LEFT JOIN bug_customers c ON c.id=b.customer_id WHERE b.id=?")
         if not include_deleted:
-            sql += " AND COALESCE(deleted_at,0)=0"
+            sql += " AND COALESCE(b.deleted_at,0)=0"
         with self.lock:
             row = self.db.execute(sql, (int(bug_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def get_bug_by_no(self, bug_no):
+        text = str(bug_no or "").strip().upper()
+        if not text:
+            return {}
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM bugs WHERE UPPER(bug_no)=? AND "
+                "COALESCE(deleted_at,0)=0", (text,)).fetchone()
         return dict(row) if row else {}
 
     def list_bugs(self, state="", severity="", probability="", project_id=0,
                   version_id=0, case_id=0, run_id="", assignee_person_id=0,
                   reporter_person_id=0, source="", q="", person_id=0,
-                  regression="", module="", limit=50, offset=0):
+                  regression="", module="", stage="", customer_id=0,
+                  batch_id=0, issue_no="", overdue=0, order="created",
+                  limit=50, offset=0):
         where, args = ["COALESCE(b.deleted_at,0)=0"], []
         if state:
             where.append("b.state=?")
             args.append(state)
+        if stage:
+            where.append("b.stage=?")
+            args.append(stage)
+        if customer_id:
+            where.append("COALESCE(lk.customer_id,0)=?")
+            args.append(int(customer_id))
+        if batch_id:
+            where.append("EXISTS (SELECT 1 FROM bug_external_links bl "
+                         "WHERE bl.bug_id=b.id AND bl.batch_id=?)")
+            args.append(int(batch_id))
+        if issue_no:
+            where.append("COALESCE(lk.issue_no,'') LIKE ?")
+            args.append("%" + issue_no + "%")
+        if overdue:
+            now = time.time()
+            clauses = []
+            for key, seconds in STAGE_OVERDUE_SECONDS.items():
+                clauses.append("(b.stage=? AND ?-COALESCE(NULLIF(b.stage_since,0),"
+                               "b.created_at)>?)")
+                args.extend([key, now, seconds])
+            where.append("(" + " OR ".join(clauses) + ")")
         if severity:
             where.append("b.severity=?")
             args.append(severity)
@@ -2370,8 +2657,12 @@ class Store:
             where.append("b.source=?")
             args.append(source)
         if person_id:
-            where.append("(b.reporter_person_id=? OR b.assignee_person_id=?)")
-            args.extend([int(person_id), int(person_id)])
+            # tester 的可见范围：自己提交 / 负责 / 被派过回归（含已完成）。
+            where.append("(b.reporter_person_id=? OR b.assignee_person_id=? "
+                         "OR EXISTS (SELECT 1 FROM assignments ra "
+                         "WHERE ra.kind='regression' AND ra.bug_id=b.id "
+                         "AND ra.person_id=?))")
+            args.extend([int(person_id), int(person_id), int(person_id)])
         if module:
             # 模块快照形如「一级 / 二级 / 三级」；选中上级时把下级一并包含。
             where.append("(b.module_snapshot=? OR b.module_snapshot LIKE ?)")
@@ -2401,14 +2692,24 @@ class Store:
                 args.extend([ev, ev])
         base = ("FROM bugs b LEFT JOIN persons rp ON rp.id=b.reporter_person_id "
                 "LEFT JOIN persons ap ON ap.id=b.assignee_person_id "
-                "LEFT JOIN project_versions v ON v.id=b.version_id ")
+                "LEFT JOIN project_versions v ON v.id=b.version_id "
+                "LEFT JOIN bug_external_links lk ON lk.bug_id=b.id "
+                "AND lk.state<>'superseded' "
+                "LEFT JOIN bug_customers cu ON cu.id=lk.customer_id ")
         where_sql = " WHERE " + " AND ".join(where)
+        order_sql = (" ORDER BY COALESCE(NULLIF(b.stage_since,0),b.created_at) ASC, "
+                     "b.id DESC" if order == "stage"
+                     else " ORDER BY b.created_at DESC, b.id DESC")
         with self.lock:
             rows = self.db.execute(
                 "SELECT b.*, COALESCE(rp.name,'') AS reporter_name, "
                 "COALESCE(ap.name,'') AS assignee_name, "
-                "COALESCE(v.name,'') AS version_name " + base + where_sql +
-                " ORDER BY b.created_at DESC, b.id DESC LIMIT ? OFFSET ?",
+                "COALESCE(v.name,'') AS version_name, "
+                "COALESCE(lk.issue_no,b.external_issue_no,'') AS issue_no, "
+                "COALESCE(cu.name,'') AS customer_name, "
+                "COALESCE(lk.batch_id,0) AS batch_id, "
+                "COALESCE(lk.round_no,1) AS round_no " + base + where_sql +
+                order_sql + " LIMIT ? OFFSET ?",
                 args + [int(limit), int(offset)]).fetchall()
             total = self.db.execute("SELECT COUNT(*) " + base + where_sql,
                                     args).fetchone()[0]
@@ -2435,7 +2736,7 @@ class Store:
     def update_bug(self, bug_id, fields):
         allowed = {"title", "description", "severity", "assignee_person_id",
                    "resolution", "probability", "probability_detail",
-                   "environment"}
+                   "environment", "version_id", "project_id"}
         sets, args = [], []
         for key, value in fields.items():
             if key in allowed:
@@ -2451,26 +2752,101 @@ class Store:
             self.db.commit()
         return True
 
-    def change_bug_state(self, bug_id, to_state, actor_person_id, comment=""):
-        """Move a bug to another state + write the timeline event, atomically."""
+    def _add_bug_event_locked(self, bug_id, from_state, to_state, actor,
+                              comment, now, event_type="state", run_id="",
+                              stage="", ref_type="", ref_id=0):
+        cur = self.db.execute(
+            "INSERT INTO bug_events(bug_id,from_state,to_state,actor_person_id,"
+            "comment,created_at,event_type,run_id,stage,ref_type,ref_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (int(bug_id), str(from_state or ""), str(to_state or ""),
+             int(actor or 0), str(comment or "")[:2000], float(now),
+             str(event_type or "state"), str(run_id or ""), str(stage or ""),
+             str(ref_type or ""), int(ref_id or 0)))
+        return int(cur.lastrowid)
+
+    def _set_bug_stage_locked(self, row, stage, actor, note="",
+                              event_type="stage", ref_type="", ref_id=0,
+                              extra=None):
+        """单写入口（调用方已持有 lock + 事务）：stage/state/时间线同事务。"""
+        if stage not in BUG_STAGES:
+            raise ValueError("stage_invalid")
         now = time.time()
+        old_stage = str(row["stage"] or "")
+        new_state = STAGE_STATE[stage]
+        if old_stage == stage and not extra:
+            return False
+        sets = ["stage=?", "stage_since=?", "state=?", "updated_at=?",
+                "closed_at=?"]
+        args = [stage, now, new_state, now,
+                now if stage == "closed" else 0]
+        for key, value in (extra or {}).items():
+            if key in ("review_state", "customer_id", "external_issue_no",
+                       "external_status", "reopened_count", "severity",
+                       "probability"):
+                sets.append("%s=?" % key)
+                args.append(value)
+        args.append(int(row["id"]))
+        self.db.execute("UPDATE bugs SET " + ", ".join(sets) + " WHERE id=?", args)
+        self._add_bug_event_locked(
+            row["id"], row["state"], new_state, actor, note, now, event_type,
+            stage=stage, ref_type=ref_type, ref_id=ref_id)
+        return True
+
+    def set_bug_stage(self, bug_id, stage, actor_person_id=0, note="",
+                      event_type="stage", ref_type="", ref_id=0, extra=None,
+                      expected_updated_at=None):
+        """唯一阶段写入入口（design §2.4/§3.5）。
+
+        一个事务里同时改 bugs.stage / stage_since / state / closed_at 并写
+        bug_events。重复点击幂等；expected_updated_at 不符时返回 conflict，
+        供审核抽屉做并发保护。
+        """
         with self.lock, self.db:
             row = self.db.execute("SELECT * FROM bugs WHERE id=?",
                                   (int(bug_id),)).fetchone()
             if not row:
                 return {}
-            cur = row["state"]
-            if cur == to_state:
+            if expected_updated_at not in (None, "") and \
+                    abs(float(row["updated_at"] or 0) -
+                        float(expected_updated_at or 0)) > 0.001:
+                return {"conflict": True, "bug": dict(row)}
+            changed = self._set_bug_stage_locked(
+                row, stage, actor_person_id, note, event_type, ref_type, ref_id,
+                extra=extra)
+        return {"duplicate": not changed, "bug": self.get_bug(bug_id)}
+
+    def change_bug_state(self, bug_id, to_state, actor_person_id, comment=""):
+        """高级操作：老状态按钮统一映射到 stage，禁止直接 UPDATE state。"""
+        row_stage = ""
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM bugs WHERE id=?",
+                                  (int(bug_id),)).fetchone()
+            if not row:
+                return {}
+            if row["state"] == to_state:
                 return {"duplicate": True, "bug": dict(row)}
-            self.db.execute(
-                "UPDATE bugs SET state=?, updated_at=?, closed_at=? WHERE id=?",
-                (to_state, now, now if to_state in BUG_TERMINAL_STATES else 0,
-                 int(bug_id)))
-            self.db.execute(
-                "INSERT INTO bug_events(bug_id,from_state,to_state,actor_person_id,"
-                "comment,created_at) VALUES(?,?,?,?,?,?)",
-                (int(bug_id), cur, to_state, int(actor_person_id or 0),
-                 str(comment or "")[:2000], now))
+            row_stage = str(row["stage"] or "")
+            if to_state == "pending":
+                stage = "pending_review"
+            elif to_state == "confirmed":
+                stage = "to_send"
+            elif to_state == "verifying":
+                stage = "to_regress"
+            elif to_state == "closed":
+                stage = "closed"
+            elif to_state == "rejected":
+                stage = ("customer_rejected" if row_stage in
+                         ("sent", "regress_failed", "customer_rejected")
+                         else "review_rejected")
+            elif to_state == "fixing":
+                stage = ("regress_failed" if row_stage in
+                         ("to_regress", "regressing", "regress_failed")
+                         else "sent")
+            else:
+                stage = "pending_review"
+            self._set_bug_stage_locked(
+                row, stage, actor_person_id, comment, event_type="state")
         return {"duplicate": False, "bug": self.get_bug(bug_id)}
 
     def bug_events(self, bug_id):
@@ -2481,6 +2857,665 @@ class Store:
                 "WHERE e.bug_id=? ORDER BY e.created_at, e.id",
                 (int(bug_id),)).fetchall()
         return [dict(r) for r in rows]
+
+    def bug_stage_counts(self, project_id=0, version_id=0, person_id=0):
+        where, args = ["COALESCE(deleted_at,0)=0"], []
+        if project_id:
+            where.append("project_id=?")
+            args.append(int(project_id))
+        if version_id:
+            where.append("version_id=?")
+            args.append(int(version_id))
+        if person_id:
+            where.append("(reporter_person_id=? OR assignee_person_id=? OR EXISTS "
+                         "(SELECT 1 FROM assignments a WHERE a.kind='regression' "
+                         "AND a.bug_id=bugs.id AND a.person_id=?))")
+            args.extend([int(person_id), int(person_id), int(person_id)])
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT stage, COUNT(*) AS n FROM bugs WHERE " +
+                " AND ".join(where) + " GROUP BY stage", args).fetchall()
+        out = {key: 0 for key in BUG_STAGES}
+        for row in rows:
+            key = str(row["stage"] or "")
+            if key in out:
+                out[key] = int(row["n"])
+        out["total"] = sum(out.values())
+        return out
+
+    # ---- customer reviews ---------------------------------------------------
+    def add_bug_review(self, bug_id, reviewer_person_id, decision,
+                       reason_code="", reason="", severity_before="",
+                       severity_after="", now=None):
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO bug_reviews(bug_id,reviewer_person_id,decision,"
+                "reason_code,reason,severity_before,severity_after,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (int(bug_id), int(reviewer_person_id or 0), str(decision),
+                 str(reason_code or "")[:32], str(reason or "")[:2000],
+                 str(severity_before or ""), str(severity_after or ""), now))
+            self.db.commit()
+            return int(cur.lastrowid)
+
+    def bug_reviews(self, bug_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT r.*, COALESCE(p.name,'') AS reviewer_name "
+                "FROM bug_reviews r LEFT JOIN persons p ON p.id=r.reviewer_person_id "
+                "WHERE r.bug_id=? ORDER BY r.created_at, r.id",
+                (int(bug_id),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def review_bug(self, bug_id, reviewer_person_id, decision, reason_code="",
+                   reason="", severity="", probability="",
+                   expected_updated_at=None):
+        """审核单条：审核记录 + 阶段推进 + 严重级修正，同一事务。"""
+        now = time.time()
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM bugs WHERE id=?",
+                                  (int(bug_id),)).fetchone()
+            if not row:
+                return {"error": "bug_not_found"}
+            if str(row["stage"] or "") != "pending_review":
+                return {"error": "not_reviewable", "bug": dict(row)}
+            if expected_updated_at not in (None, "") and \
+                    abs(float(row["updated_at"] or 0) -
+                        float(expected_updated_at or 0)) > 0.001:
+                return {"error": "not_reviewable", "bug": dict(row)}
+            before = str(row["severity"] or "")
+            after = severity or before
+            cur = self.db.execute(
+                "INSERT INTO bug_reviews(bug_id,reviewer_person_id,decision,"
+                "reason_code,reason,severity_before,severity_after,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (int(bug_id), int(reviewer_person_id or 0), str(decision),
+                 str(reason_code or "")[:32], str(reason or "")[:2000],
+                 before, after, now))
+            review_id = int(cur.lastrowid)
+            extra = {"review_state": "approved" if decision == "approve"
+                     else "rejected"}
+            if severity:
+                extra["severity"] = severity
+            if probability:
+                extra["probability"] = probability
+            self._set_bug_stage_locked(
+                row, "to_send" if decision == "approve" else "review_rejected",
+                reviewer_person_id, reason,
+                event_type="review", ref_type="review", ref_id=review_id,
+                extra=extra)
+        return {"ok": True, "bug": self.get_bug(bug_id), "review_id": review_id}
+
+    # ---- customer registry --------------------------------------------------
+    def list_bug_customers(self, active_only=False):
+        sql = "SELECT * FROM bug_customers"
+        args = []
+        if active_only:
+            sql += " WHERE active=1"
+        sql += " ORDER BY active DESC, name"
+        with self.lock:
+            rows = self.db.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_bug_customer(self, cid):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM bug_customers WHERE id=?",
+                                  (int(cid),)).fetchone()
+        return dict(row) if row else {}
+
+    def create_bug_customer(self, fields):
+        now = time.time()
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO bug_customers(name,code,project_id,active,note,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                (str(fields.get("name") or "")[:120],
+                 str(fields.get("code") or "")[:32],
+                 int(fields.get("project_id") or 0),
+                 int(fields.get("active", 1)), str(fields.get("note") or "")[:500],
+                 now, now))
+            self.db.commit()
+            return self.get_bug_customer(int(cur.lastrowid))
+
+    def update_bug_customer(self, cid, fields):
+        allowed = {"name", "code", "project_id", "active", "note"}
+        sets, args = [], []
+        for key, value in fields.items():
+            if key in allowed:
+                sets.append("%s=?" % key)
+                args.append(value)
+        if not sets:
+            return self.get_bug_customer(cid)
+        sets.append("updated_at=?")
+        args.extend([time.time(), int(cid)])
+        with self.lock:
+            self.db.execute("UPDATE bug_customers SET " + ", ".join(sets) +
+                            " WHERE id=?", args)
+            self.db.commit()
+        return self.get_bug_customer(cid)
+
+    # ---- external batches / links ------------------------------------------
+    def _next_batch_no_locked(self, now):
+        day = time.strftime("%Y%m%d", time.localtime(now))
+        prefix = "SND-%s-" % day
+        rows = self.db.execute(
+            "SELECT batch_no FROM bug_external_batches WHERE batch_no LIKE ?",
+            (prefix + "%",)).fetchall()
+        top = 0
+        for row in rows:
+            try:
+                top = max(top, int(str(row["batch_no"]).rsplit("-", 1)[1]))
+            except (ValueError, IndexError):
+                continue
+        return prefix + "%02d" % (top + 1)
+
+    def create_bug_batch(self, customer_id, bug_ids, project_id=0, version_id=0,
+                         actor=0, note=""):
+        ids = sorted({int(x) for x in (bug_ids or []) if int(x) > 0})
+        if not ids:
+            raise ValueError("batch_empty")
+        now = time.time()
+        with self.lock, self.db:
+            customer = self.db.execute(
+                "SELECT * FROM bug_customers WHERE id=? AND active=1",
+                (int(customer_id),)).fetchone()
+            if not customer:
+                raise ValueError("customer_not_found")
+            marks = ",".join("?" * len(ids))
+            rows = self.db.execute(
+                "SELECT * FROM bugs WHERE id IN (%s) AND COALESCE(deleted_at,0)=0"
+                % marks, ids).fetchall()
+            if len(rows) != len(ids):
+                raise ValueError("bug_not_found")
+            for row in rows:
+                stage = str(row["stage"] or "")
+                if stage not in ("to_send", "regress_failed"):
+                    raise ValueError("stage_transition_invalid:%d" % int(row["id"]))
+                active = self.db.execute(
+                    "SELECT * FROM bug_external_links WHERE bug_id=? "
+                    "AND state<>'superseded' ORDER BY id DESC LIMIT 1",
+                    (int(row["id"]),)).fetchone()
+                if active and stage != "regress_failed":
+                    raise ValueError("bug_link_exists:%d" % int(row["id"]))
+            batch_no = self._next_batch_no_locked(now)
+            cur = self.db.execute(
+                "INSERT INTO bug_external_batches(batch_no,customer_id,project_id,"
+                "version_id,state,format,item_count,note,created_at,updated_at) "
+                "VALUES(?,?,?,?,'draft','xlsx',?,?,?,?)",
+                (batch_no, int(customer_id), int(project_id or 0),
+                 int(version_id or 0), len(ids), str(note or "")[:500], now, now))
+            batch_id = int(cur.lastrowid)
+            for row in rows:
+                bug_id = int(row["id"])
+                active = self.db.execute(
+                    "SELECT * FROM bug_external_links WHERE bug_id=? "
+                    "AND state<>'superseded' ORDER BY id DESC LIMIT 1",
+                    (bug_id,)).fetchone()
+                round_no = 1
+                if active:
+                    self.db.execute(
+                        "UPDATE bug_external_links SET state='superseded', "
+                        "note=?, updated_at=? WHERE id=?",
+                        ("回归不通过重送" if row["stage"] == "regress_failed"
+                         else "被新批次替代", now, int(active["id"])))
+                    top = self.db.execute(
+                        "SELECT COALESCE(MAX(round_no),0) FROM bug_external_links "
+                        "WHERE bug_id=?", (bug_id,)).fetchone()[0]
+                    round_no = int(top or 0) + 1
+                self.db.execute(
+                    "INSERT INTO bug_external_links(bug_id,batch_id,customer_id,"
+                    "issue_no,state,round_no,note,created_at,updated_at) "
+                    "VALUES(?,?,?,'','pending',?,'',?,?)",
+                    (bug_id, batch_id, int(customer_id), round_no, now, now))
+                self.db.execute(
+                    "UPDATE bugs SET customer_id=?, external_issue_no='', "
+                    "external_status='', updated_at=? WHERE id=?",
+                    (int(customer_id), now, bug_id))
+            return self.get_bug_batch(batch_id)
+
+    def get_bug_batch(self, bid):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT b.*, COALESCE(c.name,'') AS customer_name, "
+                "COALESCE(c.code,'') AS customer_code, "
+                "COALESCE(v.name,'') AS version_name, "
+                "COALESCE(p.name,'') AS exporter_name "
+                "FROM bug_external_batches b "
+                "LEFT JOIN bug_customers c ON c.id=b.customer_id "
+                "LEFT JOIN project_versions v ON v.id=b.version_id "
+                "LEFT JOIN persons p ON p.id=b.exported_by WHERE b.id=?",
+                (int(bid),)).fetchone()
+        return dict(row) if row else {}
+
+    def list_bug_batches(self, customer_id=0, state="", limit=50, offset=0):
+        where, args = ["1=1"], []
+        if customer_id:
+            where.append("b.customer_id=?")
+            args.append(int(customer_id))
+        if state:
+            where.append("b.state=?")
+            args.append(state)
+        where_sql = " WHERE " + " AND ".join(where)
+        base = ("FROM bug_external_batches b "
+                "LEFT JOIN bug_customers c ON c.id=b.customer_id "
+                "LEFT JOIN project_versions v ON v.id=b.version_id "
+                "LEFT JOIN persons p ON p.id=b.exported_by ")
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT b.*, COALESCE(c.name,'') AS customer_name, "
+                "COALESCE(c.code,'') AS customer_code, "
+                "COALESCE(v.name,'') AS version_name, "
+                "COALESCE(p.name,'') AS exporter_name " + base + where_sql +
+                " ORDER BY b.id DESC LIMIT ? OFFSET ?",
+                args + [int(limit), int(offset)]).fetchall()
+            total = self.db.execute("SELECT COUNT(*) " + base + where_sql,
+                                    args).fetchone()[0]
+        return [dict(r) for r in rows], int(total)
+
+    def bug_batch_items(self, bid):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT l.*, b.bug_no, b.title AS bug_title, b.stage AS bug_stage, "
+                "b.severity AS bug_severity, b.description AS bug_description, "
+                "b.environment AS bug_environment, "
+                "b.module_snapshot AS bug_module, b.project_id AS bug_project_id, "
+                "b.version_id AS bug_version_id, "
+                "b.case_id AS bug_case_id, b.reporter_person_id, "
+                "b.created_at AS bug_created_at, "
+                "COALESCE(rp.name,'') AS reporter_name, "
+                "COALESCE(v.name,'') AS version_name, "
+                "COALESCE(c.name,'') AS customer_name "
+                "FROM bug_external_links l JOIN bugs b ON b.id=l.bug_id "
+                "LEFT JOIN persons rp ON rp.id=b.reporter_person_id "
+                "LEFT JOIN project_versions v ON v.id=b.version_id "
+                "LEFT JOIN bug_customers c ON c.id=l.customer_id "
+                "WHERE l.batch_id=? ORDER BY l.id", (int(bid),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def bug_links(self, bug_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT l.*, COALESCE(c.name,'') AS customer_name, "
+                "COALESCE(bt.batch_no,'') AS batch_no "
+                "FROM bug_external_links l "
+                "LEFT JOIN bug_customers c ON c.id=l.customer_id "
+                "LEFT JOIN bug_external_batches bt ON bt.id=l.batch_id "
+                "WHERE l.bug_id=? ORDER BY l.round_no DESC, l.id DESC",
+                (int(bug_id),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def active_bug_link(self, bug_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM bug_external_links WHERE bug_id=? "
+                "AND state<>'superseded' ORDER BY id DESC LIMIT 1",
+                (int(bug_id),)).fetchone()
+        return dict(row) if row else {}
+
+    def batch_set_exported(self, bid, actor=0, file_name=""):
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                "UPDATE bug_external_batches SET exported_by=?, exported_at=?, "
+                "file_name=?, updated_at=? WHERE id=?",
+                (int(actor or 0), now, str(file_name or "")[:300], now, int(bid)))
+            self.db.commit()
+        return self.get_bug_batch(bid)
+
+    def batch_submit(self, bid, actor=0):
+        now = time.time()
+        with self.lock, self.db:
+            batch = self.db.execute("SELECT * FROM bug_external_batches WHERE id=?",
+                                    (int(bid),)).fetchone()
+            if not batch:
+                raise ValueError("batch_not_found")
+            if batch["state"] == "cancelled":
+                raise ValueError("batch_not_editable")
+            if not float(batch["exported_at"] or 0):
+                raise ValueError("batch_not_exported")
+            links = self.db.execute(
+                "SELECT * FROM bug_external_links WHERE batch_id=? "
+                "AND state<>'superseded'", (int(bid),)).fetchall()
+            if not links:
+                raise ValueError("batch_empty")
+            for link in links:
+                bug = self.db.execute("SELECT * FROM bugs WHERE id=?",
+                                      (int(link["bug_id"]),)).fetchone()
+                if not bug:
+                    continue
+                if link["state"] in ("fixed", "rejected"):
+                    continue
+                stage = str(bug["stage"] or "")
+                if stage in ("to_send", "regress_failed"):
+                    self._set_bug_stage_locked(
+                        bug, "sent", actor, "批次 %s 已送出" % batch["batch_no"],
+                        event_type="external", ref_type="batch",
+                        ref_id=int(bid),
+                        extra={"customer_id": int(batch["customer_id"]),
+                               "external_status": "sent"})
+                elif stage != "sent":
+                    raise ValueError("stage_transition_invalid:%d" % int(bug["id"]))
+                self.db.execute(
+                    "UPDATE bug_external_links SET state='sent', sent_at=?, "
+                    "updated_at=? WHERE id=?", (now, now, int(link["id"])))
+            filled = self.db.execute(
+                "SELECT COUNT(*) FROM bug_external_links WHERE batch_id=? "
+                "AND state<>'superseded' AND issue_no<>''", (int(bid),)).fetchone()[0]
+            self.db.execute(
+                "UPDATE bug_external_batches SET state='sent', sent_at=?, "
+                "filled_count=?, updated_at=? WHERE id=?",
+                (now, int(filled), now, int(bid)))
+        return self.get_bug_batch(bid)
+
+    def batch_cancel(self, bid, actor=0, reason=""):
+        now = time.time()
+        with self.lock, self.db:
+            batch = self.db.execute("SELECT * FROM bug_external_batches WHERE id=?",
+                                    (int(bid),)).fetchone()
+            if not batch:
+                raise ValueError("batch_not_found")
+            if batch["state"] == "cancelled":
+                return self.get_bug_batch(bid)
+            links = self.db.execute(
+                "SELECT * FROM bug_external_links WHERE batch_id=? "
+                "AND state<>'superseded'", (int(bid),)).fetchall()
+            for link in links:
+                if link["issue_no"] or link["state"] in ("fixed", "rejected"):
+                    # 已回填 / 已推进的缺陷不受批次作废影响（design §5.2）。
+                    continue
+                bug = self.db.execute("SELECT * FROM bugs WHERE id=?",
+                                      (int(link["bug_id"]),)).fetchone()
+                if bug and bug["stage"] in ("to_send", "sent"):
+                    self._set_bug_stage_locked(
+                        bug, "to_send", actor,
+                        "批次 %s 作废：%s" % (batch["batch_no"], reason or ""),
+                        event_type="cancel", ref_type="batch", ref_id=int(bid),
+                        extra={"external_issue_no": "", "external_status": ""})
+                self.db.execute(
+                    "UPDATE bug_external_links SET state='superseded', note=?, "
+                    "updated_at=? WHERE id=?",
+                    ("批次作废", now, int(link["id"])))
+            self.db.execute(
+                "UPDATE bug_external_batches SET state='cancelled', updated_at=?, "
+                "note=CASE WHEN note='' THEN ? ELSE note END WHERE id=?",
+                (now, str(reason or "")[:500], int(bid)))
+        return self.get_bug_batch(bid)
+
+    def _refresh_batch_state_locked(self, batch_id, now=None):
+        """按批次内客户单状态刷新 partial/done 与 filled_count。"""
+        if not batch_id:
+            return
+        now = time.time() if now is None else now
+        rows = self.db.execute(
+            "SELECT issue_no, state FROM bug_external_links "
+            "WHERE batch_id=? AND state<>'superseded'", (int(batch_id),)).fetchall()
+        if not rows:
+            return
+        filled = sum(1 for r in rows if r["issue_no"])
+        closed = all(r["state"] in ("fixed", "rejected") for r in rows)
+        batch = self.db.execute(
+            "SELECT state FROM bug_external_batches WHERE id=?",
+            (int(batch_id),)).fetchone()
+        if not batch or batch["state"] == "cancelled":
+            return
+        state = "done" if closed else ("partial" if filled else "sent")
+        self.db.execute(
+            "UPDATE bug_external_batches SET state=?, filled_count=?, "
+            "updated_at=? WHERE id=?", (state, filled, now, int(batch_id)))
+
+    def set_bug_external(self, bug_id, issue_no="", status="", note="",
+                         customer_id=0, batch_id=0, replace=False,
+                         no_issue=False, actor=0):
+        """回填客户单号 / 客户状态（design §5.3）。
+
+        返回 {"ok": True, "bug", "link"}；校验失败返回 {"error": code}，由
+        接口层翻译成 400/409，不在这里抛 HTTP 语义。
+        """
+        now = time.time()
+        issue_no = str(issue_no or "").strip().replace("\n", " ")[:64]
+        status = str(status or "")
+        note = str(note or "")[:2000]
+        with self.lock, self.db:
+            bug = self.db.execute("SELECT * FROM bugs WHERE id=?",
+                                  (int(bug_id),)).fetchone()
+            if not bug:
+                return {"error": "bug_not_found"}
+            stage = str(bug["stage"] or "")
+            if stage not in ("to_send", "sent", "regress_failed"):
+                return {"error": "stage_transition_invalid"}
+            if status not in ("", "sent", "fixed", "rejected"):
+                return {"error": "status_invalid"}
+            if status == "rejected" and not note.strip():
+                return {"error": "reason_required"}
+            if status == "rejected" and stage != "sent":
+                # 客户拒绝只能发生在「客户修复中」之后（design §5.3）。
+                return {"error": "stage_transition_invalid"}
+            if status == "fixed" and not issue_no and not no_issue:
+                return {"error": "issue_no_required"}
+            if no_issue and not note.strip():
+                return {"error": "note_required"}
+            if not issue_no and not status:
+                return {"error": "issue_no_required"}
+            if issue_no and ("\n" in issue_no or "\r" in issue_no):
+                return {"error": "issue_no_invalid"}
+            active = self.db.execute(
+                "SELECT * FROM bug_external_links WHERE bug_id=? "
+                "AND state<>'superseded' ORDER BY id DESC LIMIT 1",
+                (int(bug_id),)).fetchone()
+            cid = int(customer_id or bug["customer_id"] or
+                      (active["customer_id"] if active else 0) or 0)
+            if not cid:
+                return {"error": "customer_required"}
+            customer = self.db.execute(
+                "SELECT * FROM bug_customers WHERE id=?", (cid,)).fetchone()
+            if not customer:
+                return {"error": "customer_not_found"}
+            link_state = ("fixed" if status == "fixed"
+                          else "rejected" if status == "rejected" else "sent")
+            link_note = note
+            if no_issue:
+                link_note = ("无单号线下修复 " + note).strip()
+            if active and issue_no and active["issue_no"] \
+                    and active["issue_no"] != issue_no:
+                if not replace:
+                    other = self.db.execute(
+                        "SELECT bug_no FROM bugs WHERE id=?",
+                        (int(active["bug_id"]),)).fetchone()
+                    return {"error": "bug_link_exists",
+                            "message": "该缺陷已有客户单 %s，请先作废/修正原单"
+                                       % active["issue_no"],
+                            "bug_no": other["bug_no"] if other else ""}
+                self.db.execute(
+                    "UPDATE bug_external_links SET state='superseded', note=?, "
+                    "updated_at=? WHERE id=?",
+                    ("被新单号替代", now, int(active["id"])))
+                active = None
+            if active:
+                # 同一单号重复回填幂等；无单号补录也复用当前 link。
+                try:
+                    self.db.execute(
+                        "UPDATE bug_external_links SET issue_no=?, state=?, "
+                        "customer_status=?, customer_status_at=?, note=?, "
+                        "updated_at=? WHERE id=?",
+                        (issue_no or active["issue_no"], link_state,
+                         status or active["customer_status"] or "",
+                         now, link_note, now, int(active["id"])))
+                except sqlite3.IntegrityError:
+                    self.db.rollback()
+                    return {"error": "issue_no_conflict"}
+                link_id = int(active["id"])
+            else:
+                top = self.db.execute(
+                    "SELECT COALESCE(MAX(round_no),0) FROM bug_external_links "
+                    "WHERE bug_id=?", (int(bug_id),)).fetchone()[0]
+                try:
+                    cur = self.db.execute(
+                        "INSERT INTO bug_external_links(bug_id,batch_id,"
+                        "customer_id,issue_no,state,round_no,sent_at,"
+                        "customer_status,customer_status_at,note,created_at,"
+                        "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (int(bug_id), int(batch_id or 0), cid, issue_no,
+                         link_state, int(top or 0) + 1, now,
+                         status or "sent", now, link_note, now, now))
+                except sqlite3.IntegrityError:
+                    self.db.rollback()
+                    return {"error": "issue_no_conflict"}
+                link_id = int(cur.lastrowid)
+            target_stage = ("to_regress" if status == "fixed"
+                            else "customer_rejected" if status == "rejected"
+                            else "sent")
+            extra = {"customer_id": cid,
+                     "external_issue_no": issue_no or
+                     (active["issue_no"] if active else ""),
+                     "external_status": link_state}
+            comment = note or ("回填单号 %s" % issue_no if issue_no
+                               else "更新客户状态 %s" % link_state)
+            if stage != target_stage:
+                self._set_bug_stage_locked(
+                    bug, target_stage, actor, comment, event_type="external",
+                    ref_type="link", ref_id=link_id, extra=extra)
+            else:
+                self.db.execute(
+                    "UPDATE bugs SET customer_id=?, external_issue_no=?, "
+                    "external_status=?, updated_at=? WHERE id=?",
+                    (cid, extra["external_issue_no"], link_state, now,
+                     int(bug_id)))
+                self._add_bug_event_locked(
+                    bug_id, bug["state"], bug["state"], actor, comment, now,
+                    "external", stage=stage, ref_type="link", ref_id=link_id)
+            link = self.db.execute(
+                "SELECT * FROM bug_external_links WHERE id=?",
+                (link_id,)).fetchone()
+            self._refresh_batch_state_locked(
+                int(link["batch_id"] or batch_id or 0), now)
+        return {"ok": True, "bug": self.get_bug(bug_id), "link": dict(link)}
+
+    def bug_flow_metrics(self, project_id=0, version_id=0, date_from=None,
+                         date_to=None):
+        """缺陷流转指标（design §7.1）；历史缺口不补假数据，null 表示无样本。"""
+        cutoff = 0.0
+        with self.lock:
+            row = self.db.execute("SELECT value FROM app_meta WHERE key=?",
+                                  (BUG_FLOW_CUTOFF_KEY,)).fetchone()
+            if row:
+                try:
+                    cutoff = float(row["value"])
+                except (TypeError, ValueError):
+                    cutoff = 0.0
+        where = ["COALESCE(b.deleted_at,0)=0", "b.created_at>=?"]
+        args = [max(cutoff, float(date_from or 0))]
+        if project_id:
+            where.append("b.project_id=?")
+            args.append(int(project_id))
+        if version_id:
+            where.append("b.version_id=?")
+            args.append(int(version_id))
+        if date_to is not None:
+            where.append("b.created_at<?")
+            args.append(float(date_to))
+        where_sql = " AND ".join(where)
+
+        def avg(values):
+            values = [float(v) for v in values if v not in (None, "")]
+            return sum(values) / len(values) if values else None
+
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT b.id, b.stage, b.created_at, b.stage_since, "
+                "b.external_status, "
+                "(SELECT MIN(r.created_at) FROM bug_reviews r WHERE r.bug_id=b.id) "
+                "AS first_review, "
+                "(SELECT MIN(r.created_at) FROM bug_reviews r WHERE r.bug_id=b.id "
+                " AND r.decision='approve') AS first_approve, "
+                "(SELECT r.decision FROM bug_reviews r WHERE r.bug_id=b.id "
+                " ORDER BY r.created_at, r.id LIMIT 1) AS first_decision, "
+                "(SELECT MIN(l.sent_at) FROM bug_external_links l "
+                " WHERE l.bug_id=b.id AND l.sent_at>0) AS first_sent, "
+                "(SELECT MIN(l.customer_status_at) FROM bug_external_links l "
+                " WHERE l.bug_id=b.id AND l.state='fixed') AS first_fixed, "
+                "(SELECT COUNT(*) FROM bug_external_links l "
+                " WHERE l.bug_id=b.id) AS link_count, "
+                "(SELECT COALESCE(MAX(l.round_no),0) FROM bug_external_links l "
+                " WHERE l.bug_id=b.id) AS max_round "
+                "FROM bugs b WHERE " + where_sql, args).fetchall()
+        pending = sum(1 for r in rows if r["stage"] == "pending_review")
+        review_secs = [r["first_review"] - r["created_at"] for r in rows
+                       if r["first_review"] and r["created_at"]]
+        send_secs = [r["first_sent"] - r["first_approve"] for r in rows
+                     if r["first_sent"] and r["first_approve"]]
+        fix_secs = [r["first_fixed"] - r["first_sent"] for r in rows
+                    if r["first_fixed"] and r["first_sent"]]
+        reviewed = [r for r in rows if r["first_decision"]]
+        first_pass = sum(1 for r in reviewed if r["first_decision"] == "approve")
+        with_links = [r for r in rows if int(r["link_count"] or 0)]
+        resend = sum(1 for r in with_links if int(r["link_count"] or 0) >= 2)
+        rounds = [int(r["max_round"] or 0) for r in with_links]
+        now = time.time()
+        overdue = 0
+        for r in rows:
+            limit = STAGE_OVERDUE_SECONDS.get(str(r["stage"] or ""))
+            since = float(r["stage_since"] or r["created_at"] or 0)
+            if limit and since and now - since > limit:
+                overdue += 1
+        start = max(cutoff, float(date_from or 0))
+        reg_where = ["e.event_type='regression'", "e.created_at>=?",
+                     "b.created_at>=?"]
+        reg_args = [start, start]
+        if project_id:
+            reg_where.append("b.project_id=?")
+            reg_args.append(int(project_id))
+        if version_id:
+            reg_where.append("b.version_id=?")
+            reg_args.append(int(version_id))
+        with self.lock:
+            reg_rows = self.db.execute(
+                "SELECT e.to_state, COUNT(*) AS n FROM bug_events e "
+                "JOIN bugs b ON b.id=e.bug_id WHERE " +
+                " AND ".join(reg_where) + " GROUP BY e.to_state",
+                reg_args).fetchall()
+        pass_n = sum(int(r["n"]) for r in reg_rows if r["to_state"] == "closed")
+        fail_n = sum(int(r["n"]) for r in reg_rows if r["to_state"] == "fixing")
+        total_reg = pass_n + fail_n
+        by_customer = []
+        with self.lock:
+            cust_rows = self.db.execute(
+                "SELECT l.customer_id, COALESCE(c.name,'') AS customer_name, "
+                "COUNT(*) AS sent, "
+                "SUM(CASE WHEN l.state='fixed' THEN 1 ELSE 0 END) AS fixed, "
+                "SUM(CASE WHEN l.state='rejected' THEN 1 ELSE 0 END) AS rejected "
+                "FROM bug_external_links l LEFT JOIN bug_customers c "
+                "ON c.id=l.customer_id WHERE l.batch_id>0 AND l.sent_at>0 "
+                "AND l.created_at>=? GROUP BY l.customer_id",
+                (max(cutoff, float(date_from or 0)),)).fetchall()
+        for c in cust_rows:
+            by_customer.append({
+                "customer_id": int(c["customer_id"] or 0),
+                "customer_name": c["customer_name"] or "未指定客户",
+                "sent": int(c["sent"] or 0), "fixed": int(c["fixed"] or 0),
+                "rejected": int(c["rejected"] or 0),
+            })
+        return {
+            "cutoff": cutoff,
+            "total": len(rows),
+            "pending_review": pending,
+            "overdue": overdue,
+            "avg_review_hours": (avg(review_secs) / 3600) if review_secs else None,
+            "avg_send_hours": (avg(send_secs) / 3600) if send_secs else None,
+            "avg_fix_hours": (avg(fix_secs) / 3600) if fix_secs else None,
+            "first_review_pass_rate": (first_pass / len(reviewed))
+            if reviewed else None,
+            "regression_pass_rate": (pass_n / total_reg) if total_reg else None,
+            "regression_pass": pass_n,
+            "regression_fail": fail_n,
+            "resend_rate": (resend / len(with_links)) if with_links else None,
+            "avg_rounds": avg(rounds),
+            "customer_reject_rate": (
+                sum(c["rejected"] for c in by_customer) /
+                max(1, sum(c["sent"] for c in by_customer)))
+            if by_customer else None,
+            "by_customer": by_customer,
+        }
 
     def bugs_for_run(self, run_id):
         with self.lock:
@@ -4010,9 +5045,22 @@ class Store:
         """Cancel keeps the row as state=2 for audit/history, but it no longer
         counts as assigned: the case returns to 未分配 unless another person
         still has a valid assignment or the case has run records."""
-        with self.lock:
-            cur = self.db.execute("UPDATE assignments SET state=2 WHERE id=?", (aid,))
-            self.db.commit()
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM assignments WHERE id=?",
+                                  (int(aid),)).fetchone()
+            if not row:
+                return ""
+            cur = self.db.execute(
+                "UPDATE assignments SET state=2, finish_kind='cancelled' "
+                "WHERE id=?", (aid,))
+            if row["kind"] == "regression" and int(row["bug_id"] or 0):
+                bug = self.db.execute("SELECT * FROM bugs WHERE id=?",
+                                      (int(row["bug_id"]),)).fetchone()
+                if bug and bug["stage"] == "regressing":
+                    self._set_bug_stage_locked(
+                        bug, "to_regress", 0, "取消回归任务",
+                        event_type="cancel", ref_type="assignment",
+                        ref_id=int(aid))
             return "cancelled" if cur.rowcount else ""
 
     # ---- defect regression tasks (P1) --------------------------------------
@@ -4063,14 +5111,20 @@ class Store:
                 "SELECT id FROM assignments WHERE kind='regression' AND bug_id=? "
                 "AND state IN (0,1)", (bug_id,)).fetchall()
             for row in rows:
-                self.db.execute("UPDATE assignments SET state=2 WHERE id=?",
-                                (row["id"],))
+                self.db.execute(
+                    "UPDATE assignments SET state=2, finish_kind='cancelled' "
+                    "WHERE id=?", (row["id"],))
                 moved.append(row["id"])
+            top = self.db.execute(
+                "SELECT COALESCE(MAX(round_no),0) FROM assignments "
+                "WHERE kind='regression' AND bug_id=?", (bug_id,)).fetchone()[0]
+            round_no = int(top or 0) + 1
             cur = self.db.execute(
                 "INSERT INTO assignments(case_id,person_id,assigned_at,due_at,state,"
-                "version_id,station_id,kind,bug_id) VALUES(?,?,?,?,0,?,?,'regression',?)",
+                "version_id,station_id,kind,bug_id,round_no) "
+                "VALUES(?,?,?,?,0,?,?,'regression',?,?)",
                 (case_id, int(person_id), now, due_at, version_id,
-                 int(station_id or 0), bug_id))
+                 int(station_id or 0), bug_id, round_no))
             aid = int(cur.lastrowid)
         return self.get_assignment_with_names(aid), moved
 
@@ -4106,8 +5160,10 @@ class Store:
             rows = self.db.execute(
                 "SELECT r.id, r.status, r.note, r.started_at, r.ended_at, "
                 "r.person_id, COALESCE(p.name,'') AS person_name, "
+                "r.station_id, COALESCE(s.name,'') AS station_name, "
                 "r.assignment_id, r.video, r.video_state, r.session_id "
                 "FROM runs r LEFT JOIN persons p ON p.id=r.person_id "
+                "LEFT JOIN stations s ON s.id=r.station_id "
                 "WHERE r.kind='regression' AND r.assignment_id IN "
                 "(SELECT id FROM assignments WHERE kind='regression' AND bug_id=?) "
                 "ORDER BY r.started_at DESC, r.created_at DESC LIMIT 20",
@@ -4139,14 +5195,20 @@ class Store:
         base = ("FROM assignments a JOIN bugs b ON b.id=a.bug_id "
                 "LEFT JOIN persons p ON p.id=a.person_id "
                 "LEFT JOIN stations s ON s.id=a.station_id "
-                "LEFT JOIN project_versions v ON v.id=a.version_id ")
+                "LEFT JOIN project_versions v ON v.id=a.version_id "
+                "LEFT JOIN bug_customers c ON c.id=b.customer_id ")
         where_sql = " WHERE " + " AND ".join(where)
         with self.lock:
             rows = self.db.execute(
                 "SELECT a.*, b.bug_no, b.title AS bug_title, b.state AS bug_state, "
+                "b.stage AS bug_stage, b.stage_since AS bug_stage_since, "
+                "b.external_issue_no, COALESCE(c.name,'') AS customer_name, "
                 "b.severity AS bug_severity, b.probability AS bug_probability, "
                 "b.environment AS bug_environment, COALESCE(p.name,'') AS person_name, "
-                "COALESCE(s.name,'') AS station_name, COALESCE(v.name,'') AS version_name "
+                "COALESCE(s.name,'') AS station_name, COALESCE(v.name,'') AS version_name, "
+                "(SELECT e.to_state FROM bug_events e WHERE e.bug_id=a.bug_id "
+                " AND e.event_type='regression' ORDER BY e.created_at DESC, "
+                " e.id DESC LIMIT 1) AS last_reg_state "
                 + base + where_sql +
                 " ORDER BY a.id DESC LIMIT ? OFFSET ?",
                 args + [int(limit), int(offset)]).fetchall()
@@ -4156,32 +5218,35 @@ class Store:
 
     def regression_result(self, bug, assignment_id, result, comment="",
                           actor_person_id=0, run_id=""):
-        """回写回归结论：pass→closed / fail→fixing，并写 bug_events 留痕。
+        """回写回归结论：pass→⑧关闭 / fail→⑨不通过，并写时间线与任务去向。
 
         不自动挂子缺陷（甲方决定）；不通过原因写在 comment 里。
         返回 (bug, event_id)。
         """
         now = time.time()
-        to_state = "closed" if result == "pass" else "fixing"
         bug_id = int(bug["id"])
+        stage = "closed" if result == "pass" else "regress_failed"
         with self.lock, self.db:
-            row = self.db.execute("SELECT state FROM bugs WHERE id=?",
+            row = self.db.execute("SELECT * FROM bugs WHERE id=?",
                                   (bug_id,)).fetchone()
-            from_state = row["state"] if row else ""
-            self.db.execute(
-                "UPDATE bugs SET state=?, updated_at=?, closed_at=? WHERE id=?",
-                (to_state, now, now if to_state in BUG_TERMINAL_STATES else 0,
-                 bug_id))
-            cur = self.db.execute(
-                "INSERT INTO bug_events(bug_id,from_state,to_state,actor_person_id,"
-                "comment,created_at,event_type,run_id) VALUES(?,?,?,?,?,?,'regression',?)",
-                (bug_id, from_state, to_state, int(actor_person_id or 0),
-                 str(comment or "")[:2000], now, str(run_id or "")))
+            if not row:
+                return {}, 0
+            self._set_bug_stage_locked(
+                row, stage, actor_person_id, comment,
+                event_type="regression", ref_type="assignment",
+                ref_id=int(assignment_id or 0))
+            event_id = self.db.execute(
+                "SELECT id FROM bug_events WHERE bug_id=? ORDER BY id DESC LIMIT 1",
+                (bug_id,)).fetchone()[0]
+            if run_id:
+                self.db.execute(
+                    "UPDATE bug_events SET run_id=? WHERE id=?",
+                    (str(run_id or ""), int(event_id)))
             if assignment_id:
                 self.db.execute(
-                    "UPDATE assignments SET state=2 WHERE id=? AND kind='regression'",
-                    (int(assignment_id),))
-        return self.get_bug(bug_id), int(cur.lastrowid)
+                    "UPDATE assignments SET state=2, finish_kind='done' "
+                    "WHERE id=? AND kind='regression'", (int(assignment_id),))
+        return self.get_bug(bug_id), int(event_id)
 
     # ---- test platform: runs -----------------------------------------------
     def create_run(self, run_id, case_id, person_id, station_id, device="",
@@ -4211,6 +5276,20 @@ class Store:
             if assignment_id:
                 self.db.execute("UPDATE assignments SET state=1 WHERE id=?",
                                 (assignment_id,))
+                if str(kind) == "regression":
+                    task = self.db.execute(
+                        "SELECT bug_id FROM assignments WHERE id=?",
+                        (assignment_id,)).fetchone()
+                    if task and int(task["bug_id"] or 0):
+                        bug = self.db.execute(
+                            "SELECT * FROM bugs WHERE id=?",
+                            (int(task["bug_id"]),)).fetchone()
+                        if bug and bug["stage"] in ("to_regress", "regressing",
+                                                    "sent", "regress_failed"):
+                            self._set_bug_stage_locked(
+                                bug, "regressing", person_id, "回归开始执行",
+                                event_type="regression",
+                                ref_type="assignment", ref_id=int(assignment_id))
             self.db.commit()
         return run_id
 

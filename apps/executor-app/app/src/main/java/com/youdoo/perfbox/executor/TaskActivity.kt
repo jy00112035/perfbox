@@ -782,8 +782,7 @@ class TaskActivity : Activity(), SyncEngine.Listener {
         if (environment.isNotEmpty()) {
             card.addView(Ui.text(this, "环境：" + environment.replace('\n', ' '), 12f, Ui.MUTED))
         }
-        val stationName = assignment.optString("station_name")
-        if (stationName.isNotEmpty()) card.addView(Ui.text(this, "工位：$stationName", 12f, Ui.MUTED))
+        // 待回归任务只按人展示；实际工位在开工时确认，并只出现在执行记录里。
         val due = assignment.optDouble("due_at", 0.0)
         if (due > 0) card.addView(Ui.text(this, "截止 ${date(due)}", 12f, Ui.MUTED))
         card.addView(Ui.spacer(this, 10))

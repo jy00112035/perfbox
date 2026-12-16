@@ -10,9 +10,11 @@ only leaves the fields (runs.session_id / runs.pkg) for stage 3 to fill.
 """
 
 import base64
+import csv
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -39,9 +41,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
-from storage import (BLOCK_TYPES, BUG_PROBABILITIES, BUG_PROBABILITY_LABELS,
-                     BUG_SEVERITIES, BUG_SEVERITY_LABELS, BUG_STATES,
-                     BUG_STATE_LABELS)
+from storage import (BLOCK_TYPES, BUG_BATCH_STATES, BUG_LINK_STATES,
+                     BUG_PROBABILITIES, BUG_PROBABILITY_LABELS,
+                     BUG_REVIEW_DECISIONS, BUG_REVIEW_REASONS, BUG_SEVERITIES,
+                     BUG_SEVERITY_LABELS, BUG_STAGES, BUG_STAGE_LABELS,
+                     BUG_STATES, BUG_STATE_LABELS, STAGE_STATE)
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -1132,8 +1136,19 @@ def _bug_filters(hub, query):
     if regression and regression not in ("unassigned", "todo", "doing",
                                          "passed", "failed"):
         raise ApiError(400, "regression_state_invalid")
+    stage = _q(query, "stage", "")
+    if stage and stage not in BUG_STAGES:
+        raise ApiError(400, "stage_invalid")
+    order = _q(query, "order", "")
     return {
         "state": state, "severity": severity, "probability": probability,
+        "stage": stage,
+        "customer_id": _int_field(_q(query, "customer_id", "") or 0,
+                                  "customer_id", 0),
+        "batch_id": _int_field(_q(query, "batch_id", "") or 0, "batch_id", 0),
+        "issue_no": _q(query, "issue_no", "").strip()[:64],
+        "overdue": 1 if _q(query, "overdue", "") in ("1", "true", "yes") else 0,
+        "order": "stage" if order == "stage" else "created",
         "project_id": _int_field(_q(query, "project_id", "") or 0, "project_id", 0),
         "version_id": _int_field(_q(query, "version_id", "") or 0, "version_id", 0),
         "case_id": _int_field(_q(query, "case_id", "") or 0, "case_id", 0),
@@ -1205,6 +1220,10 @@ def _bugs(handler, hub, query):
     handler._json({"bugs": rows, "total": total, "page": page,
                    "page_size": size, "states": [
                        {"value": s, "label": BUG_STATE_LABELS[s]} for s in BUG_STATES],
+                   "stages": [{"value": s, "label": BUG_STAGE_LABELS[s]}
+                              for s in BUG_STAGES],
+                   "review_reasons": [{"value": k, "label": v}
+                                      for k, v in BUG_REVIEW_REASONS.items()],
                    "severities": list(BUG_SEVERITIES),
                    "probabilities": _probability_options()})
 
@@ -1327,12 +1346,27 @@ def _bug_detail(handler, hub, bug_id):
     else:
         run_view = None
     state, active = _regression_state(hub, bug_id)
+    links = hub.store.bug_links(bug_id)
+    batches = []
+    for link in links:
+        if int(link.get("batch_id") or 0):
+            batch = hub.store.get_bug_batch(int(link["batch_id"]))
+            if batch and batch.get("id") not in [b.get("id") for b in batches]:
+                batches.append(batch)
     handler._json({"bug": bug, "events": hub.store.bug_events(bug_id),
                    "run": run_view,
+                   "reviews": hub.store.bug_reviews(bug_id),
+                   "links": links, "batches": batches,
+                   "stage": bug.get("stage") or "",
+                   "stage_label": BUG_STAGE_LABELS.get(bug.get("stage") or "", ""),
                    "regression": _regression_summary(hub, bug_id, state, active),
                    "regression_runs": hub.store.regression_runs(bug_id),
                    "states": [{"value": s, "label": BUG_STATE_LABELS[s]}
                               for s in BUG_STATES],
+                   "stages": [{"value": s, "label": BUG_STAGE_LABELS[s]}
+                              for s in BUG_STAGES],
+                   "review_reasons": [{"value": k, "label": v}
+                                      for k, v in BUG_REVIEW_REASONS.items()],
                    "severities": list(BUG_SEVERITIES),
                    "probabilities": _probability_options()})
 
@@ -1347,12 +1381,18 @@ def _create_bug(handler, hub):
     if severity not in BUG_SEVERITIES:
         raise ApiError(400, "severity_invalid")
     case_id = _int_field(body.get("case_id") or 0, "case_id", 0)
+    version_id = _int_field(body.get("version_id") or 0, "version_id", 0)
+    version = hub.store.get_version(version_id) if version_id else {}
+    if version_id and not version:
+        raise ApiError(404, "version_not_found")
     fields = {
         "title": title,
         "description": str(body.get("description") or "")[:8000],
         "severity": severity,
         "source": "manual",
         "case_id": case_id,
+        "version_id": version_id,
+        "project_id": int(version.get("project_id") or 0) if version else 0,
         "run_id": _text(body.get("run_id"), 64),
         "assignee_person_id": _int_field(body.get("assignee_person_id") or 0,
                                          "assignee_person_id", 0),
@@ -1371,14 +1411,15 @@ def _create_bug(handler, hub):
         if not case:
             raise ApiError(404, "case_not_found")
         fields.update({
-            "version_id": int(case.get("version_id") or 0),
-            "project_id": int(case.get("project_id") or 0),
             "case_no_snapshot": case.get("case_no") or "",
             "case_title_snapshot": case.get("title") or "",
             "module_snapshot": " / ".join(
                 [x for x in (case.get("module_l1"), case.get("module_l2"),
                              case.get("module_l3")) if x]),
         })
+        if not version_id:
+            fields["version_id"] = int(case.get("version_id") or 0)
+            fields["project_id"] = int(case.get("project_id") or 0)
     if fields["run_id"]:
         run = hub.store.get_run(fields["run_id"])
         if not run:
@@ -1392,6 +1433,16 @@ def _update_bug(handler, hub, bug_id):
     bug = hub.store.get_bug(bug_id)
     if not bug:
         raise ApiError(404, "bug_not_found")
+    principal = handler._perfbox_principal
+    role = (principal or {}).get("role")
+    if principal and not principal.get("legacy") and role == "tester":
+        # tester 只能改自己「待审核 / 审核驳回」的缺陷，且只能改正文类字段。
+        if int(bug.get("reporter_person_id") or 0) != int(
+                principal.get("person_id") or 0):
+            raise ApiError(403, "forbidden", "只能修改自己提交的缺陷")
+        if bug.get("stage") not in ("pending_review", "review_rejected"):
+            raise ApiError(403, "forbidden",
+                           "只有「待审核 / 审核驳回」的缺陷可以修改")
     body = _json_body(handler)
     fields = {}
     if "title" in body:
@@ -1419,6 +1470,18 @@ def _update_bug(handler, hub, bug_id):
         fields["probability_detail"] = _text(body["probability_detail"], 200)
     if "environment" in body:
         fields["environment"] = _text(body["environment"], 500)
+    if "version_id" in body:
+        vid = _int_field(body["version_id"] or 0, "version_id", 0)
+        version = hub.store.get_version(vid) if vid else {}
+        if vid and not version:
+            raise ApiError(404, "version_not_found")
+        fields["version_id"] = vid
+        fields["project_id"] = int(version.get("project_id") or 0) if version else 0
+    if principal and not principal.get("legacy") and \
+            principal["role"] == "tester":
+        allowed = {"title", "description", "severity", "probability",
+                   "probability_detail", "environment"}
+        fields = {k: v for k, v in fields.items() if k in allowed}
     if fields:
         hub.store.update_bug(bug_id, fields)
     handler._json({"ok": True, "bug": hub.store.get_bug(bug_id)})
@@ -1428,6 +1491,11 @@ def _bug_state(handler, hub, bug_id):
     bug = hub.store.get_bug(bug_id)
     if not bug:
         raise ApiError(404, "bug_not_found")
+    principal = handler._perfbox_principal
+    if principal and not principal.get("legacy") and \
+            principal.get("role") != "admin":
+        raise ApiError(403, "forbidden",
+                       "强制改状态已收敛为管理员的高级操作")
     body = _json_body(handler)
     to_state = _text(body.get("state"), 20)
     if to_state not in BUG_STATES:
@@ -1466,6 +1534,592 @@ def _delete_bug(handler, hub, bug_id):
                              (time.time(), time.time(), bug_id))
         hub.store.db.commit()
     handler._json({"ok": True, "id": bug_id})
+
+
+# ---- defect flow V1: review / send-customer / external ----------------------
+def _bug_for_update(hub, bug_id):
+    bug = hub.store.get_bug(bug_id)
+    if not bug:
+        raise ApiError(404, "bug_not_found")
+    return bug
+
+
+def _stage_api_error(code):
+    mapping = {
+        "stage_invalid": (400, "stage_invalid"),
+        "stage_transition_invalid": (409, "stage_transition_invalid"),
+        "review_reason_required": (400, "review_reason_required"),
+        "not_reviewable": (409, "not_reviewable"),
+        "batch_empty": (400, "batch_empty"),
+        "batch_not_found": (404, "batch_not_found"),
+        "batch_not_editable": (409, "batch_not_editable"),
+        "batch_not_exported": (409, "batch_not_exported"),
+        "bug_already_submitted": (409, "bug_already_submitted"),
+        "issue_no_required": (400, "issue_no_required"),
+        "issue_no_conflict": (409, "issue_no_conflict"),
+        "issue_no_invalid": (400, "issue_no_invalid"),
+        "bug_link_exists": (409, "bug_link_exists"),
+        "customer_not_found": (404, "customer_not_found"),
+        "customer_required": (400, "customer_required"),
+        "reason_required": (400, "reason_required"),
+        "note_required": (400, "note_required"),
+        "status_invalid": (400, "status_invalid"),
+        "bug_not_found": (404, "bug_not_found"),
+        "no_change": (400, "no_change"),
+    }
+    if code == "batch_not_exported":
+        raise ApiError(409, "batch_not_exported", "请先导出批次表，再标记已送出")
+    if code == "not_reviewable":
+        raise ApiError(409, "not_reviewable",
+                       "该缺陷已被其他人审核或已不在待审核，请刷新后重试")
+    status, code = mapping.get(code, (400, code))
+    raise ApiError(status, code)
+
+
+def _bug_stages(handler, hub, query):
+    principal = handler._perfbox_principal
+    project_id = _int_field(_q(query, "project_id", "") or 0, "project_id", 0)
+    version_id = _int_field(_q(query, "version_id", "") or 0, "version_id", 0)
+    person_id = 0
+    if principal and not principal.get("legacy") and principal["role"] == "tester":
+        person_id = int(principal["person_id"] or 0)
+    counts = hub.store.bug_stage_counts(project_id, version_id, person_id)
+    overdue = 0
+    if any(k in ("pending_review", "to_send", "sent", "to_regress")
+           for k, v in counts.items() if v):
+        filters = {"project_id": project_id, "version_id": version_id,
+                   "person_id": person_id, "overdue": 1, "limit": 1, "offset": 0}
+        _, overdue = hub.store.list_bugs(**filters)
+    handler._json({"counts": counts, "total": counts.get("total", 0),
+                   "overdue": int(overdue),
+                   "stages": [{"value": s, "label": BUG_STAGE_LABELS[s]}
+                              for s in BUG_STAGES]})
+
+
+def _bug_timeline(handler, hub, bug_id):
+    bug = _bug_for_update(hub, bug_id)
+    _bug_visible(handler, hub, bug)
+    events = hub.store.bug_events(bug_id)
+    reviews = hub.store.bug_reviews(bug_id)
+    links = hub.store.bug_links(bug_id)
+    timeline = []
+    for ev in events:
+        timeline.append({
+            "kind": ev.get("event_type") or "state",
+            "at": ev.get("created_at") or 0,
+            "actor_name": ev.get("actor_name") or "",
+            "text": ev.get("comment") or "",
+            "stage": ev.get("stage") or "",
+            "ref_type": ev.get("ref_type") or "",
+            "ref_id": int(ev.get("ref_id") or 0),
+            "from_state": ev.get("from_state") or "",
+            "to_state": ev.get("to_state") or "",
+        })
+    for rev in reviews:
+        timeline.append({
+            "kind": "review", "at": rev.get("created_at") or 0,
+            "actor_name": rev.get("reviewer_name") or "",
+            "text": ("审核通过" if rev.get("decision") == "approve"
+                     else "审核驳回") +
+                    ("：" + (rev.get("reason") or "") if rev.get("reason") else ""),
+            "ref_type": "review", "ref_id": int(rev.get("id") or 0),
+            "severity_before": rev.get("severity_before") or "",
+            "severity_after": rev.get("severity_after") or "",
+        })
+    for link in links:
+        timeline.append({
+            "kind": "link", "at": link.get("updated_at") or 0,
+            "actor_name": "",
+            "text": ("批次 %s · 单号 %s · %s" %
+                     (link.get("batch_no") or "—",
+                      link.get("issue_no") or "未回填",
+                      link.get("state") or "")),
+            "ref_type": "link", "ref_id": int(link.get("id") or 0),
+        })
+    timeline.sort(key=lambda item: (float(item.get("at") or 0),
+                                    str(item.get("ref_type") or "")))
+    handler._json({"bug_id": int(bug_id), "events": events, "reviews": reviews,
+                   "links": links, "runs": hub.store.regression_runs(bug_id),
+                   "timeline": timeline})
+
+
+def _review_bug(handler, hub, bug_id):
+    principal = handler._perfbox_principal
+    bug = _bug_for_update(hub, bug_id)
+    body = _json_body(handler)
+    decision = _text(body.get("decision"), 16)
+    if decision not in BUG_REVIEW_DECISIONS:
+        raise ApiError(400, "review_decision_invalid")
+    reason_code = _text(body.get("reason_code"), 32)
+    if reason_code and reason_code not in BUG_REVIEW_REASONS:
+        raise ApiError(400, "review_reason_invalid")
+    reason = str(body.get("reason") or "")[:2000]
+    if decision == "reject" and not reason.strip():
+        raise ApiError(400, "review_reason_required", "驳回必须填写原因")
+    severity = _text(body.get("severity"), 16)
+    if severity and severity not in BUG_SEVERITIES:
+        raise ApiError(400, "severity_invalid")
+    probability = _bug_probability(body.get("probability")) \
+        if "probability" in body else ""
+    expected = body.get("expected_updated_at", body.get("updated_at"))
+    result = hub.store.review_bug(
+        bug_id, int(principal["person_id"] or 0), decision,
+        reason_code=reason_code, reason=reason, severity=severity,
+        probability=probability, expected_updated_at=expected)
+    if result.get("error"):
+        _stage_api_error(result["error"])
+    handler._json({"ok": True, "bug": result.get("bug") or
+                   hub.store.get_bug(bug_id),
+                   "review_id": int(result.get("review_id") or 0)})
+
+
+def _review_bugs(handler, hub):
+    principal = handler._perfbox_principal
+    body = _json_body(handler)
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not ids:
+        raise ApiError(400, "ids_required")
+    decision = _text(body.get("decision"), 16)
+    if decision not in BUG_REVIEW_DECISIONS:
+        raise ApiError(400, "review_decision_invalid")
+    reason_code = _text(body.get("reason_code"), 32)
+    if reason_code and reason_code not in BUG_REVIEW_REASONS:
+        raise ApiError(400, "review_reason_invalid")
+    reason = str(body.get("reason") or "")[:2000]
+    if decision == "reject" and not reason.strip():
+        raise ApiError(400, "review_reason_required", "驳回必须填写原因")
+    ok, conflicts = [], []
+    for raw in ids[:200]:
+        try:
+            bug_id = int(raw)
+        except (TypeError, ValueError):
+            conflicts.append({"id": raw, "error": "bug_not_found"})
+            continue
+        result = hub.store.review_bug(
+            bug_id, int(principal["person_id"] or 0), decision,
+            reason_code=reason_code, reason=reason)
+        if result.get("error"):
+            conflicts.append({"id": bug_id, "error": result["error"]})
+        else:
+            ok.append({"id": bug_id, "bug_no": (result.get("bug") or {}).get("bug_no")})
+    handler._json({"ok": True, "reviewed": ok, "conflicts": conflicts,
+                   "count": len(ok)})
+
+
+def _submit_bug(handler, hub, bug_id):
+    principal = handler._perfbox_principal
+    bug = _bug_for_update(hub, bug_id)
+    me = int((principal or {}).get("person_id") or 0)
+    role = (principal or {}).get("role")
+    if role != "admin" and int(bug.get("reporter_person_id") or 0) != me:
+        raise ApiError(403, "forbidden", "只能重新提交自己创建的缺陷")
+    if bug.get("stage") != "review_rejected":
+        raise ApiError(409, "stage_transition_invalid",
+                       "只有「审核驳回」的缺陷可以修改后重新提交")
+    body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
+    fields = {}
+    for key in ("title", "description", "severity", "probability",
+                "probability_detail", "environment"):
+        if key in body:
+            fields[key] = body[key]
+    if not fields:
+        raise ApiError(400, "no_change", "请先修改缺陷内容再重新提交")
+    clean = {}
+    if "title" in fields:
+        title = _text(fields["title"], 200)
+        if not title:
+            raise ApiError(400, "title_required")
+        clean["title"] = title
+    if "description" in fields:
+        clean["description"] = str(fields["description"] or "")[:8000]
+    if "severity" in fields:
+        severity = _text(fields["severity"], 16)
+        if severity not in BUG_SEVERITIES:
+            raise ApiError(400, "severity_invalid")
+        clean["severity"] = severity
+    if "probability" in fields:
+        clean["probability"] = _bug_probability(fields["probability"])
+    if "probability_detail" in fields:
+        clean["probability_detail"] = _text(fields["probability_detail"], 200)
+    if "environment" in fields:
+        clean["environment"] = _text(fields["environment"], 500)
+    if not any(str(clean.get(k) or "") != str(bug.get(k) or "")
+               for k in clean):
+        raise ApiError(400, "no_change", "请先修改缺陷内容再重新提交")
+    hub.store.update_bug(bug_id, clean)
+    result = hub.store.set_bug_stage(
+        bug_id, "pending_review", me,
+        str(body.get("note") or "修改后重新提交")[:2000],
+        event_type="resubmit", extra={"review_state": "pending"})
+    handler._json({"ok": True, "bug": result.get("bug") or
+                   hub.store.get_bug(bug_id)})
+
+
+def _bug_external(handler, hub, bug_id):
+    principal = handler._perfbox_principal
+    _bug_for_update(hub, bug_id)
+    body = _json_body(handler)
+    result = hub.store.set_bug_external(
+        bug_id, issue_no=_text(body.get("issue_no"), 64),
+        status=_text(body.get("status"), 16), note=str(body.get("note") or "")[:2000],
+        customer_id=_int_field(body.get("customer_id") or 0, "customer_id", 0),
+        batch_id=_int_field(body.get("batch_id") or 0, "batch_id", 0),
+        replace=bool(body.get("replace")), no_issue=bool(body.get("no_issue")),
+        actor=int((principal or {}).get("person_id") or 0))
+    if result.get("error"):
+        if result.get("error") == "bug_link_exists" and result.get("message"):
+            raise ApiError(409, "bug_link_exists", result["message"])
+        _stage_api_error(result["error"])
+    handler._json({"ok": True, "bug": result.get("bug"),
+                   "link": result.get("link")})
+
+
+def _reopen_bug(handler, hub, bug_id):
+    principal = handler._perfbox_principal
+    bug = _bug_for_update(hub, bug_id)
+    body = _json_body(handler)
+    reason = str(body.get("reason") or "").strip()[:2000]
+    if not reason:
+        raise ApiError(400, "reason_required", "重开必须填写原因")
+    target = _text(body.get("to"), 20) or "to_send"
+    if target not in ("to_send", "to_regress"):
+        raise ApiError(400, "stage_invalid")
+    if bug.get("stage") != "closed":
+        raise ApiError(409, "stage_transition_invalid", "只有已关闭的缺陷可以重开")
+    result = hub.store.set_bug_stage(
+        bug_id, target, int((principal or {}).get("person_id") or 0), reason,
+        event_type="reopen",
+        extra={"reopened_count": int(bug.get("reopened_count") or 0) + 1})
+    handler._json({"ok": True, "bug": result.get("bug") or
+                   hub.store.get_bug(bug_id)})
+
+
+def _cancel_bug(handler, hub, bug_id):
+    principal = handler._perfbox_principal
+    bug = _bug_for_update(hub, bug_id)
+    body = _json_body(handler)
+    reason = str(body.get("reason") or "").strip()[:2000]
+    if not reason:
+        raise ApiError(400, "reason_required", "作废必须填写原因")
+    if bug.get("stage") in ("closed", "cancelled"):
+        raise ApiError(409, "stage_transition_invalid", "已关闭/已作废的缺陷不能再作废")
+    active = hub.store.active_regression(bug_id)
+    if active:
+        hub.store.delete_assignment(int(active["id"]))
+    hub.store.update_bug(bug_id, {"resolution": reason})
+    result = hub.store.set_bug_stage(
+        bug_id, "cancelled", int((principal or {}).get("person_id") or 0), reason,
+        event_type="cancel")
+    handler._json({"ok": True, "bug": result.get("bug") or
+                   hub.store.get_bug(bug_id)})
+
+
+def _bug_customer_view(row):
+    out = {k: row.get(k) for k in
+           ("id", "name", "code", "project_id", "active", "api_enabled",
+            "api_kind", "note", "created_at", "updated_at")}
+    out["api_token_set"] = bool(row.get("api_token"))
+    return out
+
+
+def _bug_customers(handler, hub, query):
+    rows = hub.store.list_bug_customers(
+        active_only=_q(query, "active", "") == "1")
+    handler._json({"customers": [_bug_customer_view(r) for r in rows]})
+
+
+def _save_bug_customer(handler, hub, customer_id=0):
+    body = _json_body(handler)
+    fields = {}
+    if "name" in body:
+        name = _text(body["name"], 120)
+        if not name:
+            raise ApiError(400, "name_required", "客户名称必填")
+        fields["name"] = name
+    if "code" in body:
+        fields["code"] = _text(body["code"], 32).upper()
+    if "project_id" in body:
+        fields["project_id"] = _int_field(body["project_id"] or 0,
+                                          "project_id", 0)
+    if "active" in body:
+        fields["active"] = 1 if body["active"] else 0
+    if "note" in body:
+        fields["note"] = str(body["note"] or "")[:500]
+    if customer_id:
+        if not hub.store.get_bug_customer(customer_id):
+            raise ApiError(404, "customer_not_found")
+        row = hub.store.update_bug_customer(customer_id, fields)
+    else:
+        if not fields.get("name"):
+            raise ApiError(400, "name_required", "客户名称必填")
+        row = hub.store.create_bug_customer(fields)
+    handler._json({"ok": True, "customer": _bug_customer_view(row)}, 200
+                  if customer_id else 201)
+
+
+def _bug_batches(handler, hub, query):
+    customer_id = _int_field(_q(query, "customer_id", "") or 0,
+                             "customer_id", 0)
+    state = _q(query, "state", "")
+    if state and state not in BUG_BATCH_STATES:
+        raise ApiError(400, "batch_state_invalid")
+    page = _int_field(_q(query, "page", "1"), "page", 1)
+    size = _int_field(_q(query, "page_size", "50"), "page_size", 1, 200)
+    rows, total = hub.store.list_bug_batches(
+        customer_id=customer_id, state=state, limit=size,
+        offset=(page - 1) * size)
+    handler._json({"batches": rows, "total": total, "page": page,
+                   "page_size": size,
+                   "states": [{"value": s, "label": s} for s in BUG_BATCH_STATES]})
+
+
+def _bug_batch_create(handler, hub):
+    principal = handler._perfbox_principal
+    body = _json_body(handler)
+    customer_id = _int_field(body.get("customer_id") or 0, "customer_id", 1)
+    ids = body.get("bug_ids")
+    if not isinstance(ids, list):
+        raise ApiError(400, "bug_ids_required")
+    version_id = _int_field(body.get("version_id") or 0, "version_id", 0)
+    project_id = _int_field(body.get("project_id") or 0, "project_id", 0)
+    if version_id:
+        version = hub.store.get_version(version_id)
+        if not version:
+            raise ApiError(404, "version_not_found")
+        project_id = project_id or int(version.get("project_id") or 0)
+    try:
+        batch = hub.store.create_bug_batch(
+            customer_id, ids, project_id=project_id, version_id=version_id,
+            actor=int(principal["person_id"] or 0) if principal else 0,
+            note=str(body.get("note") or "")[:500])
+    except ValueError as exc:
+        code = str(exc)
+        if code.startswith("stage_transition_invalid:"):
+            raise ApiError(409, "stage_transition_invalid",
+                           "缺陷 %s 当前阶段不能送客户"
+                           % hub.store.get_bug(int(code.split(":")[1])).get("bug_no", ""))
+        if code.startswith("bug_link_exists:"):
+            raise ApiError(409, "bug_link_exists",
+                           "缺陷 %s 已有未关闭的客户单"
+                           % hub.store.get_bug(int(code.split(":")[1])).get("bug_no", ""))
+        _stage_api_error(code)
+    handler._json({"ok": True, "batch": batch,
+                   "items": hub.store.bug_batch_items(int(batch["id"]))}, 201)
+
+
+def _bug_batch_detail(handler, hub, bid):
+    batch = hub.store.get_bug_batch(bid)
+    if not batch:
+        raise ApiError(404, "batch_not_found")
+    handler._json({"batch": batch,
+                   "items": hub.store.bug_batch_items(bid)})
+
+
+def _bug_batch_export(handler, hub, bid, query):
+    batch = hub.store.get_bug_batch(bid)
+    if not batch:
+        raise ApiError(404, "batch_not_found")
+    items = hub.store.bug_batch_items(bid)
+    if not items:
+        raise ApiError(400, "batch_empty")
+    fmt = (_q(query, "format", "xlsx") or "xlsx").lower()
+    if fmt not in ("xlsx", "csv"):
+        raise ApiError(400, "format_invalid")
+    headers = ["客户单号", "缺陷标题", "问题描述", "严重程度", "出现概率",
+               "所属模块", "项目版本", "测试环境", "期望结果", "提交人",
+               "提交时间", "PerfBox 编号"]
+    rows = []
+    for item in items:
+        case = hub.store.get_case(int(item.get("bug_case_id") or 0)) \
+            if int(item.get("bug_case_id") or 0) else {}
+        prob = BUG_PROBABILITY_LABELS.get(item.get("bug_probability") or "",
+                                          "未标注")
+        if item.get("probability_detail"):
+            prob += "（%s）" % item["probability_detail"]
+        version_name = (batch.get("version_name") or item.get("version_name")
+                        or "未指定版本")
+        rows.append([
+            "",
+            str(item.get("bug_title") or "").strip() or "（未填写标题）",
+            str(item.get("bug_description") or "") or "（未填写描述）",
+            BUG_SEVERITY_LABELS.get(item.get("bug_severity"), "一般"),
+            prob,
+            item.get("bug_module") or "未分类",
+            version_name,
+            item.get("bug_environment") or "未填写环境",
+            (case.get("expected") or "") if case else "",
+            item.get("reporter_name") or "未知",
+            _fmt_bug_time(item.get("bug_created_at")),
+            item.get("bug_no") or "",
+        ])
+    if any(not row[-1] for row in rows):
+        raise ApiError(400, "bug_no_required", "批次里有缺陷缺少 PerfBox 编号")
+    code = batch.get("customer_code") or ("CUST%d" % int(batch["customer_id"]))
+    ver_part = (str(batch.get("version_name") or "").strip() + "_") \
+        if batch.get("version_name") else ""
+    reprint = "_reprint" if batch.get("exported_at") else ""
+    filename = "%s_%s%s%s.%s" % (code, ver_part, batch["batch_no"], reprint, fmt)
+    filename = re.sub(r'[\\/:*?"<>|\s]+', "_", filename)
+    if fmt == "xlsx":
+        blob = xlsxout.build_xlsx(headers, rows, sheet_name="缺陷清单")
+        ctype = xlsxout.XLSX_TYPE
+    else:
+        text = io.StringIO()
+        writer = csv.writer(text, lineterminator="\r\n")
+        writer.writerow(headers)
+        writer.writerows(rows)
+        blob = text.getvalue().encode("utf-8-sig")
+        ctype = "text/csv; charset=utf-8"
+    hub.store.batch_set_exported(bid, int(
+        (handler._perfbox_principal or {}).get("person_id") or 0), filename)
+    handler._send(blob, ctype, 200, {
+        "Content-Disposition":
+            'attachment; filename="%s"; filename*=UTF-8\'\'%s'
+            % (filename.encode("ascii", "ignore").decode("ascii") or "batch.%s" % fmt,
+               quote(filename)),
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+def _bug_batch_submit(handler, hub, bid):
+    principal = handler._perfbox_principal
+    try:
+        batch = hub.store.batch_submit(
+            bid, int((principal or {}).get("person_id") or 0))
+    except ValueError as exc:
+        code = str(exc)
+        if code.startswith("stage_transition_invalid:"):
+            bug = hub.store.get_bug(int(code.split(":")[1]))
+            raise ApiError(409, "stage_transition_invalid",
+                           "缺陷 %s 当前阶段不能标记送出" % bug.get("bug_no", ""))
+        _stage_api_error(code)
+    handler._json({"ok": True, "batch": batch,
+                   "items": hub.store.bug_batch_items(bid)})
+
+
+def _parse_issue_pairs(body):
+    pairs = body.get("pairs")
+    out = []
+    if isinstance(pairs, list):
+        for item in pairs[:500]:
+            if isinstance(item, dict):
+                out.append((str(item.get("bug_no") or item.get("id") or ""),
+                            str(item.get("issue_no") or "")))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                out.append((str(item[0]), str(item[1])))
+    text = str(body.get("text") or "")
+    for line in text.replace("\r\n", "\n").split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        bits = re.split(r"[\s,，;；\t]+", line)
+        if len(bits) >= 2:
+            out.append((bits[0], bits[1]))
+    raw = body.get("file_b64")
+    if raw:
+        try:
+            blob = base64.b64decode(raw)
+        except (ValueError, TypeError):
+            raise ApiError(400, "file_invalid")
+        name = str(body.get("file_name") or "")
+        try:
+            if name.lower().endswith(".csv"):
+                rows, _ = caseimport._read_csv(blob)
+            else:
+                rows, _ = caseimport._read_xlsx(blob)
+        except Exception:
+            raise ApiError(400, "file_invalid", "无法解析回填文件")
+        header = [str(c).strip() for c in (rows[0] if rows else [])]
+        bug_idx = issue_idx = None
+        for i, cell in enumerate(header):
+            if cell in ("PerfBox 编号", "PerfBox编号", "缺陷编号", "编号"):
+                bug_idx = i
+            if cell in ("客户单号", "客户编号", "单号"):
+                issue_idx = i
+        for row in rows[1:]:
+            if bug_idx is None or issue_idx is None:
+                if len(row) >= 2:
+                    out.append((str(row[0]), str(row[1])))
+                continue
+            if bug_idx < len(row) and issue_idx < len(row):
+                out.append((str(row[bug_idx]), str(row[issue_idx])))
+    return out
+
+
+def _bug_batch_issues(handler, hub, bid):
+    batch = hub.store.get_bug_batch(bid)
+    if not batch:
+        raise ApiError(404, "batch_not_found")
+    if batch.get("state") == "cancelled":
+        raise ApiError(409, "batch_not_editable")
+    if batch.get("state") == "draft":
+        raise ApiError(409, "batch_not_sent", "批次还没标记送出，不能回填")
+    body = _json_body(handler)
+    status = _text(body.get("status"), 16) or "sent"
+    if status not in ("sent", "fixed", "rejected"):
+        raise ApiError(400, "status_invalid")
+    items = {str(it.get("bug_no") or ""): it
+             for it in hub.store.bug_batch_items(bid)}
+    pairs = _parse_issue_pairs(body)
+    updated, skipped, not_found, conflicts = 0, 0, [], []
+    for bug_no, issue_no in pairs:
+        bug_no = bug_no.strip().upper()
+        issue_no = issue_no.strip()
+        if not issue_no:
+            skipped += 1
+            continue
+        bug = hub.store.get_bug_by_no(bug_no)
+        if not bug and bug_no.isdigit():
+            bug = hub.store.get_bug(int(bug_no))
+        if not bug or str(bug.get("bug_no") or "") not in items:
+            not_found.append(bug_no)
+            continue
+        result = hub.store.set_bug_external(
+            int(bug["id"]), issue_no=issue_no, status=status,
+            note=str(body.get("note") or "")[:2000],
+            customer_id=int(batch["customer_id"]), batch_id=int(bid),
+            actor=int((handler._perfbox_principal or {}).get("person_id") or 0))
+        if result.get("error"):
+            conflicts.append({"bug_no": bug_no, "error": result["error"],
+                              "message": result.get("message") or ""})
+        else:
+            updated += 1
+    handler._json({"ok": True, "updated": updated, "skipped": skipped,
+                   "not_found": not_found, "conflicts": conflicts,
+                   "batch": hub.store.get_bug_batch(bid)})
+
+
+def _bug_batch_cancel(handler, hub, bid):
+    body = _json_body(handler)
+    reason = str(body.get("reason") or "").strip()[:2000]
+    batch = hub.store.get_bug_batch(bid)
+    if not batch:
+        raise ApiError(404, "batch_not_found")
+    if batch.get("state") != "draft" and not reason:
+        raise ApiError(400, "reason_required", "已送出的批次作废必须填写原因")
+    try:
+        batch = hub.store.batch_cancel(
+            bid, int((handler._perfbox_principal or {}).get("person_id") or 0),
+            reason)
+    except ValueError as exc:
+        _stage_api_error(str(exc))
+    handler._json({"ok": True, "batch": batch})
+
+
+def _bug_metrics(handler, hub, query):
+    project_id = _int_field(_q(query, "project_id", "") or 0, "project_id", 0)
+    version_id = _int_field(_q(query, "version_id", "") or 0, "version_id", 0)
+    date_from = date_to = None
+    if _q(query, "date_from", ""):
+        date_from, _ = _day_range(_q(query, "date_from"))
+    if _q(query, "date_to", ""):
+        start, _ = _day_range(_q(query, "date_to"))
+        date_to = start + 86400
+    data = hub.store.bug_flow_metrics(project_id, version_id, date_from, date_to)
+    data["scope"] = {"project_id": project_id, "version_id": version_id,
+                     "date_from": _q(query, "date_from", ""),
+                     "date_to": _q(query, "date_to", "")}
+    handler._json(data)
 
 
 # ---- defect regression (P1) ------------------------------------------------
@@ -1580,9 +2234,9 @@ def _assign_regression(handler, hub, bug_id):
     bug = hub.store.get_bug(bug_id)
     if not bug:
         raise ApiError(404, "bug_not_found")
-    if bug.get("state") not in ("fixing", "verifying"):
+    if bug.get("stage") not in ("to_regress", "regress_failed", "sent"):
         raise ApiError(400, "bug_state_invalid",
-                       "只有「修复中 / 待验证」的缺陷可以分配回归")
+                       "只有「待回归 / 回归不通过」的缺陷可以分配回归")
     body = _json_body(handler)
     role = (principal or {}).get("role")
     person_id = body.get("person_id")
@@ -1605,13 +2259,11 @@ def _assign_regression(handler, hub, bug_id):
         raise ApiError(404, "subject_not_found")
     if not person.get("active"):
         raise ApiError(400, "person_inactive")
+    # 待回归只选人：新分配的 station_id 允许为 0，实际工位开工时由
+    # runs.station_id 记录；历史已带工位的 assignment 保持不动。
     station_id = _int_field(body.get("station_id") or 0, "station_id", 0)
     if station_id and not hub.store.get_station(station_id):
         raise ApiError(404, "station_not_found")
-    if not station_id:
-        # 没指定工位时兜底：缺陷来源 run 的工位 → 该人最近任务工位。
-        # 仍然兜不到就保留 0（下发时对本人放行，不按工位过滤）。
-        station_id = hub.store.default_regression_station(bug, person_id)
     due_at = body.get("due_at")
     due_at = float(due_at) if isinstance(due_at, (int, float)) else None
     assignment, moved = hub.store.create_regression_task(
@@ -1619,6 +2271,49 @@ def _assign_regression(handler, hub, bug_id):
     assignment["assignment_id"] = int(assignment.get("id") or 0)
     handler._json({"ok": True, "assignment": assignment, "moved": moved,
                    "bug": hub.store.get_bug(bug_id)}, 201)
+
+
+def _assign_regression_batch(handler, hub):
+    """批量分配回归：只选人，不写工位（design v1.2 §4.5.1）。"""
+    principal = handler._perfbox_principal
+    body = _json_body(handler)
+    ids = body.get("bug_ids")
+    if not isinstance(ids, list) or not ids:
+        raise ApiError(400, "bug_ids_required")
+    person_id = _int_field(body.get("person_id") or 0, "person_id", 1)
+    person = hub.store.get_person(person_id)
+    if not person:
+        raise ApiError(404, "subject_not_found")
+    if not person.get("active"):
+        raise ApiError(400, "person_inactive")
+    due_at = body.get("due_at")
+    due_at = float(due_at) if isinstance(due_at, (int, float)) else None
+    assigned, conflicts = [], []
+    for raw in ids[:200]:
+        try:
+            bug_id = int(raw)
+        except (TypeError, ValueError):
+            conflicts.append({"id": raw, "error": "bug_not_found"})
+            continue
+        bug = hub.store.get_bug(bug_id)
+        if not bug:
+            conflicts.append({"id": bug_id, "error": "bug_not_found"})
+            continue
+        if bug.get("stage") not in ("to_regress", "regress_failed", "sent"):
+            conflicts.append({"id": bug_id, "bug_no": bug.get("bug_no"),
+                              "error": "bug_state_invalid"})
+            continue
+        if hub.store.active_regression(bug_id) and not body.get("reassign"):
+            conflicts.append({"id": bug_id, "bug_no": bug.get("bug_no"),
+                              "error": "regression_exists"})
+            continue
+        assignment, moved = hub.store.create_regression_task(
+            bug, person_id, station_id=0, due_at=due_at)
+        assignment["assignment_id"] = int(assignment.get("id") or 0)
+        assigned.append({"id": bug_id, "bug_no": bug.get("bug_no"),
+                         "assignment": assignment, "moved": moved})
+    handler._json({"ok": True, "assigned": assigned, "conflicts": conflicts,
+                   "count": len(assigned)}, 201 if assigned else 200)
 
 
 def _regression_result(handler, hub, bug_id):
@@ -1630,9 +2325,10 @@ def _regression_result(handler, hub, bug_id):
     result = _text(body.get("result"), 16)
     if result not in ("pass", "fail"):
         raise ApiError(400, "result_invalid", "result must be pass or fail")
-    if bug.get("state") != "verifying":
+    if bug.get("state") != "verifying" or \
+            bug.get("stage") not in ("to_regress", "regressing"):
         raise ApiError(400, "bug_state_invalid",
-                       "只有「待验证」的缺陷可以回写回归结论")
+                       "只有「待回归 / 回归中」的缺陷可以回写回归结论")
     assignment_id = _int_field(body.get("assignment_id") or 0, "assignment_id", 0)
     assignment = hub.store.get_assignment(assignment_id) if assignment_id else {}
     if not assignment or assignment.get("kind") != "regression" \
@@ -1675,9 +2371,18 @@ def _list_regressions(handler, hub, query):
         state=state, person_id=person_id, project_id=project_id,
         version_id=version_id, limit=size, offset=(page - 1) * size)
     for row in rows:
-        row["regression_state"] = ("todo" if int(row.get("state") or 0) == 0
-                                   else "doing" if int(row.get("state") or 0) == 1
-                                   else "cancelled")
+        if int(row.get("state") or 0) == 0:
+            row["regression_state"] = "todo"
+        elif int(row.get("state") or 0) == 1:
+            row["regression_state"] = "doing"
+        elif row.get("finish_kind") == "cancelled":
+            row["regression_state"] = "cancelled"
+        elif row.get("last_reg_state") == "closed":
+            row["regression_state"] = "passed"
+        elif row.get("last_reg_state") == "fixing":
+            row["regression_state"] = "failed"
+        else:
+            row["regression_state"] = "cancelled"
     handler._json({"regressions": rows, "total": total, "page": page,
                    "page_size": size})
 
@@ -4406,11 +5111,8 @@ def _rerun_assignment(handler, hub, aid):
     body = _json_body(handler) if _has_unread_body(handler, "POST") else {}
     station_id = int(body.get("station_id") or last.get("station_id")
                      or assignment.get("station_id") or 0)
-    if not station_id and is_regression:
-        # 回归任务可以没工位（station_id=0）；执行时退回该人最近用过的工位，
-        # 否则 App 不传工位会 400，导致无工位回归一直开不了采集。
-        station_id = hub.store.person_station_hint(person["id"])
     if not station_id:
+        # 回归任务本身不再带工位；实际工位由执行端开工时选/确认后必填。
         raise ApiError(400, "station_id_required", "请指定执行工位")
     station = hub.store.get_station(station_id)
     if not station:
@@ -6718,8 +7420,14 @@ def _role_permissions(role):
         "assign_tasks": lead,
         "view_all_results": lead,
         "view_board": lead,
-        "manage_bugs_state": lead,
+        "manage_bugs_state": admin,
         "report_bug": True,
+        "review_bugs": lead,
+        "send_bugs": lead,
+        "fill_external": lead,
+        "assign_regression": lead,
+        "manage_customers": admin,
+        "delete_bugs": admin,
         "execute": role in ("admin", "lead", "tester"),
     }
 
@@ -7153,7 +7861,8 @@ _TESTER_GET = ("bootstrap", "cases", "cases/tree", "cases/types", "cases/ids",
                "projects", "versions", "tasks", "results", "results/history",
                "results/export",
                "persons", "stations", "app/version", "bugs/mine",
-               "bugs/export", "regressions", "workstation/board",
+               "bugs/export", "bugs/stages", "bug-customers", "regressions",
+               "workstation/board",
                "workstation/session/current",
                "workstation/notify/poll", "exec/notify/poll")
 _TESTER_POST = ("runs", "upload", "log/upload", "stations/heartbeat",
@@ -7166,6 +7875,7 @@ _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
                   r"runs/[^/]+/duplicate-bugs",
                   r"history/[0-9A-Za-z._-]+", r"app/download/.+",
                   r"video/.+", r"log/.+", r"bugs(/\d+)?",
+                  r"bugs/\d+/timeline",
                   r"bugs/\d+/package/download",
                   r"bugs/\d+/package/parts/\d+/download",
                   r"bugs/\d+/regression", r"recorders",
@@ -7173,6 +7883,7 @@ _TESTER_GET_RE = (r"cases/\d+", r"projects/\d+/versions", r"runs/completed",
                   r"reports", r"reports/\d+/download")
 _TESTER_POST_RE = (r"runs/[^/]+/(result|cancel|rec)",
                    r"bugs/\d+/package",
+                   r"bugs/\d+/submit",
                    r"bugs/\d+/regression/result",
                    r"workstation/\d+/(request|takeover-after-timeout)",
                    r"workstation/handover/\d+/(accept|reject|revoke)",
@@ -7195,6 +7906,12 @@ def _permission_problem(principal, method, route):
         if method in ("PUT", "DELETE", "POST") and \
                 route.split("/")[0] in managed:
             return "forbidden"
+        # 客户维护只给管理员；删除缺陷也从负责人手里收回。
+        if route.startswith("bug-customers") and method in ("POST", "PUT",
+                                                            "DELETE"):
+            return "forbidden"
+        if method == "DELETE" and re.fullmatch(r"bugs/\d+", route):
+            return "forbidden"
         return ""
     if method == "GET":
         ok = route in _TESTER_GET or any(re.fullmatch(p, route)
@@ -7204,6 +7921,8 @@ def _permission_problem(principal, method, route):
         ok = route in _TESTER_POST or any(re.fullmatch(p, route)
                                           for p in _TESTER_POST_RE)
         return "" if ok else "forbidden"
+    if method == "PUT" and re.fullmatch(r"bugs/\d+", route):
+        return ""
     return "forbidden"
 
 
@@ -7354,8 +8073,25 @@ def handle(handler, method, path, query):
                 return _export_bugs(handler, hub, query)
             if route == "bugs/mine":
                 return _bugs_mine(handler, hub, query)
+            if route == "bugs/stages":
+                return _bug_stages(handler, hub, query)
+            if route == "bug-customers":
+                return _bug_customers(handler, hub, query)
+            if route == "bug-batches":
+                return _bug_batches(handler, hub, query)
+            if route == "bug-metrics":
+                return _bug_metrics(handler, hub, query)
+            m = re.fullmatch(r"bug-batches/(\d+)", route)
+            if m:
+                return _bug_batch_detail(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bug-batches/(\d+)/export", route)
+            if m:
+                return _bug_batch_export(handler, hub, int(m.group(1)), query)
             if route == "regressions":
                 return _list_regressions(handler, hub, query)
+            m = re.fullmatch(r"bugs/(\d+)/timeline", route)
+            if m:
+                return _bug_timeline(handler, hub, int(m.group(1)))
             m = re.fullmatch(r"bugs/(\d+)/package/parts/(\d+)/download", route)
             if m:
                 return _download_bug_part(handler, hub, int(m.group(1)),
@@ -7485,6 +8221,38 @@ def handle(handler, method, path, query):
                 return _create_person(handler, hub)
             if route == "bugs":
                 return _create_bug(handler, hub)
+            if route == "bugs/review":
+                return _review_bugs(handler, hub)
+            if route == "regressions/assign":
+                return _assign_regression_batch(handler, hub)
+            if route == "bug-customers":
+                return _save_bug_customer(handler, hub)
+            if route == "bug-batches":
+                return _bug_batch_create(handler, hub)
+            m = re.fullmatch(r"bugs/(\d+)/review", route)
+            if m:
+                return _review_bug(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bugs/(\d+)/submit", route)
+            if m:
+                return _submit_bug(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bugs/(\d+)/external", route)
+            if m:
+                return _bug_external(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bugs/(\d+)/reopen", route)
+            if m:
+                return _reopen_bug(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bugs/(\d+)/cancel", route)
+            if m:
+                return _cancel_bug(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bug-batches/(\d+)/submit", route)
+            if m:
+                return _bug_batch_submit(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bug-batches/(\d+)/issues", route)
+            if m:
+                return _bug_batch_issues(handler, hub, int(m.group(1)))
+            m = re.fullmatch(r"bug-batches/(\d+)/cancel", route)
+            if m:
+                return _bug_batch_cancel(handler, hub, int(m.group(1)))
             m = re.fullmatch(r"bugs/(\d+)/package", route)
             if m:
                 return _package_bug(handler, hub, int(m.group(1)))
@@ -7575,6 +8343,9 @@ def handle(handler, method, path, query):
             m = re.fullmatch(r"runs/([^/]+)/evidence", route)
             if m and method == "PUT":
                 return _run_evidence(handler, hub, m.group(1))
+            m = re.fullmatch(r"bug-customers/(\d+)", route)
+            if m and method == "PUT":
+                return _save_bug_customer(handler, hub, int(m.group(1)))
             m = re.fullmatch(r"bugs/(\d+)", route)
             if m and method == "PUT":
                 return _update_bug(handler, hub, int(m.group(1)))
