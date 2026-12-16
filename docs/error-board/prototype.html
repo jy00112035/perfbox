@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>报错看板（原型） · PerfBox</title>
+<title>统计报表 · 报错看板（原型） · PerfBox</title>
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
@@ -25,7 +25,9 @@
   .brand p { margin: 3px 0 0; color: #94a3b8; font-size: 11.5px; line-height: 1.45; }
   .side-nav { display: flex; flex-direction: column; gap: 1px; }
   .side-link { display: flex; align-items: center; gap: 10px; padding: 8px 11px;
-    border-radius: 8px; font-size: 13px; color: #475569; text-decoration: none; white-space: nowrap; }
+    border-radius: 8px; font-size: 13px; color: #475569; text-decoration: none;
+    white-space: nowrap; border: 0; background: transparent; font-family: inherit;
+    text-align: left; cursor: pointer; width: 100%; }
   .side-link:hover { background: #f1f5f9; color: #1d4ed8; }
   .side-link.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
   .side-ico { width: 16px; text-align: center; color: #94a3b8; font-size: 14px; line-height: 1; }
@@ -42,11 +44,11 @@
   .badge-proto { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
     border-radius: 999px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 11px; }
   .badge-proto i { width: 6px; height: 6px; border-radius: 50%; background: #f59e0b; }
-  .head-right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 
   .filters { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap;
     background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; }
   .field { display: flex; flex-direction: column; gap: 5px; }
+  .field[hidden] { display: none; }
   .field > span { font-size: 11px; color: #64748b; }
   .field input, .field select { height: 32px; padding: 0 10px; border: 1px solid #d8e0ea;
     border-radius: 7px; background: #fff; color: #1e293b; font-size: 13px; outline: none; min-width: 128px; }
@@ -63,19 +65,31 @@
   .quick button.on { background: #fff; color: #1d4ed8; font-weight: 600; box-shadow: 0 1px 2px rgba(15,23,42,.08); }
   .spacer { flex: 1; }
 
-  .kpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 12px; }
-  .kpi { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 14px; }
-  .kpi .k-label { display: block; font-size: 11px; color: #64748b; margin-bottom: 4px; }
-  .kpi strong { font-size: 24px; font-weight: 600; line-height: 1.25; font-variant-numeric: tabular-nums; }
-  .kpi small { display: block; font-size: 11px; color: #94a3b8; margin-top: 2px; }
-  .kpi.danger strong { color: #dc2626; }
-  .kpi.warn strong { color: #d97706; }
+  .tabs { display: flex; gap: 6px; width: fit-content; padding: 4px; margin-bottom: 14px;
+    background: #eef2f7; border-radius: 9px; }
+  .tab { display: inline-flex; align-items: center; gap: 6px; padding: 7px 18px; border: 0;
+    border-radius: 7px; background: transparent; color: #475569; font-family: inherit;
+    font-size: 13px; cursor: pointer; }
+  .tab:hover { color: #1d4ed8; }
+  .tab.active { background: #fff; color: #1d4ed8; font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15,23,42,.08); }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px; margin-bottom: 14px; }
+  .kpi-card { background: #fff; border: 1px solid #e8edf5; border-radius: 11px; padding: 12px 14px; }
+  .kpi-card small { display: block; font-size: 11.5px; color: #64748b; margin-bottom: 5px; }
+  .kpi-card strong { font-size: 22px; color: #0f172a; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .kpi-card strong.warn { color: #d97706; }
+  .kpi-card strong.bad { color: #dc2626; }
+  .kpi-card strong.good { color: #15803d; }
+  .kpi-card em { font-style: normal; font-size: 11px; color: #94a3b8; margin-left: 5px; }
 
   .panel { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 14px 10px; margin-bottom: 12px; min-width: 0; }
   .panel-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
   .panel-head h3 { font-size: 13px; font-weight: 600; margin: 0 auto 0 0; }
   .hint { font-size: 11px; color: #94a3b8; margin: 6px 0 2px; line-height: 1.55; }
   .err-meta { font-size: 11px; color: #94a3b8; }
+  .board-filter { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 
   .trend-box { position: relative; }
   .trend-legend { display: flex; gap: 12px; font-size: 11px; color: #475569; }
@@ -84,6 +98,7 @@
     padding: 5px 8px; border-radius: 6px; opacity: 0; transition: opacity .1s; white-space: nowrap; z-index: 5; }
 
   .tops { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+  .tops .panel { margin-bottom: 0; }
   .top-row { display: grid; grid-template-columns: 18px 1fr 56px; align-items: center; gap: 8px;
     width: 100%; border: 1px solid transparent; background: #f8fafc; border-radius: 8px;
     padding: 6px 8px; margin-bottom: 4px; cursor: pointer; font-family: inherit; text-align: left;
@@ -152,9 +167,10 @@
     background: #0f172a; color: #fff; font-size: 12px; padding: 9px 14px; border-radius: 8px;
     opacity: 0; pointer-events: none; transition: all .18s; z-index: 99; max-width: 620px; }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .proto-tag { font-size: 10px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a;
+    border-radius: 5px; padding: 1px 6px; margin-left: 6px; }
 
   @media (max-width: 1200px) {
-    .kpis { grid-template-columns: repeat(3, 1fr); }
     .tops { grid-template-columns: 1fr 1fr; }
   }
 </style>
@@ -176,132 +192,189 @@
       <a class="side-link" href="#"><span class="side-ico">☑</span><span>测试任务分配</span></a>
       <a class="side-link" href="#"><span class="side-ico">≡</span><span>测试结果</span></a>
       <a class="side-link" href="#"><span class="side-ico">⚠</span><span>缺陷管理</span></a>
-      <a class="side-link" href="#"><span class="side-ico">∑</span><span>统计报表</span></a>
+      <a class="side-link" href="#"><span class="side-ico">↺</span><span>回归任务</span></a>
+      <button type="button" class="side-link active"><span class="side-ico">∑</span><span>统计报表</span></button>
       <span class="nav-divider"></span>
-      <a class="side-link active" href="#"><span class="side-ico">⛒</span><span>报错看板</span></a>
       <a class="side-link" href="#"><span class="side-ico">▦</span><span>工位配置</span></a>
+      <a class="side-link" href="#"><span class="side-ico">☺</span><span>账号管理</span></a>
       <a class="side-link" href="#"><span class="side-ico">◎</span><span>PerfBox 监控台</span></a>
     </nav>
     <div class="mock-note">
-      原型说明：本页数据全部为脚本生成的模拟数据，仅用于确认布局、筛选与下钻口径。
+      原型说明：报错看板是「统计报表」页内的子 Tab，不单独占一个导航项。页内数据全部为脚本生成的模拟数据。
     </div>
   </aside>
 
   <main class="main">
     <div class="wrap">
       <div class="page-head">
-        <h2>报错看板</h2>
-        <span class="sub">按工位 + 包名盘点 logcat 报错</span>
+        <h2>统计报表</h2>
+        <span class="sub">版本质量汇总 · 报错盘点</span>
         <span class="badge-proto"><i></i>原型 · 数据为模拟</span>
-        <div class="head-right">
-          <button class="btn" id="btn-export">导出 CSV</button>
-          <button class="btn" id="btn-refresh">刷新</button>
-        </div>
       </div>
 
+      <!-- 现有页面控件行：两个子 Tab 共用 -->
       <section class="filters">
-        <div class="field">
-          <span>时间范围</span>
-          <div class="quick" id="quick">
-            <button data-days="0" class="on">今天</button>
-            <button data-days="1">昨天</button>
-            <button data-days="7">近 7 天</button>
-            <button data-days="30">近 30 天</button>
-          </div>
-        </div>
-        <label class="field"><span>起（含）</span><input type="date" id="f-from"></label>
-        <label class="field"><span>止（含）</span><input type="date" id="f-to"></label>
-        <label class="field"><span>工位</span><select id="f-station"></select></label>
-        <label class="field"><span>包名</span><select id="f-pkg"></select></label>
-        <label class="field"><span>类型</span>
-          <select id="f-kind">
-            <option value="all">全部</option>
-            <option value="crash">崩溃</option>
-            <option value="anr">ANR</option>
-            <option value="exc">普通错误（异常）</option>
-            <option value="line">普通错误（单行）</option>
+        <label class="field" id="field-from"><span>开始日期</span><input type="date" id="stat-from"></label>
+        <label class="field" id="field-to"><span>结束日期</span><input type="date" id="stat-to"></label>
+        <label class="field" id="field-project"><span>项目</span>
+          <select id="stat-project">
+            <option value="">全部项目</option>
+            <option value="1">体感游戏 A</option>
+            <option value="2">体感游戏 B</option>
           </select>
         </label>
-        <label class="field wide"><span>关键字</span><input id="f-q" type="text" placeholder="TAG 或消息内容"></label>
-        <div class="spacer"></div>
-        <button class="btn" id="btn-reset">重置</button>
-        <button class="btn primary" id="btn-query">查询</button>
+        <label class="field" id="field-version"><span>版本</span>
+          <select id="stat-version">
+            <option value="">全部版本</option>
+            <option value="11">A / v1.2</option>
+            <option value="12">A / v1.3</option>
+          </select>
+        </label>
+        <button class="btn primary" id="stat-query">统计</button>
+        <span class="err-meta" id="stat-meta">—</span>
       </section>
 
-      <div id="banners"></div>
+      <!-- 新增：统计报表页内子 Tab -->
+      <nav class="tabs" id="stats-tabs" role="tablist">
+        <button type="button" class="tab" data-pane="summary" role="tab">汇总</button>
+        <button type="button" class="tab active" data-pane="errors" role="tab">报错看板</button>
+      </nav>
 
-      <section class="kpis" id="kpis"></section>
-
-      <article class="panel">
-        <div class="panel-head">
-          <h3>报错趋势</h3>
-          <span class="trend-legend">
-            <span><i style="background:#dc2626"></i>崩溃</span>
-            <span><i style="background:#d97706"></i>ANR</span>
-            <span><i style="background:#2563eb"></i>普通错误</span>
-          </span>
-        </div>
-        <div class="trend-box" id="trend-box">
-          <div class="trend-tip" id="trend-tip"></div>
-          <div id="trend"></div>
-        </div>
-        <div class="hint" id="trend-hint"></div>
-      </article>
-
-      <section class="tops">
+      <!-- ============ 汇总（现有内容，占位复刻） ============ -->
+      <div id="pane-summary" hidden>
+        <div class="notice">这一块是现有「统计报表」的内容，本次<b>不改动</b>；下面的数字是占位，用来说明两个子 Tab 的关系。</div>
+        <div class="kpi-grid" id="stat-cards"></div>
         <article class="panel">
-          <div class="panel-head"><h3>Top 指纹</h3><span class="err-meta">点条目加筛选</span></div>
-          <div id="top-fp"></div>
+          <div class="panel-head"><h3>口径说明</h3></div>
+          <p class="hint" id="stat-note">通过率 = 通过 /（通过 + 失败），阻塞与暂缓都不计入分母；执行数 = 通过 + 失败 + 阻塞 + 重复 + 历史跳过；重复单列，不计失败。</p>
         </article>
-        <article class="panel">
-          <div class="panel-head"><h3>Top 包名</h3></div>
-          <div id="top-pkg"></div>
-        </article>
-        <article class="panel">
-          <div class="panel-head"><h3>Top 工位</h3></div>
-          <div id="top-station"></div>
-        </article>
-      </section>
+      </div>
 
-      <article class="panel">
-        <div class="panel-head">
-          <h3>报错明细</h3>
-          <span class="err-meta" id="list-meta">—</span>
-          <div class="view-tabs" id="view-tabs">
-            <button data-view="fp" class="on">按指纹</button>
-            <button data-view="sp">按工位 × 包名</button>
+      <!-- ============ 报错看板（新增子 Tab） ============ -->
+      <div id="pane-errors">
+        <article class="panel">
+          <div class="panel-head">
+            <h3>筛选</h3>
+            <span class="err-meta">时间沿用上方「开始日期 / 结束日期」</span>
+            <span class="proto-tag">原型为方便评审默认打开本 Tab；真实产品默认停在「汇总」</span>
           </div>
-        </div>
-        <div class="table-wrap" id="list-wrap"></div>
-        <div class="hint">点击任意一行展开：工位 × 包名分布 + 具体会话（可跳监控台回放）</div>
-      </article>
-
-      <article class="panel">
-        <details class="more">
-          <summary>口径说明与数据来源（点开）</summary>
-          <div class="explain" style="margin-top:10px">
-            <p><strong>真实口径（照现有代码实现，开发可直接落地）：</strong></p>
-            <table>
-              <tr><th style="width:150px">项</th><th>说明</th></tr>
-              <tr><td>数据来源</td><td><code>errors</code> 表（<code>server/storage.py:90-102</code>），一行 = 一个指纹在一个上报批次里的累计条数。</td></tr>
-              <tr><td>报错总数</td><td><code>SUM(count)</code>，剔除栈帧行，与监控台 <code>errTotal()</code> 同口径。</td></tr>
-              <tr><td>崩溃 / ANR</td><td>用指纹前缀判定：<code>crash:</code> / <code>anr:</code> / <code>exc:</code> / <code>line:</code>（<code>agent/logprobe.py</code> 生成），不需要新字段。</td></tr>
-              <tr><td>工位归属</td><td>优先 <code>errors.session_id → sessions.case_run_id → runs.station_id</code>；没有 run 时兜底 <code>errors.device → stations.device</code>；都兜不到显示「未关联工位」。</td></tr>
-              <tr><td>包名归属</td><td>现状只有会话级 <code>sessions.pkg</code>，且会被中途换包改写；本看板要求给 <code>errors</code> 补 <code>pkg</code> 字段（见 plan.md 第 3.1 节）。</td></tr>
-              <tr><td>时间落桶</td><td>跨度 &gt; 2 天按自然日，≤ 2 天按小时，用 <code>errors.ts</code>（采集端时钟）。</td></tr>
-            </table>
-            <p><strong>占位部分（仅原型）：</strong></p>
-            <table>
-              <tr><th style="width:150px">项</th><th>说明</th></tr>
-              <tr><td>全部数据</td><td>脚本生成：6 个工位（其中 1 个「未关联」）、4 个包名、近 7 天、若干次执行；不代表生产分布。</td></tr>
-              <tr><td>工位名 / 包名 / 消息</td><td>示例值，非真实项目。</td></tr>
-              <tr><td>查询按钮</td><td>只做前端重算，不请求后端；导出 CSV 只弹提示。</td></tr>
-              <tr><td>会话跳转</td><td>只弹提示，真实实现为 <code>/?session=&lt;sid&gt;#session=&lt;sid&gt;</code> 深链。</td></tr>
-            </table>
-            <p><strong>已知差异（MVP 不做，需产品拍板）：</strong>系统噪声（ActivityManager / lowmemorykiller / Choreographer）目前只在浏览器里做「应用/系统」启发式判断，没有落库，所以本看板<strong>无法过滤系统来源</strong>，这些行会出现在排名里。</p>
+          <div class="board-filter">
+            <div class="field">
+              <span>快捷时间（回写上方日期）</span>
+              <div class="quick" id="quick">
+                <button type="button" data-days="0" class="on">今天</button>
+                <button type="button" data-days="1">昨天</button>
+                <button type="button" data-days="7">近 7 天</button>
+                <button type="button" data-days="30">近 30 天</button>
+              </div>
+            </div>
+            <label class="field"><span>工位</span><select id="f-station"></select></label>
+            <label class="field"><span>包名</span><select id="f-pkg"></select></label>
+            <label class="field"><span>类型</span>
+              <select id="f-kind">
+                <option value="all">全部</option>
+                <option value="crash">崩溃</option>
+                <option value="anr">ANR</option>
+                <option value="exc">普通错误（异常）</option>
+                <option value="line">普通错误（单行）</option>
+              </select>
+            </label>
+            <label class="field wide"><span>关键字</span><input id="f-q" type="text" placeholder="TAG 或消息内容"></label>
+            <div class="spacer"></div>
+            <button class="btn" id="btn-reset">重置</button>
+            <button class="btn" id="btn-export">导出 CSV</button>
+            <button class="btn primary" id="btn-query">查询</button>
           </div>
-        </details>
-      </article>
+          <div class="hint">报错看板按「工位 + 包名」统计，项目 / 版本不参与筛选（切到本 Tab 时已隐藏，切回汇总恢复）。</div>
+        </article>
+
+        <div id="banners"></div>
+
+        <section class="kpi-grid" id="kpis"></section>
+
+        <article class="panel">
+          <div class="panel-head">
+            <h3>报错趋势</h3>
+            <span class="trend-legend">
+              <span><i style="background:#dc2626"></i>崩溃</span>
+              <span><i style="background:#d97706"></i>ANR</span>
+              <span><i style="background:#2563eb"></i>普通错误</span>
+            </span>
+          </div>
+          <div class="trend-box" id="trend-box">
+            <div class="trend-tip" id="trend-tip"></div>
+            <div id="trend"></div>
+          </div>
+          <div class="hint" id="trend-hint"></div>
+        </article>
+
+        <section class="tops">
+          <article class="panel">
+            <div class="panel-head"><h3>Top 指纹</h3><span class="err-meta">点条目按类型筛选</span></div>
+            <div id="top-fp"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h3>Top 包名</h3></div>
+            <div id="top-pkg"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h3>Top 工位</h3></div>
+            <div id="top-station"></div>
+          </article>
+        </section>
+
+        <article class="panel">
+          <div class="panel-head">
+            <h3>报错明细</h3>
+            <span class="err-meta" id="list-meta">—</span>
+            <div class="view-tabs" id="view-tabs">
+              <button type="button" data-view="fp" class="on">按指纹</button>
+              <button type="button" data-view="sp">按工位 × 包名</button>
+            </div>
+          </div>
+          <div class="table-wrap" id="list-wrap"></div>
+          <div class="hint">点击任意一行展开：工位 × 包名分布 + 具体会话（可跳监控台回放）</div>
+        </article>
+
+        <article class="panel">
+          <details class="more">
+            <summary>口径说明与数据来源（点开）</summary>
+            <div class="explain" style="margin-top:10px">
+              <p><strong>入口与 URL（本次改动）：</strong></p>
+              <table>
+                <tr><th style="width:190px">项</th><th>说明</th></tr>
+                <tr><td>入口</td><td>侧边栏「统计报表」→ 页内子 Tab「报错看板」。侧边导航不新增条目。</td></tr>
+                <tr><td>默认</td><td>打开统计报表落在「汇总」（行为与现在一致）；切到「报错看板」才发聚合请求。</td></tr>
+                <tr><td>URL</td><td><code>#stats</code> = 汇总；<code>#stats-errors</code> = 报错看板；可带参数 <code>?station=&amp;pkg=&amp;from=&amp;to=&amp;kind=</code>。</td></tr>
+                <tr><td>共用控件</td><td>时间共用上方「开始日期 / 结束日期」；快捷按钮回写这对输入框。项目/版本对本 Tab 无效，已隐藏。</td></tr>
+                <tr><td>原有独立页方案</td><td>已取消 <code>/errors.html</code>、独立导航项与静态文件注册；改为在 <code>test.html</code> + <code>test.js</code> 内扩展。</td></tr>
+              </table>
+              <p><strong>真实口径（照现有代码实现，开发可直接落地）：</strong></p>
+              <table>
+                <tr><th style="width:190px">项</th><th>说明</th></tr>
+                <tr><td>数据来源</td><td><code>errors</code> 表（<code>server/storage.py:90-102</code>），一行 = 一个指纹在一个上报批次里的累计条数。</td></tr>
+                <tr><td>报错总数</td><td><code>SUM(count)</code>，剔除栈帧行，与监控台 <code>errTotal()</code> 同口径。</td></tr>
+                <tr><td>崩溃 / ANR</td><td>用指纹前缀判定：<code>crash:</code> / <code>anr:</code> / <code>exc:</code> / <code>line:</code>（<code>agent/logprobe.py</code> 生成），不需要新字段。</td></tr>
+                <tr><td>工位归属</td><td>优先 <code>errors.session_id → sessions.case_run_id → runs.station_id</code>；没有 run 时兜底 <code>errors.device → stations.device</code>；都兜不到显示「未关联工位」。</td></tr>
+                <tr><td>包名归属</td><td>现状只有会话级 <code>sessions.pkg</code>，且会被中途换包改写；本看板要求给 <code>errors</code> 补 <code>pkg</code> 字段（见 plan.md 第 3.1 节）。</td></tr>
+                <tr><td>时间落桶</td><td>跨度 &gt; 2 天按自然日，≤ 2 天按小时，用 <code>errors.ts</code>（采集端时钟）。</td></tr>
+                <tr><td>与汇总的关系</td><td>两套口径互不校验：汇总按执行/用例算通过率，看板按报错条数算，数字不对齐是正常的。</td></tr>
+              </table>
+              <p><strong>占位部分（仅原型）：</strong></p>
+              <table>
+                <tr><th style="width:190px">项</th><th>说明</th></tr>
+                <tr><td>全部报错数据</td><td>脚本生成：6 个工位（含 1 个「未关联」）、4 个包名、近 7 天；不代表生产分布。</td></tr>
+                <tr><td>「汇总」pane</td><td>10 张卡的静态占位数字，只为说明「现有内容不动」。</td></tr>
+                <tr><td>工位名 / 包名 / 消息</td><td>示例值，非真实项目。</td></tr>
+                <tr><td>查询按钮</td><td>只做前端重算，不请求后端；导出 CSV 只弹提示。</td></tr>
+                <tr><td>会话跳转</td><td>只弹提示，真实实现为 <code>/?session=&lt;sid&gt;#session=&lt;sid&gt;</code> 深链。</td></tr>
+                <tr><td>URL 同步</td><td>子 Tab 切换会尝试用 <code>history.replaceState</code> 改 hash；<code>file://</code> 下浏览器可能拒绝，真实部署在 <code>http://</code> 下正常。</td></tr>
+              </table>
+              <p><strong>已知差异（MVP 不做，需产品拍板）：</strong>系统噪声（ActivityManager / lowmemorykiller / Choreographer）目前只在浏览器里做「应用/系统」启发式判断，没有落库，所以本看板<strong>无法过滤系统来源</strong>，这些行会出现在排名里。</p>
+            </div>
+          </details>
+        </article>
+      </div>
     </div>
   </main>
 </div>
@@ -463,12 +536,13 @@
   var state = {
     from: ymd(today),
     to: ymd(today),
-    quickDays: 0,
     station: "all",
     pkg: "all",
     kind: "all",
     q: "",
     view: "fp",
+    pane: "errors",
+    loaded: false,
     expanded: {}
   };
 
@@ -560,19 +634,43 @@
   }
 
   // ---------- 渲染 ----------------------------------------------------------
+  function kpiCard(label, value, extra, tone) {
+    return '<div class="kpi-card"><small>' + esc(label) + '</small><strong' +
+      (tone ? ' class="' + tone + '"' : "") + ">" + esc(value) + "</strong>" +
+      (extra ? "<em>" + esc(extra) + "</em>" : "") + "</div>";
+  }
+
+  function renderStatCards() {
+    // 现有「汇总」的 10 张卡：占位数字，仅示意
+    var mock = [
+      ["执行数", "126", "通过/失败/阻塞/重复", ""],
+      ["通过", "98", "", "good"],
+      ["失败", "12", "", "bad"],
+      ["阻塞", "5", "", "warn"],
+      ["重复", "6", "单列，不计通过率", "warn"],
+      ["暂缓", "5", "不计执行数", "warn"],
+      ["通过率", "89.1%", "pass/(pass+fail)", ""],
+      ["完成率", "84.0%", "126/150 用例", ""],
+      ["缺陷数", "14", "", "bad"],
+      ["缺陷密度", "0.111", "缺陷/执行", ""]
+    ];
+    document.getElementById("stat-cards").innerHTML = mock.map(function (m) {
+      return kpiCard(m[0], m[1], m[2], m[3]);
+    }).join("") + '<div class="hint" style="grid-column:1/-1">以上为现有「汇总」内容占位，本次不改动。</div>';
+  }
+
   function renderKpis(rows, sum) {
     var avg = sum.sessions ? (sum.total / sum.sessions) : 0;
     var cards = [
-      { label: "报错总数", value: fmtNum(sum.total), sub: "条 · 已剔除栈帧", cls: "" },
-      { label: "崩溃", value: fmtNum(sum.crash), sub: "FATAL / SIGSEGV", cls: "danger" },
-      { label: "ANR", value: fmtNum(sum.anr), sub: "无响应", cls: "warn" },
-      { label: "涉及会话", value: fmtNum(sum.sessions), sub: sum.sessions ? "平均 " + avg.toFixed(1) + " 条 / 会话" : "—", cls: "" },
-      { label: "涉及工位", value: fmtNum(sum.stations), sub: sum.unmatchedSessions ? "另有 " + sum.unmatchedSessions + " 个会话未关联工位" : "全部已关联", cls: "" },
-      { label: "独立指纹", value: fmtNum(sum.fps), sub: "不同问题数", cls: "" }
+      { label: "报错总数", value: fmtNum(sum.total), sub: "条 · 已剔除栈帧", tone: "" },
+      { label: "崩溃", value: fmtNum(sum.crash), sub: "FATAL / SIGSEGV", tone: "bad" },
+      { label: "ANR", value: fmtNum(sum.anr), sub: "无响应", tone: "warn" },
+      { label: "涉及会话", value: fmtNum(sum.sessions), sub: sum.sessions ? "平均 " + avg.toFixed(1) + " 条/会话" : "—", tone: "" },
+      { label: "涉及工位", value: fmtNum(sum.stations), sub: sum.unmatchedSessions ? "另有 " + sum.unmatchedSessions + " 个会话未关联工位" : "全部已关联", tone: "" },
+      { label: "独立指纹", value: fmtNum(sum.fps), sub: "不同问题数", tone: "" }
     ];
     document.getElementById("kpis").innerHTML = cards.map(function (c) {
-      return '<div class="kpi ' + c.cls + '"><span class="k-label">' + esc(c.label) +
-        '</span><strong>' + esc(c.value) + '</strong><small>' + esc(c.sub) + '</small></div>';
+      return kpiCard(c.label, c.value, c.sub, c.tone);
     }).join("");
   }
 
@@ -681,18 +779,18 @@
     var tipEl = document.getElementById("trend-tip");
     box.querySelectorAll("g.bar").forEach(function (g) {
       g.addEventListener("mousemove", function (ev) {
-        var r = box.getBoundingClientRect();
+        var r2 = box.getBoundingClientRect();
         tipEl.textContent = g.getAttribute("data-tip");
         tipEl.style.opacity = 1;
-        tipEl.style.left = Math.max(4, ev.clientX - r.left - 90) + "px";
-        tipEl.style.top = Math.max(2, ev.clientY - r.top - 30) + "px";
+        tipEl.style.left = Math.max(4, ev.clientX - r2.left - 90) + "px";
+        tipEl.style.top = Math.max(2, ev.clientY - r2.top - 30) + "px";
       });
       g.addEventListener("mouseleave", function () { tipEl.style.opacity = 0; });
     });
   }
 
-  function topRowHtml(item, active, onClickKind) {
-    return '<button type="button" class="top-row' + (active ? " on" : "") + '" data-kind="' + onClickKind +
+  function topRowHtml(item, active) {
+    return '<button type="button" class="top-row' + (active ? " on" : "") +
       '" data-key="' + esc(item.key) + '">' +
       '<span class="top-fill" style="width:' + item.pct + '%"></span>' +
       '<span class="top-no">' + item.no + '</span>' +
@@ -715,7 +813,7 @@
       it.sub = f.msg || it.key;
     });
     document.getElementById("top-fp").innerHTML = fpTop.length ? fpTop.map(function (it) {
-      return topRowHtml(it, false, "fp");
+      return topRowHtml(it, false);
     }).join("") : '<div class="dim" style="padding:10px 4px">无数据</div>';
 
     var pkgTop = topN(rows, function (e) { return e.pkg; }, function (k) { return k || "未知包名"; },
@@ -727,7 +825,7 @@
       it.no = i + 1; it.pct = Math.max(5, Math.round(it.count / pkgTop[0].count * 100));
     });
     document.getElementById("top-pkg").innerHTML = pkgTop.length ? pkgTop.map(function (it) {
-      return topRowHtml(it, state.pkg === (it.key || "__unknown"), "pkg");
+      return topRowHtml(it, state.pkg === (it.key || "__unknown"));
     }).join("") : '<div class="dim" style="padding:10px 4px">无数据</div>';
 
     var stTop = topN(rows, function (e) { return String(e.station_id); },
@@ -741,7 +839,7 @@
       it.no = i + 1; it.pct = Math.max(5, Math.round(it.count / stTop[0].count * 100));
     });
     document.getElementById("top-station").innerHTML = stTop.length ? stTop.map(function (it) {
-      return topRowHtml(it, state.station === it.key, "station");
+      return topRowHtml(it, state.station === it.key);
     }).join("") : '<div class="dim" style="padding:10px 4px">无数据</div>';
   }
 
@@ -937,8 +1035,14 @@
     renderList(rows);
   }
 
+  function dateInputs() {
+    return {
+      from: document.getElementById("stat-from"),
+      to: document.getElementById("stat-to")
+    };
+  }
+
   function setQuick(days) {
-    state.quickDays = days;
     var from, to;
     if (days === 0) {
       from = to = ymd(today);
@@ -950,8 +1054,9 @@
     }
     state.from = from;
     state.to = to;
-    document.getElementById("f-from").value = from;
-    document.getElementById("f-to").value = to;
+    var di = dateInputs();
+    di.from.value = from;
+    di.to.value = to;
     document.querySelectorAll("#quick button").forEach(function (b) {
       b.classList.toggle("on", +b.getAttribute("data-days") === days);
     });
@@ -971,6 +1076,41 @@
     apply();
   }
 
+  function syncHash() {
+    var hash = state.pane === "errors" ? "#stats-errors" : "#stats";
+    if (state.pane === "errors") {
+      var qs = [];
+      if (state.station !== "all") qs.push("station=" + encodeURIComponent(state.station));
+      if (state.pkg !== "all") qs.push("pkg=" + encodeURIComponent(state.pkg));
+      if (state.kind !== "all") qs.push("kind=" + encodeURIComponent(state.kind));
+      qs.push("from=" + encodeURIComponent(state.from));
+      qs.push("to=" + encodeURIComponent(state.to));
+      hash += "?" + qs.join("&");
+    }
+    try {
+      history.replaceState(null, "", hash);
+    } catch (e) { /* file:// 下部分浏览器拒绝改 hash，忽略 */ }
+  }
+
+  function showPane(name, opts) {
+    state.pane = name;
+    document.getElementById("pane-summary").hidden = name !== "summary";
+    document.getElementById("pane-errors").hidden = name !== "errors";
+    document.querySelectorAll("#stats-tabs button").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-pane") === name);
+    });
+    // 项目/版本只服务「汇总」，报错看板下隐藏，避免看起来被筛了
+    var hideScope = name === "errors";
+    document.getElementById("field-project").hidden = hideScope;
+    document.getElementById("field-version").hidden = hideScope;
+    document.getElementById("stat-query").textContent = hideScope ? "查询" : "统计";
+    if (hideScope && !state.loaded) {
+      state.loaded = true;
+      apply();
+    }
+    if (!opts || !opts.noHash) syncHash();
+  }
+
   function initSelects() {
     var st = ['<option value="all">全部工位</option>'];
     STATIONS.forEach(function (s) { st.push('<option value="' + s.id + '">' + esc(s.name) + "</option>"); });
@@ -983,47 +1123,78 @@
     document.getElementById("f-pkg").innerHTML = pk.join("");
   }
 
+  function parseHash() {
+    var raw = (location.hash || "").replace(/^#/, "");
+    // 原型为方便评审，无 hash 时默认停在「报错看板」；真实产品无 hash 时应停在「汇总」。
+    if (!raw) return { pane: "errors", qs: null };
+    var parts = raw.split("?");
+    var key = parts[0];
+    var qs = null;
+    if (parts[1]) {
+      try { qs = new URLSearchParams(parts[1]); } catch (e) { qs = null; }
+    }
+    if (key === "stats-errors") return { pane: "errors", qs: qs };
+    return { pane: "summary", qs: qs };
+  }
+
   function bind() {
+    document.getElementById("stats-tabs").addEventListener("click", function (ev) {
+      var b = ev.target.closest("button[data-pane]");
+      if (!b) return;
+      showPane(b.getAttribute("data-pane"));
+    });
+
     document.getElementById("quick").addEventListener("click", function (ev) {
       var b = ev.target.closest("button[data-days]");
       if (!b) return;
       setQuick(+b.getAttribute("data-days"));
       apply();
+      syncHash();
     });
-    document.getElementById("f-from").addEventListener("change", function () {
-      state.from = this.value;
-      document.querySelectorAll("#quick button").forEach(function (b) { b.classList.remove("on"); });
+
+    ["stat-from", "stat-to"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", function () {
+        var di = dateInputs();
+        state.from = di.from.value;
+        state.to = di.to.value;
+        document.querySelectorAll("#quick button").forEach(function (b) { b.classList.remove("on"); });
+        if (state.pane === "errors") { apply(); syncHash(); }
+      });
     });
-    document.getElementById("f-to").addEventListener("change", function () {
-      state.to = this.value;
-      document.querySelectorAll("#quick button").forEach(function (b) { b.classList.remove("on"); });
-    });
+
     document.getElementById("f-station").addEventListener("change", function () {
-      state.station = this.value; state.expanded = {}; apply();
+      state.station = this.value; state.expanded = {}; apply(); syncHash();
     });
     document.getElementById("f-pkg").addEventListener("change", function () {
-      state.pkg = this.value; state.expanded = {}; apply();
+      state.pkg = this.value; state.expanded = {}; apply(); syncHash();
     });
     document.getElementById("f-kind").addEventListener("change", function () {
-      state.kind = this.value; state.expanded = {}; apply();
+      state.kind = this.value; state.expanded = {}; apply(); syncHash();
     });
     document.getElementById("f-q").addEventListener("keydown", function (ev) {
       if (ev.key === "Enter") { state.q = this.value; state.expanded = {}; apply(); }
     });
+
+    document.getElementById("stat-query").addEventListener("click", function () {
+      if (state.pane === "errors") {
+        state.q = document.getElementById("f-q").value;
+        state.expanded = {};
+        apply();
+        syncHash();
+      } else {
+        toast("原型：真实实现会调用 /api/test/stats/summary（现有逻辑不变）");
+      }
+    });
+
     document.getElementById("btn-query").addEventListener("click", function () {
       state.q = document.getElementById("f-q").value;
-      state.from = document.getElementById("f-from").value;
-      state.to = document.getElementById("f-to").value;
       state.expanded = {};
       apply();
+      syncHash();
     });
     document.getElementById("btn-reset").addEventListener("click", resetFilters);
-    document.getElementById("btn-refresh").addEventListener("click", function () {
-      apply();
-      toast("原型：真实实现会重新请求 /api/test/errors/board");
-    });
     document.getElementById("btn-export").addEventListener("click", function () {
-      toast("原型：导出将按当前筛选条件生成 CSV（真实实现走服务端导出）");
+      toast("原型：按当前筛选条件导出 CSV（真实实现走服务端导出）");
     });
 
     document.getElementById("view-tabs").addEventListener("click", function (ev) {
@@ -1037,7 +1208,6 @@
       apply();
     });
 
-    // 明细行展开 / 下钻
     document.getElementById("list-wrap").addEventListener("click", function (ev) {
       var sess = ev.target.closest("[data-session]");
       if (sess) {
@@ -1054,7 +1224,6 @@
       }
     });
 
-    // Top 榜点击 → 加筛选
     function bindTop(id, kind) {
       document.getElementById(id).addEventListener("click", function (ev) {
         var b = ev.target.closest("button.top-row");
@@ -1072,12 +1241,11 @@
           if (f) {
             state.kind = (state.kind === f.kind) ? "all" : f.kind;
             document.getElementById("f-kind").value = state.kind;
-            state.q = "";
-            document.getElementById("f-q").value = "";
           }
         }
         state.expanded = {};
         apply();
+        syncHash();
       });
     }
     bindTop("top-fp", "fp");
@@ -1087,14 +1255,44 @@
     var rt = null;
     window.addEventListener("resize", function () {
       clearTimeout(rt);
-      rt = setTimeout(function () { renderTrend(filtered()); }, 180);
+      rt = setTimeout(function () {
+        if (state.pane === "errors") renderTrend(filtered());
+      }, 180);
     });
   }
 
   initSelects();
+  renderStatCards();
   setQuick(0);
+
+  // 深链：#stats-errors?station=&pkg=&from=&to=&kind=
+  var route = parseHash();
+  if (route.qs) {
+    if (route.qs.get("from")) state.from = route.qs.get("from");
+    if (route.qs.get("to")) state.to = route.qs.get("to");
+    var di = dateInputs();
+    di.from.value = state.from;
+    di.to.value = state.to;
+    var stParam = route.qs.get("station");
+    if (stParam != null && document.querySelector('#f-station option[value="' + stParam + '"]')) {
+      state.station = stParam;
+      document.getElementById("f-station").value = stParam;
+    }
+    var pkgParam = route.qs.get("pkg");
+    if (pkgParam) {
+      var pv = document.querySelector('#f-pkg option[value="' + pkgParam.replace(/"/g, "") + '"]');
+      state.pkg = pv ? pkgParam : "__unknown";
+      document.getElementById("f-pkg").value = state.pkg;
+    }
+    var kindParam = route.qs.get("kind");
+    if (kindParam && ["crash", "anr", "exc", "line"].indexOf(kindParam) >= 0) {
+      state.kind = kindParam;
+      document.getElementById("f-kind").value = kindParam;
+    }
+  }
+
   bind();
-  apply();
+  showPane(route.pane, { noHash: true });
 })();
 </script>
 </body>
