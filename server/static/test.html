@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfBox · 测试用例</title>
-<link rel="stylesheet" href="/style.css?v=20261201-1">
+<link rel="stylesheet" href="/style.css?v=20261216-01">
 <style>
   .split { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 14px; }
   .split > .panel { margin: 0; }
@@ -846,9 +846,24 @@
       <div class="panel-head"><h2>缺陷列表</h2>
         <span class="hint">失败用例必须带缺陷；其余可手工补录</span></div>
       <div class="err-table-wrap">
-        <table class="err-table">
-          <thead><tr><th>编号</th><th>标题</th><th>严重级</th><th>出现概率</th><th>状态</th>
-            <th>回归</th><th>用例</th><th>版本</th><th>提交人</th><th>创建时间</th><th>操作</th></tr></thead>
+        <table class="err-table" id="bug-table">
+          <thead>
+            <tr><th>编号</th><th>标题</th><th>严重级</th><th>出现概率</th><th>状态</th>
+            <th>回归</th><th>用例</th><th>版本</th><th>提交人</th><th>创建时间</th><th>操作</th></tr>
+            <tr class="bug-filter-row">
+              <th></th>
+              <th><input id="bf-q" class="hdr-filter" placeholder="标题 / 描述 / 编号" autocomplete="off"></th>
+              <th><select id="bf-severity" class="hdr-filter" title="按严重级筛选"></select></th>
+              <th><select id="bf-probability" class="hdr-filter" title="按出现概率筛选"></select></th>
+              <th><select id="bf-state" class="hdr-filter" title="按状态筛选"></select></th>
+              <th><select id="bf-regression" class="hdr-filter" title="按回归状态筛选"></select></th>
+              <th></th>
+              <th><select id="bf-version" class="hdr-filter" title="按版本筛选"></select></th>
+              <th><select id="bf-reporter" class="hdr-filter" title="按提交人筛选"></select></th>
+              <th></th>
+              <th></th>
+            </tr>
+          </thead>
           <tbody id="bug-rows"></tbody>
         </table>
       </div>
@@ -1485,6 +1500,6 @@
 
 <div class="toast" id="toast"></div>
 <script src="/sidebar.js"></script>
-<script src="/test.js?v=20261214-08"></script>
+<script src="/test.js?v=20261216-01"></script>
 </body>
 </html>

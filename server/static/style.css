@@ -474,3 +474,13 @@ body.video-sync .grid canvas { cursor: crosshair; }
   #sheet-regressions.active > .panel > .err-table-wrap,
   #sheet-bugs.active > .panel > .err-table-wrap { max-height: 440px; min-height: 0; }
 }
+
+/* 缺陷列表表头筛选行：整块 thead 一起吸顶，第二行放筛选控件 */
+#bug-table thead { position: sticky; top: 0; z-index: 2; }
+#bug-table thead th { position: static; }
+#bug-table tr.bug-filter-row th { padding: 3px 4px; background: #fff; border-bottom: 1px solid #e2e8f0; }
+.hdr-filter { width: 100%; box-sizing: border-box; font-size: 11px; padding: 2px 4px;
+  border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; color: #334155; }
+.hdr-filter:focus { outline: none; border-color: #2563eb; }
+select.hdr-filter { padding: 2px 2px; min-width: 84px; }
+input.hdr-filter { min-width: 96px; }

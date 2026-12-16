@@ -4575,6 +4575,64 @@
     }
   }
 
+  // 缺陷列表表头筛选：控件只读写服务端已有的筛选参数
+  // （state / severity / probability / regression / version_id / reporter_person_id / q），
+  // 纯前端改动，不需要重启后端。
+  function fillBugHeaderFilters() {
+    const fill = (id, pairs, placeholder) => {
+      const el = $(id);
+      if (!el) return;
+      const keep = el.value;
+      el.innerHTML = '<option value="">' + esc(placeholder) + '</option>' +
+        pairs.map((p) => '<option value="' + esc(String(p[0])) + '">' + esc(p[1]) + '</option>').join('');
+      if (pairs.some((p) => String(p[0]) === keep)) el.value = keep;
+    };
+    const pairsOf = (texts) => Object.keys(texts).filter((k) => k !== '').map((k) => [k, texts[k]]);
+    fill('bf-state', pairsOf(BUG_STATE_TEXT), '全部状态');
+    fill('bf-severity', pairsOf(SEVERITY_TEXT), '全部严重级');
+    fill('bf-probability', pairsOf(PROBABILITY_TEXT), '全部概率');
+    fill('bf-regression', [['unassigned', '未分配回归'], ['todo', '待回归'], ['doing', '回归中'],
+      ['passed', '回归通过'], ['failed', '回归不通过']], '全部回归');
+    const pj = Number(($('bug-project') || {}).value) || 0;
+    fill('bf-version', (state.versions || []).filter((v) => !pj || v.project_id === pj)
+      .map((v) => [String(v.id), v.name + (v.kind === 'baseline' ? '（基线）' : '')]), '全部版本');
+    fill('bf-reporter', (state.persons || []).map((p) => [String(p.id), p.name]), '全部提交人');
+    // 顶部筛选条 → 表头（同一份取值，两边任何一侧改动都会同步）
+    [['bf-state', 'bug-state-filter'], ['bf-severity', 'bug-severity-filter'],
+     ['bf-probability', 'bug-probability-filter'], ['bf-regression', 'bug-regression-filter'],
+     ['bf-version', 'bug-version'], ['bf-q', 'bug-q']].forEach((pair) => {
+      const h = $(pair[0]);
+      const t = $(pair[1]);
+      if (h && t && String(h.value) !== String(t.value)) h.value = t.value;
+    });
+  }
+
+  function applyBugHeaderFilter() {
+    // 表头控件 → 顶部筛选条（bugQuery 读顶部控件），重置到第 1 页再查
+    [['bf-state', 'bug-state-filter'], ['bf-severity', 'bug-severity-filter'],
+     ['bf-probability', 'bug-probability-filter'], ['bf-regression', 'bug-regression-filter'],
+     ['bf-version', 'bug-version'], ['bf-q', 'bug-q']].forEach((pair) => {
+      const h = $(pair[0]);
+      const t = $(pair[1]);
+      if (h && t) t.value = h.value;
+    });
+    state.bugPage = 1;
+    loadBugs().catch((e) => toast(e.message, true));
+  }
+
+  function bindBugHeaderFilters() {
+    ['bf-state', 'bf-severity', 'bf-probability', 'bf-regression', 'bf-version', 'bf-reporter']
+      .forEach((id) => {
+        const el = $(id);
+        if (el) el.addEventListener('change', applyBugHeaderFilter);
+      });
+    const q = $('bf-q');
+    if (q) {
+      q.addEventListener('change', applyBugHeaderFilter);
+      q.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyBugHeaderFilter(); });
+    }
+  }
+
   function bugQuery() {
     const params = new URLSearchParams();
     params.set('page', String(state.bugPage));
@@ -4586,12 +4644,14 @@
     if ($('bug-project').value) params.set('project_id', $('bug-project').value);
     if ($('bug-version').value) params.set('version_id', $('bug-version').value);
     if ($('bug-q').value.trim()) params.set('q', $('bug-q').value.trim());
+    if ($('bf-reporter') && $('bf-reporter').value) params.set('reporter_person_id', $('bf-reporter').value);
     if (state.bugFilters.run_id) params.set('run_id', state.bugFilters.run_id);
     return params.toString();
   }
 
   async function loadBugs() {
     fillBugScope();
+    fillBugHeaderFilters();
     const data = await api('/api/test/bugs?' + bugQuery());
     state.bugs = data.bugs || [];
     state.bugTotal = data.total || 0;
@@ -5200,6 +5260,14 @@
       state.bugPage = 1;
       state.bugFilters = {};
       loadBugs().catch((e) => toast(e.message, true));
+    });
+    bindBugHeaderFilters();
+    ['bug-state-filter', 'bug-severity-filter'].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener('change', () => {
+        state.bugPage = 1;
+        loadBugs().catch((e) => toast(e.message, true));
+      });
     });
     $('bug-export').addEventListener('click', () => {
       exportBugs($('bug-export')).catch((e) => toast(e.message, true));
