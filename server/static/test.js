@@ -460,7 +460,8 @@
   async function treeLoadCases(vid) {
     tree.cases.delete(vid);
     renderScopeTree();
-    const data = await api('/api/test/cases?version_id=' + vid + '&enabled=1');
+    // 树上「全选」按整版用例算，不能只加载接口默认的前 200 条。
+    const data = await api('/api/test/cases?version_id=' + vid + '&enabled=1&all=1');
     tree.cases.set(vid, data.cases || []);
     renderScopeTree();
   }
