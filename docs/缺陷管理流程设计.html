@@ -375,7 +375,6 @@ closed ──重新打开──> confirmed          rejected ──重新打开�
       </g>
       <g stroke="#94a3b8" stroke-width="1.4" fill="none" stroke-dasharray="5 4" marker-end="url(#arw)">
         <path d="M185,200 V118"></path>
-        <path d="M365,200 V118"></path>
       </g>
 
       <g font-size="11" fill="#475569" stroke="#ffffff" stroke-width="3" style="paint-order:stroke">
@@ -389,7 +388,6 @@ closed ──重新打开──> confirmed          rejected ──重新打开�
         <text x="1096" y="240">回归通过</text>
         <text x="860" y="262">回归不通过</text>
         <text x="664" y="314">重新送客户（第 N 轮）</text>
-        <text x="372" y="170">重送</text>
       </g>
 
       <g text-anchor="middle" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif">
@@ -450,8 +448,8 @@ closed ──重新打开──> confirmed          rejected ──重新打开�
       <span><i style="background:#bbf7d0"></i>回归段</span>
       <span><i style="background:#fecaca"></i>异常/退回</span>
       <span>实线＝主流程</span>
-      <span>虚线＝驳回重提 / 客户拒绝后重送</span>
-      <span class="muted">（已关闭重开见 2.3 转换表）</span>
+      <span>虚线＝审核驳回后重新提交</span>
+      <span class="muted">（客户拒绝只作废、已关闭重开见 2.3 转换表）</span>
     </div>
   </div>
 
@@ -487,7 +485,7 @@ closed ──重新打开──> confirmed          rejected ──重新打开�
         <td>⑤</td><td class="mono">customer_rejected</td><td><span class="tag t-red">客户拒绝/不修</span></td>
         <td>客户状态回填为“拒绝 / 不修复 / 重复”</td>
         <td>lead 决定出路</td>
-        <td>转内部处理或作废 → ⑩；重新送 → ③</td>
+        <td>客户拒绝/不修 → <b>只能作废</b>（→⑩）；下个版本要修就重开回 ① 重新审核，不复用本条客户单</td>
       </tr>
       <tr>
         <td>⑥</td><td class="mono">to_regress</td><td><span class="tag t-amber">待回归</span></td>
@@ -515,7 +513,7 @@ closed ──重新打开──> confirmed          rejected ──重新打开�
       </tr>
       <tr>
         <td>⑩</td><td class="mono">cancelled</td><td><span class="tag t-gray">已作废</span></td>
-        <td>lead 判定重复/非缺陷/不再修复</td>
+        <td>lead 判定重复 / 非缺陷 / 客户拒绝 / 不再修复</td>
         <td>lead</td>
         <td>重开 → ①（重新审核）</td>
       </tr>
@@ -537,7 +535,7 @@ closed ──重新打开──> confirmed          rejected ──重新打开�
       <tr><td>③ / ⑨</td><td>④</td><td>生成批次 → 标记已送出</td><td>lead</td><td>批次内至少 1 条；同一缺陷不能同时存在两个未关闭批次</td><td><code>external:send</code>（带批次号）</td></tr>
       <tr><td>④</td><td>⑥</td><td>回填：客户已修复</td><td>lead</td><td>必须已有客户单号或勾选“无单号（线下修复）”</td><td><code>external:fixed</code></td></tr>
       <tr><td>④</td><td>⑤</td><td>回填：客户拒绝 / 不修复</td><td>lead</td><td>原因必填</td><td><code>external:rejected</code></td></tr>
-      <tr><td>⑤</td><td>③</td><td>重新送客户</td><td>lead</td><td>清除上一轮“拒绝”标记，批次轮次 +1</td><td><code>external:resend</code></td></tr>
+      <tr><td>⑤</td><td>⑩</td><td>客户拒绝后作废</td><td>lead</td><td>原因必填（客户拒绝/不修复/重复）；作废后如需再修，走重开回 ①</td><td><code>cancel</code></td></tr>
       <tr><td>⑥</td><td>⑦</td><td>（自动）回归开始</td><td>tester</td><td>回归 run 创建成功</td><td><code>regression:start</code></td></tr>
       <tr><td>⑥ / ⑦</td><td>⑧</td><td>回归通过</td><td>任务执行人 / lead</td><td>存在 active 回归任务；结论 pass</td><td><code>regression:pass</code></td></tr>
       <tr><td>⑥ / ⑦</td><td>⑨</td><td>回归不通过</td><td>任务执行人 / lead</td><td>存在 active 回归任务；<b>原因必填</b></td><td><code>regression:fail</code></td></tr>
@@ -577,8 +575,8 @@ closed ──重新打开──> confirmed          rejected ──重新打开�
     <thead><tr><th style="width:150px">规则</th><th>结论</th><th>原因</th></tr></thead>
     <tbody>
       <tr><td>审核能不能跳</td><td><b>不能跳</b>。任何缺陷必须先过 ①→③ 才能送客户。</td><td>客户系统的单必须能追到“谁批的”，否则出了问题无法回查</td></tr>
-      <tr><td>一条缺陷能不能送多个客户</td><td><b>允许</b>，但每条客户单独立一条 link（不同客户/不同批次）。</td><td>同一问题可能同时报给甲方和集成商；状态按客户单分别回写，缺陷阶段取“最靠后”的一条</td></tr>
-      <tr><td>客户拒绝后怎么办</td><td>进 ⑤，lead 三选一：作废 / 改内部处理 / 重新送（换单号或换客户）。</td><td>客户不修也是有效结论，不能让它卡在“修复中”</td></tr>
+      <tr><td>一条缺陷能不能送多个客户</td><td><b>不能</b>：一个 bug 同一时刻只能绑定一条有效客户单；需要同时报给两个客户，<b>新建一条 bug</b>（并互相备注关联）。</td><td>一对一后单号、状态、回归关系都没有歧义；多客户本质是两条独立缺陷</td></tr>
+      <tr><td>客户拒绝后怎么办</td><td><b>只能作废</b>：进 ⑤ 后由 lead 填原因作废（⑩），没有“转内部”“换客户重送”出口；下个版本要修就重开回 ① 重新审核送客户。</td><td>拒绝是客户侧的最终结论，PerfBox 不做二次转派；避免一条客户单被反复换客户、状态来回跳</td></tr>
       <tr><td>回归失败后是否重新送</td><td><b>默认重新送</b>（阶段 ⑨→④，轮次+1，关联原单号）；lead 也可判“不修”作废。</td><td>回归失败意味着客户没修好，正常动作是退回客户；但也要允许商务上放弃</td></tr>
       <tr><td>没有客户单号能不能标记已修复</td><td><b>可以</b>，必须勾选“无单号（线下修复）”并填说明。</td><td>现实里客户可能只在群里回一句“好了”，不能因为这个卡住回归</td></tr>
       <tr><td>回归任务并行</td><td>沿用现状：同一缺陷同时只允许一条进行中的回归；改派取消旧任务。</td><td>已拍板，避免同一缺陷两套结论</td></tr>
@@ -600,7 +598,7 @@ closed ──重新打开──> confirmed          rejected ──重新打开�
   <h3>3.1 设计原则</h3>
   <ul>
     <li><b>只加不删</b>：不改 <code>bugs.state</code> 枚举、不重命名现有列、不动历史行语义。</li>
-    <li><b>流程凭据独立成表</b>：审核、批次、客户单号各一张，能一对多（一条缺陷多轮、多个客户）。</li>
+    <li><b>流程凭据独立成表</b>：审核、批次、客户单号各一张；客户单按“同一时刻一条有效、历史 superseded”保留轮次。</li>
     <li><b>时间线只有一条</b>：全部事件写进 <code>bug_events</code>，不另建“操作日志”表，避免详情页要拼三处数据。</li>
     <li><b>阶段可缓存、可重算</b>：<code>bugs.stage</code> 是为了筛选和排序，任何时候都能从审核/批次/回归记录重算出来。</li>
   </ul>
@@ -659,7 +657,7 @@ CREATE TABLE IF NOT EXISTS bug_external_batches (
 CREATE INDEX IF NOT EXISTS idx_bug_batches_state
     ON bug_external_batches(state, created_at);
 
--- ④ 客户单号绑定（一条缺陷在一个客户/一轮修复下的一行）
+-- ④ 客户单号绑定（一个 bug 同一时刻只能有一条有效客户单；历史轮次保留为 superseded）
 CREATE TABLE IF NOT EXISTS bug_external_links (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     bug_id INTEGER NOT NULL,
@@ -681,8 +679,10 @@ CREATE TABLE IF NOT EXISTS bug_external_links (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_links_batch
     ON bug_external_links(batch_id, bug_id) WHERE batch_id &gt; 0;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_links_issue
-    ON bug_external_links(customer_id, issue_no) WHERE issue_no &lt;&gt; '';
-CREATE INDEX IF NOT EXISTS idx_bug_links_bug ON bug_external_links(bug_id);
+    ON bug_external_links(customer_id, issue_no) WHERE issue_no &lt;&gt; '' AND state &lt;&gt; 'superseded';
+-- 一对一：一个 bug 只能有一条有效客户单（pending/sent/fixed/rejected），历史轮次置 superseded
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_links_active
+    ON bug_external_links(bug_id) WHERE state &lt;&gt; 'superseded';
 
 -- ⑤ 对接调用日志（V2；V1 手动导出不写本表）
 CREATE TABLE IF NOT EXISTS bug_push_logs (
@@ -708,8 +708,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_push_idem
       <tr><td rowspan="7" class="mono">bugs</td><td class="mono">stage</td><td class="mono">''</td><td>业务阶段（§2.2 的 10 个值），列表/看板/指标的直接筛选列</td></tr>
       <tr><td class="mono">stage_since</td><td class="mono">0</td><td>进入当前阶段的时间；“停留时长”“超期标红”都靠它</td></tr>
       <tr><td class="mono">review_state</td><td class="mono">''</td><td>最近一次审核结论（pending/approved/rejected），避免列表页每行子查询</td></tr>
-      <tr><td class="mono">customer_id</td><td class="mono">0</td><td>主客户（多客户时取最近一次送出的客户），列表筛选用</td></tr>
-      <tr><td class="mono">external_issue_no</td><td class="mono">''</td><td>主客户单号（冗余展示，详情以 links 为准）</td></tr>
+      <tr><td class="mono">customer_id</td><td class="mono">0</td><td>当前有效客户单所属客户（一对一，不再有“主客户”概念）</td></tr>
+      <tr><td class="mono">external_issue_no</td><td class="mono">''</td><td>当前有效客户单号（一对一冗余，详情以 links 为准）</td></tr>
       <tr><td class="mono">external_status</td><td class="mono">''</td><td>客户结论：sent/fixed/rejected</td></tr>
       <tr><td class="mono">reopened_count</td><td class="mono">0</td><td>重开次数，用于识别“反复复现”的缺陷</td></tr>
       <tr><td rowspan="3" class="mono">bug_events</td><td class="mono">stage</td><td class="mono">''</td><td>事件发生后所处阶段，时间线按阶段分组</td></tr>
@@ -727,6 +727,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_bug_push_idem
   <ul>
     <li><code>UNIQUE(batch_id, bug_id)</code>：同一批次里一条缺陷只能出现一次，重复点“送出”不会产生两条 link。</li>
     <li><code>UNIQUE(customer_id, issue_no)</code>：同一个客户单号不能绑到两条缺陷上，回填时重复会当场报错。</li>
+    <li><code>UNIQUE(bug_id) WHERE state &lt;&gt; 'superseded'</code>：一个 bug 只能有一条有效客户单，重送/改号必须先让旧记录失效。</li>
     <li><code>UNIQUE(idem_key)</code>（push_logs）：V2 推送重试时用幂等键去重。</li>
     <li><code>idx_bugs_stage(stage, stage_since)</code>：阶段标签页与“最久未处理”排序。</li>
   </ul>
@@ -1164,7 +1165,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
       </tr>
       <tr>
         <td>客户信息</td>
-        <td>客户、批次号、客户单号（可点跳转）、客户状态、最后同步时间、[回填] [标记已修复] [标记拒绝/不修]</td>
+        <td>客户、批次号、当前客户单号（可点跳转）、客户状态、最后同步时间、[回填] [标记已修复] [标记拒绝/不修]；历史单号（superseded）折叠展示</td>
         <td><code>bug_external_links</code> + <code>bug_external_batches</code></td>
       </tr>
       <tr>
@@ -1342,7 +1343,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
   </table>
 
   <h3>5.3 客户单号回填（单条 / 批量）</h3>
-  <p class="small">回填是 V1 里最容易出错的环节，规则一次说死：<b>只认 PerfBox 编号匹配，单号只做“同一客户内唯一”校验，不猜、不覆盖、不静默丢行</b>。三个入口都要能用：缺陷详情、批次详情行内、批量弹窗。</p>
+  <p class="small">回填是 V1 里最容易出错的环节，规则一次说死：<b>只认 PerfBox 编号匹配；单号在同一客户内唯一；一个 bug 只保留一条有效客户单</b>。不猜、不覆盖、不静默丢行。三个入口都要能用：缺陷详情、批次详情行内、批量弹窗。</p>
   <table>
     <thead><tr><th style="width:150px">入口</th><th>操作</th><th>适用场景</th><th>落库与状态</th></tr></thead>
     <tbody>
@@ -1350,7 +1351,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
         <td>缺陷详情 → 客户信息 →「回填单号」</td>
         <td>输入客户单号 → 保存；可同时选客户状态（修复中 / 已修复 / 拒绝）</td>
         <td>只回来一两条，或客户在群里单独回</td>
-        <td>写 link（无 link 时按“当前客户 + 当前轮次”新建）；只填单号 → ③→④；选“已修复” → 直接 ⑥</td>
+        <td>写当前有效 link（已有则更新；没有则按“当前客户 + 当前轮次”新建；已有不同单号 → 冲突，先修正/作废旧单）；只填单号 → ③→④；选“已修复” → 直接 ⑥</td>
       </tr>
       <tr>
         <td>批次详情 → 行内「单号」单元格</td>
@@ -1376,27 +1377,28 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
       <tr><td>当前阶段</td><td>缺陷阶段必须是 ③待送客户 / ④客户修复中 / ⑨回归不通过；<b>已关闭、已作废、待审核、待回归不允许回填</b></td><td>“当前阶段不可回填”，需要先重开或改阶段</td></tr>
       <tr><td>单号非空</td><td>粘贴/上传时空单号跳过，不报错（允许只回填一部分）</td><td>显示“跳过 N 行（空单号）”</td></tr>
       <tr><td>单号格式</td><td><b>默认不校验格式</b>（客户规则未定）；只做长度 ≤64、去首尾空格、禁止换行</td><td>超长/含换行 → “单号格式异常”，不写入</td></tr>
-      <tr><td>唯一性</td><td><code>UNIQUE(customer_id, issue_no)</code>：同一客户下同一单号只能绑一条缺陷</td><td>见下方“重复单号”处理</td></tr>
+      <tr><td>唯一性</td><td><code>UNIQUE(customer_id, issue_no)</code>：同一客户下同一单号只能绑一条缺陷；<b>一个 bug 也只能有一条有效客户单</b>（<code>idx_bug_links_active</code>）</td><td>见下方“重复单号”处理</td></tr>
     </tbody>
   </table>
 
-  <h4>重复单号怎么处理</h4>
+  <h4>重复单号怎么处理（含一对一约束）</h4>
   <table>
     <thead><tr><th>情况</th><th>处理</th></tr></thead>
     <tbody>
       <tr><td>同一条缺陷、同一个单号重复回填</td><td><b>幂等成功</b>，不新增记录、不重复写时间线，只更新 <code>updated_at</code></td></tr>
-      <tr><td>同一条缺陷、换了新单号（客户拆单/改单）</td><td>旧 link 置为 <code>superseded</code>（备注“被新单号替代”），新单号建新 link；缺陷主单号更新为新单号</td></tr>
-      <tr><td>两条缺陷回填了同一个单号</td><td>第二条<b>拒绝写入</b>并提示“单号已绑定 BUG-000121”，列出冲突行；人工确认后可用「标记重复缺陷」把第二条作废，note 里写主单号</td></tr>
-      <tr><td>同一缺陷跨批次出现同一单号</td><td>视为同一客户单延续：复用原 link，不新建；批次归属保留最早一次</td></tr>
+      <tr><td>同一条缺陷、换了新单号（客户改单）</td><td>旧 link 置为 <code>superseded</code>（备注“被新单号替代”），再写新 link；<b>先失效旧的、再写新的</b>，保证任何时刻只有一条有效绑定</td></tr>
+      <tr><td>两条缺陷回填了同一个单号</td><td>后一条<b>拒绝写入</b>并提示“单号已绑定 BUG-000121”；若确实是同一问题，把后一条<b>作废</b>（原因“重复缺陷”）并备注主单号；若客户把它当两个问题，让客户拆成两个单号再回填</td></tr>
+      <tr><td>同一缺陷跨批次出现同一单号</td><td>视为同一客户单延续：复用现有有效 link，不新建、不改变唯一绑定</td></tr>
+      <tr><td>同一 bug 已有有效单号，又回填另一个单号</td><td>拒绝并提示“该缺陷已有客户单 CUS-88190，请先作废/修正原单”；不允许多开绑定，避免状态有两个来源</td></tr>
     </tbody>
   </table>
 
-  <h4>一个 bug 对应多个客户单（默认口径，可改）</h4>
+  <h4>一个 bug 只对应一个客户单（已确认）</h4>
   <ul>
-    <li>本期按<b>允许</b>设计：<code>bug_external_links</code> 一对多，每条客户单独立记录单号、状态、轮次、批次。</li>
-    <li>列表「客户/单号」列显示<b>主单号</b>（最近一次未关闭的）；详情页“客户信息”列出全部单号及各自状态。</li>
-    <li>缺陷阶段取<b>最靠后</b>的一条：任一客户单“已修复” → 缺陷进 ⑥ 待回归；全部“拒绝” → ⑤；一条修复一条拒绝 → 按修复走，拒绝单在详情里保留。</li>
-    <li>回归不通过时，<b>只给“已修复但回归失败”的那条客户单</b>建新一轮 link，不牵连其他客户单。</li>
+    <li><b>约束</b>：<code>UNIQUE(bug_id) WHERE state &lt;&gt; 'superseded'</code>，同一时刻只有一条有效客户单（pending/sent/fixed/rejected）；历史轮次保留为 <code>superseded</code>，可查不可用。</li>
+    <li><b>多客户需求</b>：必须<b>新建一条 bug</b>，分别审核、分别送客户；两条 bug 可在 note 里互写关联编号，但不共享客户单。</li>
+    <li><b>重送（回归不通过）</b>：旧 link 置 <code>superseded</code>（备注“回归不通过重送”），再建第 N+1 轮 link；缺陷仍只有一条有效客户单。</li>
+    <li><b>列表与详情</b>：「客户/单号」列只显示当前有效单号；详情“客户信息”显示当前单号 + 可展开的历史单号（标注被替代原因）。</li>
   </ul>
 
   <h4>回填后状态怎么变</h4>
@@ -1408,7 +1410,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
       <tr><td>单号 + 状态“已修复”</td><td>④ → ⑥（待回归）</td><td><code>fixed</code></td><td><code>external:fixed</code></td></tr>
       <tr><td>状态“拒绝 / 不修复 / 重复”</td><td>④ → ⑤（客户拒绝）</td><td><code>rejected</code></td><td><code>external:rejected</code>，原因必填</td></tr>
       <tr><td>标记已修复但无单号（线下）</td><td>④ → ⑥</td><td><code>fixed</code>（note 写“无单号线下修复”）</td><td><code>external:fixed</code>，备注“无单号”</td></tr>
-      <tr><td>回归不通过后重新送</td><td>⑨ → ④（新批次）</td><td>新 link <code>round_no+1</code></td><td><code>external:resend</code></td></tr>
+      <tr><td>回归不通过后重新送</td><td>⑨ → ④（新批次）</td><td>旧 link → <code>superseded</code>；新 link <code>round_no+1</code></td><td><code>external:resend</code></td></tr>
     </tbody>
   </table>
   <p class="small muted">回填只影响“客户单号 / 客户结论”，<b>不会自动关闭缺陷</b>；关闭只由回归通过或 lead 手工关闭触发，避免“客户说修好了”直接跳过回归。</p>
@@ -1419,39 +1421,39 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
     <thead><tr><th style="width:150px">场景</th><th>怎么识别</th><th>出口（阶段）</th><th>页面操作</th></tr></thead>
     <tbody>
       <tr>
-        <td>客户拒绝 <span class="tag t-violet">默认口径，可改</span></td>
+        <td>客户拒绝 <span class="tag t-green">已确认</span></td>
         <td>回填状态选“拒绝”；客户回复“不是 bug / 不认”</td>
-        <td>④ → ⑤ 客户拒绝；lead 三选一：<b>作废</b>（⑩）、<b>转内部处理</b>（保持 ⑤ 并写处理说明）、<b>换客户/换单重送</b>（→③）</td>
-        <td>详情「回填」选拒绝 + 原因；批量用「标记客户拒绝」</td>
+        <td>④ → ⑤ 客户拒绝；<b>只能作废</b>（→⑩），没有转内部、没有换客户重送；下个版本要修就重开回 ① 重新审核</td>
+        <td>详情「回填」选拒绝 + 原因；批量用「标记客户拒绝」；随后「作废缺陷」填原因</td>
       </tr>
       <tr>
         <td>客户不修复（Won't Fix）</td>
         <td>回填状态选“不修复”；客户明确说“本版本不修”</td>
-        <td>④ → ⑤；默认<b>不自动关闭</b>，由 lead 决定作废或挂到下个版本（重开 → ③）</td>
+        <td>④ → ⑤；<b>只能作废</b>（原因“客户不修复”）；要等下个版本修，走重开回 ① 重新审核，不复用本条客户单</td>
         <td>「标记不修复」+ 说明；作废时「作废缺陷」填原因</td>
       </tr>
       <tr>
         <td>重复单（客户合并）</td>
-        <td>客户把两条并成一张单；第二条回填冲突</td>
-        <td>保留一张主单的 link；第二条 → ⑩ 作废（原因“重复缺陷”），note 写主单号与 BUG 编号</td>
+        <td>客户把两条并成一张单；第二条回填冲突（一对一 + 单号唯一）</td>
+        <td>保留主单所属 bug 的 link；第二条 → ⑩ 作废（原因“重复缺陷”），note 写主单号与 BUG 编号；<b>不允许两条 bug 共用一个单号</b></td>
         <td>第二条「作废」→ 原因选“重复”；时间线互相关联</td>
       </tr>
       <tr>
         <td>单号填错</td>
         <td>客户反馈“这个号不是你们的”；或回填后发现串行</td>
-        <td>不删记录：旧 link 标记 <code>superseded</code> → 重新回填正确单号；缺陷阶段保持不变，重新按新单状态推进</td>
+        <td>不删记录：旧 link 标记 <code>superseded</code> → 再写正确单号；缺陷阶段保持不变，重新按新单状态推进；全过程只有一条有效绑定</td>
         <td>详情「修正单号」→ 填新号 + 备注；批次里同步显示新号</td>
       </tr>
       <tr>
         <td>回归不通过，需要重送</td>
         <td>回归结论 fail（原因必填）</td>
-        <td>⑦/⑥ → ⑨；lead 新建下一轮批次 → ④（<code>round_no+1</code>，可关联原单号）</td>
+        <td>⑦/⑥ → ⑨；lead 新建下一轮批次 → ④；旧 link 置 <code>superseded</code>，新 link <code>round_no+1</code>，仍保持一条有效客户单</td>
         <td>⑨ 卡片上「送入新批次」；批次页显示“第 2 轮”</td>
       </tr>
       <tr>
         <td>客户把单关了但没修复</td>
         <td>客户状态显示 Closed/Resolved，但回归不通过</td>
-        <td>⑨ → ④ 重开客户单（同轮次新建 link 或联系客户 Reopen）；若客户拒绝再修 → ⑤ → ⑩</td>
+        <td>⑨ → ④：客户肯 Reopen 同一单号则复用原 link（不新增）；客户另开新单则旧 link 置 <code>superseded</code> 后写新号；若客户拒绝再修 → ⑤ → ⑩</td>
         <td>详情「客户关了但未修复」按钮：记录说明 + 重新送</td>
       </tr>
       <tr>
@@ -1488,7 +1490,7 @@ rejected  → 有客户 link 且 state='rejected' ? customer_rejected : review_r
       <tr><td>状态回写</td><td>阶段机与 <code>external_status</code> 已能表达 sent/fixed/rejected</td><td>客户状态映射表 + 冲突策略（人工优先 24h、API 只前进）</td></tr>
     </tbody>
   </table>
-  <p class="small muted">边界不变：不复制客户系统的评论、附件、开发流转；客户系统不可用不阻塞 PerfBox；一个缺陷多个客户单按 5.3 的“默认口径”处理。</p>
+  <p class="small muted">边界不变：不复制客户系统的评论、附件、开发流转；客户系统不可用不阻塞 PerfBox；<b>一个 bug 只绑定一条有效客户单</b>，多客户需求新建 bug（见 5.3）。</p>
 </section>
 
 <section id="s6">
@@ -1666,8 +1668,8 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td>B4</td><td>点「标记已送出」</td><td>5 条阶段变「客户修复中」；同一缺陷若已有未关闭批次，再次送出被 409 拦住</td></tr>
       <tr><td>B5</td><td>在缺陷详情回填 1 个客户单号</td><td>列表「客户/单号」显示单号；阶段「已送出」；时间线出现“回填单号”</td></tr>
       <tr><td>B6</td><td>批量粘贴 3 行（2 条正确、1 条编号不存在）</td><td>结果“成功 2 / 未找到 1”；成功行已写入；失败行不被静默丢弃</td></tr>
-      <tr><td>B7</td><td>把已用过的单号回填给第二条缺陷</td><td>拒绝写入并提示“单号已绑定 BUG-0001xx”；第一条数据不变</td></tr>
-      <tr><td>B8</td><td>标记 3 条「客户已修复」；再试一条不填单号</td><td>3 条变「待回归」；无单号时要求勾选“线下修复”并填说明，否则拒绝</td></tr>
+      <tr><td>B7</td><td>重复单号双向验证：① 已用过的单号回填给第二条缺陷；② 同一 bug 已有有效单号再填另一个号</td><td>两种情况都拒绝写入并说明冲突（①“单号已绑定 BUG-0001xx”，②“该缺陷已有客户单，请先作废/修正原单”）；不会出现第二条有效绑定</td></tr>
+      <tr><td>B8</td><td>标记 3 条「客户已修复」；1 条不填单号；1 条标记「客户拒绝」</td><td>3 条变「待回归」；无单号必须勾选“线下修复”并填说明；客户拒绝只能继续「作废」，页面没有转内部/换客户重送入口</td></tr>
     </tbody>
   </table>
 
@@ -1679,7 +1681,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td>C2</td><td>执行端开始执行这条回归</td><td>阶段变「回归中」；服务端回归列表/看板显示进行中；用例完成率不变</td></tr>
       <tr><td>C3</td><td>回写「通过」</td><td>缺陷变「已关闭」；时间线“回归通过”；回归任务不再显示「已取消」</td></tr>
       <tr><td>C4</td><td>回写「不通过」但不填原因；再填原因提交</td><td>第一次被拒；第二次成功，阶段「回归不通过」，原因在详情可见</td></tr>
-      <tr><td>C5</td><td>对「回归不通过」新建第 2 轮批次并送出</td><td>轮次显示第 2 轮、关联原单号；阶段回「客户修复中」；旧批次仍可查</td></tr>
+      <tr><td>C5</td><td>对「回归不通过」新建第 2 轮批次并送出</td><td>轮次显示第 2 轮、原单号记录变为 superseded；阶段回「客户修复中」；旧批次仍可查，且该 bug 始终只有一条有效客户单</td></tr>
       <tr><td>C6</td><td>lead 取消一条进行中的回归</td><td>任务列表显示「已取消」；缺陷回「待回归」；不产生回归结论事件</td></tr>
     </tbody>
   </table>
@@ -1735,7 +1737,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
     <tbody>
       <tr><td>stage 与 state 漂移</td><td>新老界面显示不一致</td><td>单写入口 + 启动时一致性巡检（不一致按 stage 重算 state，记日志）</td></tr>
       <tr><td>客户不配合回填单号</td><td>流程卡在“客户修复中”</td><td>允许“无单号标记已修复”；超期标红；不阻断回归</td></tr>
-      <tr><td>一个缺陷对应多张客户单</td><td>状态互相覆盖</td><td>links 一对多；阶段取最靠后；列表只显示主单号，详情列全部</td></tr>
+      <tr><td>同一 bug 重复绑定客户单</td><td>单号/状态两个来源</td><td>一对一唯一索引；改号/重送先置 <code>superseded</code> 再写新记录，历史保留可查</td></tr>
       <tr><td>客户导入格式与 12 列不一致</td><td>回填匹配不上</td><td>匹配只认 PerfBox 编号列（可人工搬列）；批量回填先“解析预览”再确认；失败行逐条列出不静默丢</td></tr>
       <tr><td>历史数据没有审核记录</td><td>指标失真</td><td>cutoff 时间 + 页面标注；不补假记录</td></tr>
       <tr><td>改动碰坏现有回归下发</td><td>执行端收不到任务</td><td>回归接口只加字段；老版本按 <code>client_version</code> 过滤的逻辑不动</td></tr>
@@ -1753,8 +1755,8 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
     <tbody>
       <tr><td>1</td><td>客户系统有没有 API</td><td><b>暂不确定，本期只做手动闭环</b></td><td>V2 只留数据与路由扩展位，不排期、不写调用代码</td></tr>
       <tr><td>2</td><td>导出模板</td><td><b>固定 12 列</b> <span class="tag t-violet">默认口径，可改</span></td><td>客户有自己模板时由 lead 手工搬列；PerfBox 不加映射配置</td></tr>
-      <tr><td>3</td><td>一个 bug 对应多个客户单</td><td><b>允许</b> <span class="tag t-violet">默认口径，可改</span></td><td>links 一对多，列表显示主单号，阶段取最靠后</td></tr>
-      <tr><td>4</td><td>客户拒绝 / 不修复</td><td><b>作废 / 转内部 / 换客户重送</b> 三选一 <span class="tag t-violet">默认口径，可改</span></td><td>进 ⑤ 客户拒绝，不自动关闭；由 lead 决定出口</td></tr>
+      <tr><td>3</td><td>一个 bug 对应几个客户单</td><td><b>只能一个</b>（一对一约束）<span class="tag t-green">已确认</span></td><td>多客户需求新建 bug；重送/改号走 superseded，历史可查</td></tr>
+      <tr><td>4</td><td>客户拒绝 / 不修复</td><td><b>统一作废</b>，无其他出口 <span class="tag t-green">已确认</span></td><td>进 ⑤ 后只能作废（⑩）；下版本要修则重开回 ①</td></tr>
     </tbody>
   </table>
 
@@ -1818,6 +1820,7 @@ delete_bugs         = admin        # 从 lead 手里收回删除权</code></pre>
       <tr><td class="mono">bug_already_submitted</td><td>409</td><td>同一缺陷已有未关闭批次</td></tr>
       <tr><td class="mono">issue_no_required</td><td>400</td><td>标记客户已修复但既无单号也未勾选“无单号”</td></tr>
       <tr><td class="mono">issue_no_conflict</td><td>409</td><td>单号已绑到另一条缺陷</td></tr>
+      <tr><td class="mono">bug_link_exists</td><td>409</td><td>该缺陷已有有效客户单，又试图绑定第二个单号（一对一约束）</td></tr>
       <tr><td class="mono">issue_no_invalid</td><td>400</td><td>单号超长（&gt;64）、含换行或明显异常</td></tr>
       <tr><td class="mono">customer_not_found / customer_required</td><td>404 / 400</td><td>客户不存在 / 未选客户</td></tr>
       <tr><td class="mono">customer_api_disabled</td><td>400</td><td><b>V2 预留</b>：该客户未配置 API 却点了推送</td></tr>
