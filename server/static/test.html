@@ -258,8 +258,8 @@
     border-radius: 5px; padding: 1px 6px; display: inline-block; line-height: 1.5; }
   /* 执行端填写的备注（runs.note）：结果页与历史弹层直接显示 */
   .note-text { margin-top: 4px; max-width: 240px; font-size: 11px; line-height: 1.5;
-    color: #6B7280; white-space: pre-wrap; word-break: break-word;
-    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+    color: #475569; white-space: pre-wrap; word-break: break-word;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
     overflow: hidden; }
   /* 首页：车间地图 */
   .tab-link { text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
@@ -813,7 +813,7 @@
     <div class="panel">
       <div class="panel-head"><h2>执行结果</h2><span class="hint">视频按 15 分钟切片，点“播放”查看首段</span></div>
       <div class="err-table-wrap">
-        <table class="err-table">
+        <table class="err-table w1240">
           <thead><tr>
             <th>开始时间<button class="th-filter" data-col="date" title="按日期筛选">▾</button></th>
             <th>用例<button class="th-filter" data-col="q" title="按用例筛选">▾</button></th>
@@ -983,7 +983,7 @@
           <button class="btn" data-bug-bulk="clear">清空</button>
         </div>
         <div class="err-table-wrap">
-          <table class="err-table" id="bug-table">
+          <table class="err-table w1100" id="bug-table">
             <thead>
               <tr><th style="width:28px"><input type="checkbox" id="bug-check-page" title="全选本页"></th>
                 <th>编号</th><th>标题</th><th>严重级</th><th>客户 / 单号</th><th>阶段</th>
@@ -1033,7 +1033,7 @@
         <div class="panel-head"><h2>送客户批次</h2>
           <span class="hint">一个批次对应客户系统的一次导入（V1 手动），不要重复导出同一条缺陷</span></div>
         <div class="err-table-wrap">
-          <table class="err-table">
+          <table class="err-table w980">
             <thead><tr><th>批次号</th><th>客户</th><th>版本</th><th>条数</th><th>已回填</th>
               <th>状态</th><th>导出人</th><th>导出时间</th><th>操作</th></tr></thead>
             <tbody id="batch-rows"></tbody>
@@ -1104,7 +1104,7 @@
       <div class="panel-head"><h2>回归任务</h2>
         <span class="hint">同一缺陷同一时刻只有一条进行中的回归；改派会把旧任务置为已取消</span></div>
       <div class="err-table-wrap">
-        <table class="err-table">
+        <table class="err-table w980">
           <thead><tr><th>缺陷</th><th>标题</th><th>严重级</th><th>缺陷阶段</th>
             <th>回归状态</th><th>轮次</th><th>负责人</th><th>版本</th>
             <th>截止</th><th>操作</th></tr></thead>

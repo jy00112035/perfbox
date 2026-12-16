@@ -331,6 +331,8 @@ body.video-sync .grid canvas { cursor: crosshair; }
   white-space: nowrap; }
 .err-table td { padding: 8px 10px; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
 .err-table td:last-child, .err-table th:last-child { white-space: nowrap; }
+/* 结果页操作列的换行 div 拉平到一行（只影响无 class 的包裹层，不动 row-actions） */
+.err-table td:last-child > div:not([class]) { display: inline; margin-left: 10px; }
 .err-table td.mono, .err-table .num { white-space: nowrap; }
 .err-table tbody tr:nth-child(even) { background: #fcfdff; }
 .err-row:hover { background: #f8fafc; }
@@ -455,6 +457,14 @@ body.video-sync .grid canvas { cursor: crosshair; }
 #sheet-bugs.active {
   display: flex; flex-direction: column;
   height: calc(100svh - 52px); min-height: 420px;
+}
+/* 回归看板：有数据时按内容高度，没数据时不要撑满半屏 */
+#sheet-regressions.active > #reg-board-panel { flex: 0 1 auto; }
+#sheet-regressions.active > #reg-list-panel { flex: 1; min-height: 0; }
+.board-cols:empty::after {
+  content: "暂无回归任务：待回归的缺陷分配负责人后会出现在这里";
+  display: block; grid-column: 1 / -1; padding: 26px 12px; text-align: center;
+  color: var(--ink-4); font-size: 12.5px; background: #fbfcfe; border-radius: var(--r-sm);
 }
 #sheet-results.active > .panel,
 #sheet-regressions.active > .panel,
