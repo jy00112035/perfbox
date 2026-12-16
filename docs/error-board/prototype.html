@@ -138,6 +138,10 @@
   .tagchip { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #0f766e; }
   .unbound { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px;
     background: #f1f5f9; color: #64748b; border: 1px dashed #cbd5e1; }
+  .srcchip { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px; }
+  .srcchip.app { background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; }
+  .srcchip.sys { background: #f1f5f9; color: #64748b; border: 1px dashed #cbd5e1; }
+  .coverage-row td { background: #fafbfc; color: #94a3b8; }
   .detail-row td { background: #f8fafc; }
   .detail { padding: 6px 2px 10px; }
   .detail h4 { margin: 6px 0 6px; font-size: 12px; color: #475569; }
@@ -232,6 +236,9 @@
         </label>
         <button class="btn primary" id="stat-query">统计</button>
         <span class="err-meta" id="stat-meta">—</span>
+        <span class="err-meta" id="data-window" style="flex-basis:100%;color:#92400e">
+          数据窗口：最近 30 天（服务端 --keep-days 30），更早的报错已清理
+        </span>
       </section>
 
       <!-- 新增：统计报表页内子 Tab -->
@@ -279,6 +286,20 @@
                 <option value="line">普通错误（单行）</option>
               </select>
             </label>
+            <label class="field"><span>级别</span>
+              <select id="f-level">
+                <option value="ef" selected>E 及以上（默认）</option>
+                <option value="w">仅 W</option>
+                <option value="all">全部级别</option>
+              </select>
+            </label>
+            <label class="field"><span>来源</span>
+              <select id="f-origin">
+                <option value="app" selected>仅应用（默认）</option>
+                <option value="all">全部来源</option>
+                <option value="sys">仅系统</option>
+              </select>
+            </label>
             <label class="field wide"><span>关键字</span><input id="f-q" type="text" placeholder="TAG 或消息内容"></label>
             <div class="spacer"></div>
             <button class="btn" id="btn-reset">重置</button>
@@ -286,6 +307,7 @@
             <button class="btn primary" id="btn-query">查询</button>
           </div>
           <div class="hint">报错看板按「工位 + 包名」统计，项目 / 版本不参与筛选（切到本 Tab 时已隐藏，切回汇总恢复）。</div>
+          <div class="hint"><b>默认口径：E 级及以上 + 仅应用日志 + 最近 30 天</b>；W 级与系统日志需在上方「级别 / 来源」里显式切换，默认不计入报错总数。</div>
         </article>
 
         <div id="banners"></div>
@@ -344,33 +366,45 @@
               <table>
                 <tr><th style="width:190px">项</th><th>说明</th></tr>
                 <tr><td>入口</td><td>侧边栏「统计报表」→ 页内子 Tab「报错看板」。侧边导航不新增条目。</td></tr>
-                <tr><td>默认</td><td>打开统计报表落在「汇总」（行为与现在一致）；切到「报错看板」才发聚合请求。</td></tr>
-                <tr><td>URL</td><td><code>#stats</code> = 汇总；<code>#stats-errors</code> = 报错看板；可带参数 <code>?station=&amp;pkg=&amp;from=&amp;to=&amp;kind=</code>。</td></tr>
+                <tr><td>默认</td><td>打开统计报表落在「汇总」（行为与现在一致）；切到「报错看板」才发聚合请求。原型为方便评审默认打开本 Tab。</td></tr>
+                <tr><td>URL</td><td><code>#stats</code> = 汇总；<code>#stats-errors</code> = 报错看板；可带参数 <code>?station=&amp;pkg=&amp;from=&amp;to=&amp;kind=&amp;level=&amp;origin=</code>。</td></tr>
                 <tr><td>共用控件</td><td>时间共用上方「开始日期 / 结束日期」；快捷按钮回写这对输入框。项目/版本对本 Tab 无效，已隐藏。</td></tr>
                 <tr><td>原有独立页方案</td><td>已取消 <code>/errors.html</code>、独立导航项与静态文件注册；改为在 <code>test.html</code> + <code>test.js</code> 内扩展。</td></tr>
+              </table>
+              <p><strong>六项已定口径（本原型按此实现）：</strong></p>
+              <table>
+                <tr><th style="width:190px">项</th><th>说明</th></tr>
+                <tr><td>位置</td><td>统计报表页内子 Tab，不单独开页、不新增导航项。</td></tr>
+                <tr><td>可见范围</td><td>全车间可见；测试员也能看全部，接口不按执行人过滤（只校验 <code>view_board</code>）。</td></tr>
+                <tr><td>级别</td><td>默认 <b>E 级及以上</b>（<code>level IN ('E','F')</code>）；<b>W 单独可筛，不计入报错总数</b>。</td></tr>
+                <tr><td>来源</td><td><b>系统噪声默认隐藏</b>；<code>errors.origin</code> 为 <code>app/sys</code>，入库时判定、老数据回填；可切「全部来源 / 仅系统」。</td></tr>
+                <tr><td>未采集</td><td>有会话但没开 logcat 采集的工位显示<b>「未采集」</b>，不显示 0（依据 <code>sessions.err_capture</code>）。</td></tr>
+                <tr><td>数据窗口</td><td><b>最近 30 天</b>（<code>--keep-days 30</code>），日期不能选更早，页头有窗口提示。</td></tr>
               </table>
               <p><strong>真实口径（照现有代码实现，开发可直接落地）：</strong></p>
               <table>
                 <tr><th style="width:190px">项</th><th>说明</th></tr>
                 <tr><td>数据来源</td><td><code>errors</code> 表（<code>server/storage.py:90-102</code>），一行 = 一个指纹在一个上报批次里的累计条数。</td></tr>
-                <tr><td>报错总数</td><td><code>SUM(count)</code>，剔除栈帧行，与监控台 <code>errTotal()</code> 同口径。</td></tr>
+                <tr><td>报错总数</td><td><code>SUM(count)</code>，默认 <code>level IN ('E','F')</code> 且 <code>origin='app'</code>，剔除栈帧行。</td></tr>
                 <tr><td>崩溃 / ANR</td><td>用指纹前缀判定：<code>crash:</code> / <code>anr:</code> / <code>exc:</code> / <code>line:</code>（<code>agent/logprobe.py</code> 生成），不需要新字段。</td></tr>
+                <tr><td>origin 判定</td><td>崩溃行看 <code>Process:</code> 与包名是否一致；ANR 行看 <code>ANR in &lt;包名&gt;</code>；其余按 TAG 白名单（ActivityManager / am_anr / lowmemorykiller / tombstoned / DEBUG / libc / AndroidRuntime → 系统）。空串按应用算。</td></tr>
                 <tr><td>工位归属</td><td>优先 <code>errors.session_id → sessions.case_run_id → runs.station_id</code>；没有 run 时兜底 <code>errors.device → stations.device</code>；都兜不到显示「未关联工位」。</td></tr>
                 <tr><td>包名归属</td><td>现状只有会话级 <code>sessions.pkg</code>，且会被中途换包改写；本看板要求给 <code>errors</code> 补 <code>pkg</code> 字段（见 plan.md 第 3.1 节）。</td></tr>
+                <tr><td>未采集判定</td><td>时间窗内该工位有会话，但 <code>err_capture=1</code> 的会话数为 0 → 未采集；部分开启 → 正常出数并提示可能偏少。</td></tr>
                 <tr><td>时间落桶</td><td>跨度 &gt; 2 天按自然日，≤ 2 天按小时，用 <code>errors.ts</code>（采集端时钟）。</td></tr>
                 <tr><td>与汇总的关系</td><td>两套口径互不校验：汇总按执行/用例算通过率，看板按报错条数算，数字不对齐是正常的。</td></tr>
               </table>
               <p><strong>占位部分（仅原型）：</strong></p>
               <table>
                 <tr><th style="width:190px">项</th><th>说明</th></tr>
-                <tr><td>全部报错数据</td><td>脚本生成：6 个工位（含 1 个「未关联」）、4 个包名、近 7 天；不代表生产分布。</td></tr>
+                <tr><td>全部报错数据</td><td>脚本生成：6 个工位（含 1 个「未关联」）、4 个包名、近 7 天；<b>工位 05 被设为未开采集</b>，用来演示「未采集」。</td></tr>
                 <tr><td>「汇总」pane</td><td>10 张卡的静态占位数字，只为说明「现有内容不动」。</td></tr>
                 <tr><td>工位名 / 包名 / 消息</td><td>示例值，非真实项目。</td></tr>
                 <tr><td>查询按钮</td><td>只做前端重算，不请求后端；导出 CSV 只弹提示。</td></tr>
                 <tr><td>会话跳转</td><td>只弹提示，真实实现为 <code>/?session=&lt;sid&gt;#session=&lt;sid&gt;</code> 深链。</td></tr>
                 <tr><td>URL 同步</td><td>子 Tab 切换会尝试用 <code>history.replaceState</code> 改 hash；<code>file://</code> 下浏览器可能拒绝，真实部署在 <code>http://</code> 下正常。</td></tr>
               </table>
-              <p><strong>已知差异（MVP 不做，需产品拍板）：</strong>系统噪声（ActivityManager / lowmemorykiller / Choreographer）目前只在浏览器里做「应用/系统」启发式判断，没有落库，所以本看板<strong>无法过滤系统来源</strong>，这些行会出现在排名里。</p>
+              <p><strong>还要开发确认的点：</strong>① <code>origin</code> 判定放服务端（不用发采集端，先上线）还是采集端（按 pid 更准）；② <code>sessions.err_capture</code> 以「设备是否在 <code>--run-logcat-devices</code>」为准是否够用；③ 回填脚本排期与是否需要 <code>VACUUM</code>；④ 监控台报错 Tab 是否同迭代加上「不含 W / 不含系统」标注。</p>
             </div>
           </details>
         </article>
@@ -442,6 +476,23 @@
       msg: "Skipped 132 frames! The application may be doing too much work on its main thread.", stack: false }
   ];
 
+  // origin 判定：规则与服务端一致（崩溃按 Process、ANR 按 "ANR in <包名>"、其余按 TAG 白名单）
+  var SYS_TAGS = {
+    ActivityManager: 1, am_anr: 1, lowmemorykiller: 1,
+    tombstoned: 1, DEBUG: 1, libc: 1, AndroidRuntime: 1
+  };
+  function originOf(f, pkg) {
+    if (/FATAL EXCEPTION|Fatal signal/i.test(f.msg)) {
+      var m = /Process:\s*([A-Za-z0-9_.]+)/.exec(f.msg);
+      return (m && pkg && m[1] !== pkg) ? "sys" : "app";
+    }
+    var a = /ANR in ([A-Za-z0-9_.]+)/.exec(f.msg);
+    if (a) return a[1] === pkg ? "app" : "sys";
+    return SYS_TAGS[f.tag] ? "sys" : "app";
+  }
+  // 工位 05 没开 logcat 报错采集：只有会话，没有报错行（用来演示「未采集」）
+  var STATION_CAPTURE = { 1: true, 2: true, 3: true, 4: true, 5: false };
+
   var DAY = 86400000;
   var today = new Date(); today.setHours(0, 0, 0, 0);
   function dayDate(offset) { return new Date(today.getTime() - offset * DAY); }
@@ -471,6 +522,7 @@
           t1: start + dur
         };
         sessions.push(sess);
+        if (STATION_CAPTURE[stId] === false) continue;   // 未开采集：不产生报错行
 
         var fpCount = ri(1, 5);
         var used = {};
@@ -490,6 +542,7 @@
             fp: f.fp,
             kind: f.kind,
             level: f.level,
+            origin: originOf(f, pkg),
             tag: f.tag,
             msg: f.msg,
             stack: f.stack,
@@ -539,6 +592,8 @@
     station: "all",
     pkg: "all",
     kind: "all",
+    level: "ef",
+    origin: "app",
     q: "",
     view: "fp",
     pane: "errors",
@@ -565,6 +620,9 @@
       if (state.pkg === "__unknown") { if (e.pkg) return false; }
       else if (state.pkg !== "all" && e.pkg !== state.pkg) return false;
       if (state.kind !== "all" && e.kind !== state.kind) return false;
+      if (state.level === "ef" && e.level !== "E" && e.level !== "F") return false;
+      if (state.level === "w" && e.level !== "W") return false;
+      if (state.origin !== "all" && e.origin !== state.origin) return false;
       if (q && (e.msg + " " + e.tag).toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
@@ -590,6 +648,34 @@
     };
   }
 
+  function sessionsInRange() {
+    var r = rangeBounds();
+    if (!r) return [];
+    return sessions.filter(function (s) {
+      if (s.t0 < r.start || s.t0 >= r.end) return false;
+      if (state.station !== "all" && String(s.station_id) !== state.station) return false;
+      return true;
+    });
+  }
+
+  // 采集覆盖：有会话但 captured=0 → not_captured；部分 → partial
+  function coverageRows() {
+    var map = {};
+    sessionsInRange().forEach(function (s) {
+      var k = s.station_id;
+      var o = map[k] || (map[k] = { station_id: k, sessions: 0, captured: 0, last: 0 });
+      o.sessions++;
+      if (STATION_CAPTURE[k] !== false) o.captured++;
+      if (s.t1 > o.last) o.last = s.t1;
+    });
+    return Object.keys(map).map(function (k) {
+      var o = map[k];
+      o.state = o.captured === 0 ? "not_captured" : (o.captured < o.sessions ? "partial" : "captured");
+      o.name = STATION_NAME[k] || ("工位 " + k);
+      return o;
+    }).sort(function (a, b) { return a.station_id - b.station_id; });
+  }
+
   function groupBy(rows, keyFn) {
     var map = {};
     rows.forEach(function (e) {
@@ -597,7 +683,8 @@
       var g = map[key];
       if (!g) {
         g = map[key] = {
-          key: key, fp: e.fp, kind: e.kind, level: e.level, tag: e.tag, msg: e.msg,
+          key: key, fp: e.fp, kind: e.kind, level: e.level, origin: e.origin,
+          tag: e.tag, msg: e.msg,
           station_id: e.station_id, pkg: e.pkg,
           count: 0, sessions: {}, stations: {}, first: e.ts, last: e.ts, evidence: 0
         };
@@ -662,7 +749,9 @@
   function renderKpis(rows, sum) {
     var avg = sum.sessions ? (sum.total / sum.sessions) : 0;
     var cards = [
-      { label: "报错总数", value: fmtNum(sum.total), sub: "条 · 已剔除栈帧", tone: "" },
+      { label: state.level === "w" ? "W 级日志" : "报错总数",
+        value: fmtNum(sum.total),
+        sub: state.level === "w" ? "条 · 不计入默认报错总数" : "条 · E 及以上 · 不含 W", tone: "" },
       { label: "崩溃", value: fmtNum(sum.crash), sub: "FATAL / SIGSEGV", tone: "bad" },
       { label: "ANR", value: fmtNum(sum.anr), sub: "无响应", tone: "warn" },
       { label: "涉及会话", value: fmtNum(sum.sessions), sub: sum.sessions ? "平均 " + avg.toFixed(1) + " 条/会话" : "—", tone: "" },
@@ -677,12 +766,29 @@
   function renderBanners(rows, sum) {
     var box = document.getElementById("banners");
     var html = "";
+    if (state.level === "w") {
+      html += '<div class="notice warn">当前只看 <b>W 级</b>日志：W 不计入默认报错总数，只用于看告警/降级类噪声。</div>';
+    }
+    if (state.origin === "sys") {
+      html += '<div class="notice warn">当前只看 <b>系统日志</b>（origin=sys）：这些行不计入默认报错口径，仅用于排查系统侧干扰。</div>';
+    }
     if (state.station === "0") {
       html += '<div class="notice">当前只看「未关联工位」：这些会话没有绑定测试执行（手动开会话或 Agent 自起），' +
               '设备也不在工位配置里，因此无法归到具体工位。数据没有被隐藏。</div>';
     }
     if (state.pkg === "__unknown") {
       html += '<div class="notice">当前只看「未知包名」：这些老数据的 <code>errors.pkg</code> 是空的，回填也查不到会话包名。</div>';
+    }
+    var cov = coverageRows();
+    var un = cov.filter(function (c) { return c.state === "not_captured" && c.station_id !== 0; });
+    if (un.length) {
+      html += '<div class="notice warn">' + un.map(function (c) { return esc(c.name); }).join("、") +
+        ' 在所选时间内有执行，但<b>没有开启 logcat 报错采集</b>，已标注「未采集」，不计为 0 条报错。</div>';
+    }
+    var part = cov.filter(function (c) { return c.state === "partial"; });
+    if (part.length) {
+      html += '<div class="notice">' + part.map(function (c) { return esc(c.name); }).join("、") +
+        ' 只有部分会话开启了报错采集，统计结果可能偏少。</div>';
     }
     if (sum.unmatchedSessions && state.station !== "0") {
       html += '<div class="notice warn">本次结果里有 ' + sum.unmatchedSessions +
@@ -934,7 +1040,7 @@
       var groups = groupBy(rows, function (e) { return e.fp; });
       meta.textContent = groups.length + " 个指纹 · " + fmtNum(summarize(rows).total) + " 条";
       var html = ['<table class="grid"><thead><tr><th style="width:64px">类型</th>' +
-        '<th style="width:42px">级别</th><th style="width:120px">TAG</th><th>消息</th>' +
+        '<th style="width:42px">级别</th><th style="width:52px">来源</th><th style="width:120px">TAG</th><th>消息</th>' +
         '<th class="num" style="width:64px">次数</th><th class="num" style="width:72px">涉及会话</th>' +
         '<th class="num" style="width:72px">涉及工位</th><th class="num" style="width:92px">最近</th>' +
         '<th style="width:44px">证据</th></tr></thead><tbody>'];
@@ -943,6 +1049,8 @@
         html.push('<tr class="row' + (open ? " open" : "") + '" data-view="fp" data-key="' + esc(g.key) + '">' +
           '<td><span class="kind ' + g.kind + '">' + kindLabel(g.kind) + "</span></td>" +
           '<td><span class="lvl' + (g.level === "W" ? " w" : "") + '">' + esc(g.level) + "</span></td>" +
+          '<td><span class="srcchip ' + (g.origin === "sys" ? "sys" : "app") + '">' +
+          (g.origin === "sys" ? "系统" : "应用") + "</span></td>" +
           '<td><span class="tagchip">' + esc(g.tag || "—") + "</span></td>" +
           '<td class="msg" title="' + esc(g.msg) + '">' + esc(g.msg) + "</td>" +
           '<td class="num">' + fmtNum(g.count) + "</td>" +
@@ -951,14 +1059,18 @@
           '<td class="num dim">' + fmtTime(g.last) + "</td>" +
           '<td class="dim">' + (g.evidence ? "有" : "—") + "</td></tr>");
         if (open) {
-          html.push('<tr class="detail-row"><td colspan="9">' + fpDetailHtml(g, rows) + "</td></tr>");
+          html.push('<tr class="detail-row"><td colspan="10">' + fpDetailHtml(g, rows) + "</td></tr>");
         }
       });
       html.push("</tbody></table>");
       wrap.innerHTML = html.join("");
     } else {
       var sgroups = groupBy(rows, function (e) { return e.station_id + "|" + e.pkg; });
-      meta.textContent = sgroups.length + " 个工位/包名组合 · " + fmtNum(summarize(rows).total) + " 条";
+      var covUn = coverageRows().filter(function (c) {
+        return c.state === "not_captured" && c.station_id !== 0;
+      });
+      meta.textContent = sgroups.length + " 个工位/包名组合 · " + fmtNum(summarize(rows).total) + " 条" +
+        (covUn.length ? " · " + covUn.length + " 台未采集" : "");
       var h2 = ['<table class="grid"><thead><tr><th style="width:170px">工位</th><th>包名</th>' +
         '<th class="num" style="width:70px">报错数</th><th class="num" style="width:64px">崩溃</th>' +
         '<th class="num" style="width:64px">ANR</th><th class="num" style="width:64px">会话</th>' +
@@ -989,6 +1101,17 @@
           h2.push('<tr class="detail-row"><td colspan="9">' + spDetailHtml(g, rows) + "</td></tr>");
         }
       });
+      // 有执行但没有报错采集的工位：单列一行「未采集」，不显示 0
+      covUn.forEach(function (c) {
+        h2.push('<tr class="coverage-row"><td>' + esc(c.name) + "</td>" +
+          '<td class="dim">—</td>' +
+          '<td class="num" style="color:#92400e;font-weight:600">未采集</td>' +
+          '<td class="num dim">—</td><td class="num dim">—</td>' +
+          '<td class="num">' + c.sessions + "</td>" +
+          '<td class="num dim">—</td>' +
+          '<td class="dim">未开启 logcat 报错采集，无法统计</td>' +
+          '<td class="num dim">' + fmtTime(c.last) + "</td></tr>");
+      });
       h2.push("</tbody></table>");
       wrap.innerHTML = h2.join("");
     }
@@ -1007,7 +1130,8 @@
       "<p>" + esc(state.from) + " ~ " + esc(state.to) + " 没有任何报错数据。常见原因：</p>" +
       "<ul><li>工位没开 logcat 报错采集（启动参数 <code>--run-logcat-devices</code> 未包含该设备）</li>" +
       "<li>这段时间没有任何工位在执行，或执行端 / Agent 离线</li>" +
-      "<li>数据超过保留期已被清理（服务端 <code>--keep-days</code>）</li></ul>" +
+      "<li>所选日期超出数据窗口（服务端 <code>--keep-days 30</code>，只能看最近 30 天）</li>" +
+      "<li>当前是默认口径（E 及以上 + 仅应用），可切到「全部级别 / 全部来源」再确认</li></ul>" +
       '<div><button class="btn primary" id="widen">放宽到近 7 天</button> ' +
       '<button class="btn" id="empty-reset2">重置筛选</button></div></div>';
     var w = document.getElementById("widen");
@@ -1019,16 +1143,49 @@
     if (r2) r2.addEventListener("click", resetFilters);
   }
 
+  // 选中了一块"有执行但没开采集"的工位：不能说 0 条报错，要说未采集
+  function renderUncapturedPage(c) {
+    document.getElementById("kpis").innerHTML = "";
+    document.getElementById("top-fp").innerHTML = "";
+    document.getElementById("top-pkg").innerHTML = "";
+    document.getElementById("top-station").innerHTML = "";
+    document.getElementById("trend").innerHTML = "";
+    document.getElementById("trend-hint").textContent = "";
+    document.getElementById("list-meta").textContent = "未采集";
+    document.getElementById("list-wrap").innerHTML =
+      '<div class="empty"><h4>' + esc(c.name) + " 未开启 logcat 报错采集</h4>" +
+      "<p>该工位在 " + esc(state.from) + " ~ " + esc(state.to) + " 有 " + c.sessions +
+      " 次执行，但采集端没有开启报错采集，因此<b>不是 0 条报错，而是没有数据</b>。</p>" +
+      "<ul><li>在采集端启动参数 <code>--run-logcat-devices</code> 里加上该设备（<code>" +
+      esc((STATIONS.filter(function (s) { return s.id === c.station_id; })[0] || {}).device || "") + "</code>）</li>" +
+      "<li>重启采集端后新开的会话才会生效，历史会话不会补采</li>" +
+      "<li>在「统计报表 · 报错看板」里切到「按工位 × 包名」可以看到所有未采集工位</li></ul>" +
+      '<div><button class="btn" id="uncap-clear">查看其他工位</button></div></div>';
+    var b = document.getElementById("uncap-clear");
+    if (b) b.addEventListener("click", function () {
+      state.station = "all";
+      document.getElementById("f-station").value = "all";
+      apply();
+      syncHash();
+    });
+  }
+
   // ---------- 交互 ----------------------------------------------------------
   function apply() {
     var rows = filtered();
     var sum = summarize(rows);
+    renderBanners(rows, sum);
     if (!rows.length) {
-      renderBanners(rows, sum);
-      renderEmptyPage();
+      var cov = coverageRows().filter(function (c) {
+        return String(c.station_id) === String(state.station);
+      });
+      if (state.station !== "all" && cov.length && cov[0].state === "not_captured") {
+        renderUncapturedPage(cov[0]);
+      } else {
+        renderEmptyPage();
+      }
       return;
     }
-    renderBanners(rows, sum);
     renderKpis(rows, sum);
     renderTrend(rows);
     renderTops(rows);
@@ -1066,11 +1223,15 @@
     state.station = "all";
     state.pkg = "all";
     state.kind = "all";
+    state.level = "ef";
+    state.origin = "app";
     state.q = "";
     state.expanded = {};
     document.getElementById("f-station").value = "all";
     document.getElementById("f-pkg").value = "all";
     document.getElementById("f-kind").value = "all";
+    document.getElementById("f-level").value = "ef";
+    document.getElementById("f-origin").value = "app";
     document.getElementById("f-q").value = "";
     setQuick(0);
     apply();
@@ -1083,6 +1244,8 @@
       if (state.station !== "all") qs.push("station=" + encodeURIComponent(state.station));
       if (state.pkg !== "all") qs.push("pkg=" + encodeURIComponent(state.pkg));
       if (state.kind !== "all") qs.push("kind=" + encodeURIComponent(state.kind));
+      if (state.level !== "ef") qs.push("level=" + encodeURIComponent(state.level));
+      if (state.origin !== "app") qs.push("origin=" + encodeURIComponent(state.origin));
       qs.push("from=" + encodeURIComponent(state.from));
       qs.push("to=" + encodeURIComponent(state.to));
       hash += "?" + qs.join("&");
@@ -1170,6 +1333,12 @@
     });
     document.getElementById("f-kind").addEventListener("change", function () {
       state.kind = this.value; state.expanded = {}; apply(); syncHash();
+    });
+    document.getElementById("f-level").addEventListener("change", function () {
+      state.level = this.value; state.expanded = {}; apply(); syncHash();
+    });
+    document.getElementById("f-origin").addEventListener("change", function () {
+      state.origin = this.value; state.expanded = {}; apply(); syncHash();
     });
     document.getElementById("f-q").addEventListener("keydown", function (ev) {
       if (ev.key === "Enter") { state.q = this.value; state.expanded = {}; apply(); }
@@ -1265,11 +1434,21 @@
   renderStatCards();
   setQuick(0);
 
-  // 深链：#stats-errors?station=&pkg=&from=&to=&kind=
+  // 数据窗口：--keep-days 30 → 只能选最近 30 天
+  var MIN_DATE = ymd(dayDate(29));
+  var di0 = dateInputs();
+  di0.from.min = MIN_DATE;
+  di0.to.min = MIN_DATE;
+  document.getElementById("data-window").textContent =
+    "数据窗口：最近 30 天（服务端 --keep-days 30），可查 " + MIN_DATE + " ~ " + ymd(today) +
+    "，更早的报错已清理";
+
+  // 深链：#stats-errors?station=&pkg=&from=&to=&kind=&level=&origin=
   var route = parseHash();
   if (route.qs) {
     if (route.qs.get("from")) state.from = route.qs.get("from");
     if (route.qs.get("to")) state.to = route.qs.get("to");
+    if (state.from < MIN_DATE) state.from = MIN_DATE;   // 超出窗口夹回起点
     var di = dateInputs();
     di.from.value = state.from;
     di.to.value = state.to;
@@ -1288,6 +1467,16 @@
     if (kindParam && ["crash", "anr", "exc", "line"].indexOf(kindParam) >= 0) {
       state.kind = kindParam;
       document.getElementById("f-kind").value = kindParam;
+    }
+    var lvParam = route.qs.get("level");
+    if (lvParam && ["ef", "w", "all"].indexOf(lvParam) >= 0) {
+      state.level = lvParam;
+      document.getElementById("f-level").value = lvParam;
+    }
+    var ogParam = route.qs.get("origin");
+    if (ogParam && ["app", "sys", "all"].indexOf(ogParam) >= 0) {
+      state.origin = ogParam;
+      document.getElementById("f-origin").value = ogParam;
     }
   }
 
