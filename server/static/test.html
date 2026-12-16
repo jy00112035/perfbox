@@ -165,10 +165,11 @@
   .board-head { display: flex; align-items: center; justify-content: space-between;
     margin-bottom: 10px; }
   .board-head h2 { font-size: 13px; margin: 0; color: #334155; }
+  .board .kpi { background: #f8fafc; border-color: var(--line-soft); }
   .board .kpi.warn strong, .board .kpi.warn small { color: #d97706; }
   .board-people { margin-top: 12px; border-top: 1px solid #eef2f7; padding-top: 10px;
     display: flex; flex-direction: column; gap: 6px; }
-  .bp-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 140px 44px;
+  .bp-row { display: grid; grid-template-columns: 120px minmax(0, 1fr) 190px 48px;
     align-items: center; gap: 10px; font-size: 12px; }
   .bp-name { font-weight: 600; color: #334155; overflow: hidden;
     text-overflow: ellipsis; white-space: nowrap; }
@@ -213,8 +214,11 @@
     margin-top: 8px; font-size: 12px; color: #64748b; }
   .pager select { height: 30px; padding: 0 6px; border: 1px solid #d8e0ea; border-radius: 6px;
     font-size: 12px; color: #334155; background: #fff; }
+  /* 分配动作条：滚动时贴住视口底部，长表格里也能直接分配 */
   .assign-target { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px;
-    margin-top: 12px; padding-top: 12px; border-top: 1px dashed #e2e8f0; }
+    margin-top: 12px; padding: 12px 0 2px; border-top: 1px dashed #e2e8f0;
+    position: sticky; bottom: 0; background: #fff; z-index: 5;
+    box-shadow: 0 -8px 16px rgba(15,23,42,.06); }
   .assign-target .field { min-width: 130px; }
   .assign-target input[readonly] { background: #f8fafc; color: #64748b; }
   .diff-tag { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10px;
@@ -650,7 +654,7 @@
         <span class="err-meta" id="case-meta">—</span>
       </div>
       <div class="err-table-wrap">
-        <table class="err-table">
+        <table class="err-table w1080">
           <thead><tr>
             <th>ID</th><th>编号</th><th>模块</th><th>测试项</th><th>标题</th><th>类型</th>
             <th>优先级</th><th>步骤</th><th>差异</th><th>状态</th><th>操作</th>
@@ -744,7 +748,7 @@
         <span class="err-meta" id="assign-meta">—</span>
       </div>
       <div class="err-table-wrap">
-        <table class="err-table">
+        <table class="err-table w1100">
           <thead><tr>
             <th>ID</th><th>用例</th><th>版本</th><th>执行人</th><th>工位</th>
             <th>分配时间</th><th>截止</th><th>状态</th><th>操作</th>
