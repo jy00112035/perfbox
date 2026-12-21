@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.2</title>
+<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.3</title>
 <style>
   :root {
     --bg: #f5f7fa;
@@ -30,6 +30,9 @@
     --violet: #6d28d9;
     --violet-bg: #f5f3ff;
     --violet-line: #ddd6fe;
+    --teal: #0f766e;
+    --teal-bg: #f0fdfa;
+    --teal-line: #99f6e4;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -130,6 +133,7 @@
   .tag.amber { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-line); }
   .tag.red { background: var(--red-bg); color: var(--red); border-color: var(--red-line); }
   .tag.violet { background: var(--violet-bg); color: var(--violet); border-color: var(--violet-line); }
+  .tag.teal { background: var(--teal-bg); color: var(--teal); border-color: var(--teal-line); }
   .tag.gray { background: #f8fafc; color: var(--muted-2); }
 
   table.grid { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -140,11 +144,33 @@
   .map-table td { padding: 5px 6px; vertical-align: middle; }
   .map-table select { height: 24px; max-width: 132px; padding: 0 5px; border: 1px solid #d8e0ea;
     border-radius: 5px; background: #fff; font-family: inherit; font-size: 11px; color: #334155; }
+  .cp-table { table-layout: fixed; }
   .cp-table td { font-size: 11.5px; }
   .cp-table td:first-child, .cp-table th:first-child { width: 56px; white-space: nowrap; }
+  .cp-table td:nth-child(3), .cp-table th:nth-child(3) { width: 136px; }
   .cp-table td:nth-child(4), .cp-table th:nth-child(4) { width: 42px; white-space: nowrap; }
+  .cp-table td:nth-child(5), .cp-table th:nth-child(5) { width: 84px; }
   .cp-table td:last-child, .cp-table th:last-child { width: 86px; }
   .cp-table .tag { font-size: 10px; padding: 0 5px; }
+
+  /* 新需求录入 */
+  .nr-compose { display: grid; grid-template-columns: minmax(0, 1fr) 206px; gap: 10px; align-items: stretch; }
+  .nr-compose .paste-area { min-height: 58px; }
+  .nr-compose-side { display: flex; flex-direction: column; gap: 7px; }
+  .nr-select { height: 30px; padding: 0 8px; border: 1px solid #d8e0ea; border-radius: 6px;
+    background: #fff; font-family: inherit; font-size: 11.5px; color: #334155; }
+  .nr-list { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; }
+  .nr-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px;
+    border: 1px solid var(--line); border-radius: 8px; background: #fbfdff; }
+  .nr-item .nr-text { flex: 1; font-size: 12px; line-height: 1.6; color: #334155; }
+  .nr-item .btn { margin-left: auto; flex: none; }
+  .nr-empty { margin-top: 10px; padding: 12px; border: 1px dashed #cbd5e1; border-radius: 8px;
+    text-align: center; font-size: 12px; color: var(--muted); background: #fbfdff; }
+  .nr-empty .btn { margin-left: 8px; }
+  .input-check { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    margin-top: 12px; padding: 8px 12px; border: 1px solid var(--green-line);
+    background: var(--green-bg); border-radius: 8px; font-size: 11.5px; color: #475569; }
+  .input-check.blocked { border-color: var(--red-line); background: var(--red-bg); }
   .table-wrap { overflow: auto; border: 1px solid var(--line-soft); border-radius: 9px; }
 
   /* ---------- 标注 ---------- */
@@ -207,7 +233,7 @@
   .ctx-bar .v { color: var(--ink); font-weight: 600; }
   .ctx-bar .sep { width: 1px; height: 22px; background: var(--line); }
 
-  .io-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  .io-grid { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 16px; align-items: start; }
   .tabs { display: flex; gap: 0; border: 1px solid var(--line); border-radius: 7px;
     overflow: hidden; margin-bottom: 10px; }
   .tabs button { flex: 1; border: 0; background: #fff; padding: 7px 8px; font-family: inherit;
@@ -321,6 +347,7 @@
     background: #f8fafc; border: 1px solid var(--line); color: #475569; white-space: nowrap; }
   .ev.cp { background: var(--blue-bg); border-color: var(--blue-line); color: var(--blue-dark); }
   .ev.bug { background: var(--red-bg); border-color: var(--red-line); color: var(--red); }
+  .ev.req { background: var(--teal-bg); border-color: var(--teal-line); color: var(--teal); }
   .ev.run { background: var(--amber-bg); border-color: var(--amber-line); color: var(--amber); }
   .ev.man { background: var(--violet-bg); border-color: var(--violet-line); color: var(--violet); }
   .reason { font-size: 11px; color: var(--muted); line-height: 1.55; }
@@ -405,6 +432,7 @@
 
   @media (max-width: 1180px) {
     .entry-grid, .io-grid, .fallback-grid { grid-template-columns: 1fr; }
+    .nr-compose { grid-template-columns: 1fr; }
     .kpis { grid-template-columns: repeat(3, 1fr); }
     .result-layout { grid-template-columns: 1fr; }
     .diagnose { grid-template-columns: repeat(2, 1fr); }
@@ -425,8 +453,8 @@
   <div class="pb-brand">
     <span class="pb-dot"></span>
     <div>
-      <h1>版本用例智能筛选 · 页面原型 v0.2</h1>
-      <p>中间迭代版本 · 修改点 + 合入缺陷 → 候选用例 → 人工确认 → 生成分配</p>
+      <h1>版本用例智能筛选 · 页面原型 v0.3</h1>
+      <p>中间迭代版本 · 修改点 + 新需求 + 合入缺陷 → 候选用例 → 人工确认 → 生成分配</p>
     </div>
   </div>
   <div class="proto-legend">
@@ -439,7 +467,7 @@
 
 <nav class="steps" role="tablist">
   <button class="step-btn active" data-step="0"><b>① 入口</b><small>创建版本 / 版本详情</small></button>
-  <button class="step-btn" data-step="1"><b>② 输入</b><small>修改点 + 合入缺陷</small></button>
+  <button class="step-btn" data-step="1"><b>② 输入</b><small>修改点 / 新需求 / 缺陷</small></button>
   <button class="step-btn" data-step="2"><b>③ 筛选结果</b><small>候选 / 理由 / 置信度</small></button>
   <button class="step-btn" data-step="3"><b>④ 生成分配</b><small>按人 / 按模块</small></button>
   <button class="step-btn" data-step="4"><b>⑤ 异常兜底</b><small>空 / 过多 / AI 不可用</small></button>
@@ -585,8 +613,8 @@
   <!-- ================= 2 输入 ================= -->
   <section class="step" id="step-1">
     <div class="step-head">
-      <h2>把修改点和合入缺陷交给系统</h2>
-      <p>修改点支持粘贴 / Excel；缺陷必须上传客户系统导出文件，先做字段映射和校验。</p>
+      <h2>把修改点、新需求和合入缺陷交给系统</h2>
+      <p>三类至少填一类；新需求支持手工录入、可留空。缺陷必须上传客户导出文件并做字段映射和校验。</p>
     </div>
 
     <div class="ctx-bar">
@@ -597,6 +625,46 @@
       <span><span class="k">本版用例池</span> <span class="v">126</span> 条 <span class="muted">（基线 118 + 本版新增 8）</span></span>
       <span class="sep"></span>
       <span><span class="k">筛选模式</span> <span class="tag">规则</span> <span class="muted">外部大模型未配置 key</span></span>
+    </div>
+
+    <!-- 新需求 -->
+    <div class="panel" style="margin-top:0">
+      <div class="panel-head">
+        <h3>新需求</h3>
+        <span class="hint" id="nr-count">已录入 2 条 · 可留空</span>
+        <button class="btn sm" id="nr-clear-all" style="margin-left:8px">清空示例</button>
+      </div>
+      <div class="nr-compose">
+        <textarea class="paste-area" id="nr-text" spellcheck="false" placeholder="几句话即可，例如：结算页新增本局高光片段入口，最多 3 段。"></textarea>
+        <div class="nr-compose-side">
+          <select class="nr-select" id="nr-module">
+            <option value="">模块（可选）</option>
+            <option>双人模式 / 玩法</option>
+            <option>结算 / UI</option>
+            <option>冷启动 / 大厅</option>
+            <option>账号与切换 / 登录态</option>
+            <option>设备连接 / 手柄</option>
+          </select>
+          <button class="btn primary sm" id="btn-add-nr">添加需求</button>
+          <span class="hint">每条就是一段短文字</span>
+        </div>
+      </div>
+      <div class="nr-list" id="nr-list">
+        <div class="nr-item" data-nr="NR-01">
+          <span class="tag teal">NR-01</span>
+          <div class="nr-text">结算页新增本局高光片段入口，最多 3 段，按击杀/接力排序。</div>
+          <span class="tag">结算 / UI</span>
+          <button class="btn sm nr-del">删除</button>
+        </div>
+        <div class="nr-item" data-nr="NR-02">
+          <span class="tag teal">NR-02</span>
+          <div class="nr-text">冷启动时预加载大厅好友列表，进入大厅不再空白等待。</div>
+          <span class="tag">冷启动 / 大厅</span>
+          <button class="btn sm nr-del">删除</button>
+        </div>
+      </div>
+      <div class="nr-empty" id="nr-empty" hidden>还没有新需求。可以留空，不影响用修改点/缺陷筛选。<button class="btn sm" id="nr-restore">恢复示例</button></div>
+      <p class="hint" style="margin-top:7px">MVP 只支持手工录入，不解析 Word/PDF/图片；文档导入放到后续版本。</p>
     </div>
 
     <div class="io-grid">
@@ -727,30 +795,47 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
 
     <div class="sum-strip" style="margin-top:0">
       <span>修改点 <b>6</b> 条</span><span class="dot-sep"></span>
+      <span>新需求 <b id="nr-total-strip">2</b> 条</span><span class="dot-sep"></span>
       <span>导入缺陷 <b>12</b> 行（有效 11）</span><span class="dot-sep"></span>
       <span>命中模块 <b>6</b></span><span class="dot-sep"></span>
       <span>直接关联用例 <b>5</b></span><span class="dot-sep"></span>
       <span>待人工处理 <b>2</b></span>
     </div>
 
+    <div class="input-check" id="input-check">
+      <span class="tag green">满足开始条件</span>
+      <span>三类至少填一类：修改点 <b>6</b> · 新需求 <b id="nr-total">2</b> · 缺陷 <b>12</b></span>
+      <span class="muted">新需求可留空</span>
+    </div>
+
     <div class="boundary-grid">
       <div class="boundary">
         <h4>没有修改点怎么办</h4>
-        <p>仍可按缺陷清单筛选，但会提示「可能漏掉新增功能」，置信度上限降为「中」。若缺陷也没有，主按钮不可用，引导从基线全量带入或手工挑。</p>
-        <div class="btns"><button class="btn sm" disabled>开始筛选</button><span class="tag amber">两者都空时禁用</span></div>
+        <p>按新需求 / 缺陷筛选，提示「可能漏掉旧功能改动」，置信度上限降为「中」；新需求描述太短时还会再降一档。</p>
+        <div class="btns"><button class="btn sm">开始筛选</button><span class="tag">允许</span></div>
       </div>
       <div class="boundary">
         <h4>没有合入缺陷怎么办</h4>
-        <p>按修改点正常筛选，历史缺陷线索用不上；提示测试负责人重点复核新增功能相关模块。也可以只导缺陷、不填修改点。</p>
-        <div class="btns"><button class="btn sm primary">开始筛选</button><span class="tag">允许</span></div>
+        <p>按修改点 + 新需求正常筛选，历史缺陷线索用不上；提示测试负责人重点复核新增功能相关模块。</p>
+        <div class="btns"><button class="btn sm">开始筛选</button><span class="tag">允许</span></div>
+      </div>
+      <div class="boundary">
+        <h4>没有新需求怎么办</h4>
+        <p>正常筛选。新需求本来就可以留空，不影响用修改点 / 缺陷；输入校验会显示「已满足」。</p>
+        <div class="btns"><button class="btn sm">开始筛选</button><span class="tag green">可留空</span></div>
+      </div>
+      <div class="boundary">
+        <h4>三类都没有怎么办</h4>
+        <p>修改点、新需求、缺陷全空时不能空跑；主按钮灰化，引导从基线全量带入、建空版本或手工挑。</p>
+        <div class="btns"><button class="btn sm" disabled>开始筛选</button><span class="tag amber">禁用</span></div>
       </div>
     </div>
 
     <div class="anno">
-      <i class="num">2</i><b>关键交互</b>：缺陷走「上传 → 字段映射 → 校验预览」三步，必填列没映射就不让开始；错误行可跳过，不整批丢弃。修改点和缺陷的解析都在本地完成，确认后才跑筛选。
+      <i class="num">2</i><b>关键交互</b>：新需求一段文字即可，模块可不填；缺陷走「上传 → 字段映射 → 校验预览」三步，必填列没映射就不让开始；错误行可跳过。所有解析都在本地完成，确认后才跑筛选。
     </div>
     <div class="anno gray">
-      <i class="num">3</i><b>边界</b>：客户缺陷不做系统直连；导入行只用于本次筛选，不写缺陷库、不生成回归任务。缺陷描述只参与本地关键词匹配，不发给外部 AI。</div>
+      <i class="num">3</i><b>边界</b>：新需求 MVP 只支持手工录入，不解析 Word/PDF；客户缺陷不做系统直连，导入行不写缺陷库、不生成回归任务；缺陷描述只参与本地匹配，不发给外部 AI。</div>
 
     <div class="footer-actions">
       <button class="btn" id="btn-save-draft">存草稿</button>
@@ -768,7 +853,7 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
     </div>
 
     <div class="result-top">
-      <span class="batch-meta">批次 <b>#S-20261221-01</b> · 模式 <span class="tag">规则</span> <span class="tag amber">AI 未配置 key</span> · 用时 0.8s · 输入 6 修改点 + 12 缺陷</span>
+      <span class="batch-meta">批次 <b>#S-20261221-01</b> · 模式 <span class="tag">规则</span> <span class="tag amber">AI 未配置 key</span> · 用时 0.8s · 输入 6 修改点 + 2 新需求 + 12 缺陷（有效 11）</span>
       <span class="spacer" style="flex:1"></span>
       <button class="btn sm" id="btn-ai-settings">AI 设置</button>
       <span class="hint">切换状态演示：</span>
@@ -781,6 +866,14 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
     </div>
 
     <div id="result-banner"></div>
+
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:10.5px;color:var(--muted);margin:0 0 10px">
+      <span>命中依据类型：</span>
+      <span class="ev req">NR 新需求</span>
+      <span class="ev cp">CP 修改点</span>
+      <span class="ev bug">BUG 缺陷</span>
+      <span>一条候选可同时命中多类，理由里按来源分别说明。</span>
+    </div>
 
     <div class="kpis" id="kpi-row">
       <div class="kpi"><small>候选用例</small><strong id="kpi-total">48</strong><em>建议 30–150</em></div>
@@ -878,8 +971,8 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
               <tr data-conf="mid" data-module="settle" data-decision="adopted">
                 <td class="case-cell"><span class="case-no">C-0120</span><div class="case-title">结算 - 分数结算页展示与按钮</div></td>
                 <td>结算 / UI</td>
-                <td><span class="conf mid">71<small>%</small></span><div class="conf-bar mid"><i style="width:71%"></i></div></td>
-                <td><div class="ev-chips"><span class="ev cp">CP-04 关键词</span><span class="ev">近 3 版选中 2 次</span></div><div class="reason">修改点改结算页文案与按钮，这条覆盖展示与按钮。</div></td>
+                <td><span class="conf mid">70<small>%</small></span><div class="conf-bar mid"><i style="width:70%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev req">NR-01 新需求</span><span class="ev cp">CP-04 关键词</span><span class="ev">近 3 版选中 2 次</span></div><div class="reason">新需求 NR-01 要求结算页加高光入口；修改点 CP-04 也在改结算页按钮，这条覆盖展示与按钮，建议一起验证。</div></td>
                 <td><span class="tag">基线</span></td>
                 <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
               </tr>
@@ -887,7 +980,7 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
                 <td class="case-cell"><span class="case-no">C-0201</span><div class="case-title">大厅 - 进入大厅首屏加载</div></td>
                 <td>冷启动 / 大厅</td>
                 <td><span class="conf low">47<small>%</small></span><div class="conf-bar low"><i style="width:47%"></i></div></td>
-                <td><div class="ev-chips"><span class="ev bug">BUG-000229 同模块</span><span class="ev">关键词：黑屏</span></div><div class="reason">缺陷描述含黑屏，用例只覆盖首屏加载，需人工判断是否相关。</div></td>
+                <td><div class="ev-chips"><span class="ev req">NR-02 新需求</span><span class="ev bug">BUG-000229 同模块</span><span class="ev">关键词：黑屏</span></div><div class="reason">新需求 NR-02 要求冷启动预加载大厅好友；缺陷 BUG-000229 同属大厅加载，这条覆盖首屏加载，建议补一条好友列表校验。</div></td>
                 <td><span class="tag">基线</span></td>
                 <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
               </tr>
@@ -1028,8 +1121,8 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
 
       <div class="fb-card info">
         <div class="fb-head"><h4>结果为空</h4><span class="tag blue">分诊</span></div>
-        <p class="fb-cond">触发：输入为空、模块没对上、本版池为空、阈值过高。</p>
-        <div class="fb-mock"><b>没有找到候选用例。</b><br><span class="muted">可能原因：2 条修改点模块为空 / 阈值 40 偏高</span></div>
+        <p class="fb-cond">触发：输入为空、新需求太泛、模块没对上、本版池为空、阈值过高。</p>
+        <div class="fb-mock"><b>没有找到候选用例。</b><br><span class="muted">可能原因：2 条新需求太短 / 阈值 40 偏高</span></div>
         <p class="fb-next">系统：不生成空分配，批次保留。<br><span>用户：放宽只按模块、降阈值、手工挑。</span></p>
       </div>
 
@@ -1055,23 +1148,23 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
       </div>
 
       <div class="fb-card neutral">
-        <div class="fb-head"><h4>缺修改点 / 缺缺陷</h4><span class="tag">降级输入</span></div>
-        <p class="fb-cond">触发：只拿到一边输入。</p>
-        <div class="fb-mock"><b>没有修改点：</b>可能漏掉新增功能，置信度最高为「中」。<br><b>没有缺陷：</b>历史缺陷线索用不上，回归优先级可能偏低。</div>
-        <p class="fb-next">系统：允许单边筛选，并在批次标记输入缺口。<br><span>用户：复核中/高置信，必要时手工补；两边都空见下一张。</span></p>
+        <div class="fb-head"><h4>缺某一类输入</h4><span class="tag">降级输入</span></div>
+        <p class="fb-cond">触发：修改点、新需求、缺陷只拿到其中两类或一类。</p>
+        <div class="fb-mock"><b>没有修改点：</b>可能漏掉旧功能改动，置信度最高为「中」。<br><b>没有缺陷：</b>历史缺陷线索用不上。<br><b>没有新需求：</b>正常，新需求本来可留空。</div>
+        <p class="fb-next">系统：允许剩余类别筛选，并在批次标记输入缺口。<br><span>用户：复核中/高置信，必要时手工补；三类都空见下一张。</span></p>
       </div>
 
       <div class="fb-card neutral">
-        <div class="fb-head"><h4>两者都没有</h4><span class="tag red">禁止空跑</span></div>
-        <p class="fb-cond">触发：修改点和缺陷都为空。</p>
-        <div class="fb-mock">「开始筛选」灰化，说明：<b>请录入修改点或缺陷，或改用全量带入 / 手工挑选。</b></div>
-        <p class="fb-next">系统：不创建批次，避免误以为「本版不用测」。<br><span>用户：补输入，或换来源方式。</span></p>
+        <div class="fb-head"><h4>三类都没有</h4><span class="tag red">禁止空跑</span></div>
+        <p class="fb-cond">触发：修改点、新需求、缺陷全为空。</p>
+        <div class="fb-mock">「开始筛选」灰化，说明：<b>请至少录入修改点、新需求、缺陷中的一类，或改用全量带入 / 手工挑选。</b></div>
+        <p class="fb-next">系统：不创建批次，避免误以为「本版不用测」。<br><span>用户：补任意一类输入，或换来源方式。</span></p>
       </div>
 
       <div class="fb-card warn">
         <div class="fb-head"><h4>筛选途中断网 / 服务重启</h4><span class="tag amber">可恢复</span></div>
         <p class="fb-cond">触发：批次跑到一半服务重启、浏览器断网。</p>
-        <div class="fb-mock">批次状态：<b>未完成，可重试</b>。已录入的修改点、导入缺陷和映射都还在。</div>
+        <div class="fb-mock">批次状态：<b>未完成，可重试</b>。已录入的修改点、新需求、导入缺陷和映射都还在。</div>
         <p class="fb-next">系统：不生成半批候选，保留输入与导入记录。<br><span>用户：点重试；已完成的批次不受影响。</span></p>
       </div>
     </div>
@@ -1084,7 +1177,7 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
           <tr><td>不让人「什么都没有」</td><td>AI 失败保留规则结果；筛选失败保留输入和批次；解析失败保留正确行。</td></tr>
           <tr><td>不自动派活</td><td>生成分配必须人点确认；冲突、重复先预览再写。</td></tr>
           <tr><td>不静默截断 / 丢弃</td><td>截断说数量，解析失败说行号，低置信单独可见。</td></tr>
-          <tr><td>不猜关键业务规则</td><td>版本类型创建时必选；最终 release 不参与筛选；导入缺陷只读、不写库；AI 开关与地址由管理员显式配置。</td></tr>
+          <tr><td>不猜关键业务规则</td><td>版本类型创建时必选；最终 release 不参与筛选；导入缺陷只读、不写库；新需求只做手工录入；AI 开关与地址由管理员显式配置。</td></tr>
         </tbody>
       </table>
     </div>
@@ -1239,6 +1332,83 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
   Array.prototype.forEach.call(document.querySelectorAll('.cp-table .btn'), function (b) {
     b.addEventListener('click', function () { toast('原型示意：这里会弹出模块选择器，可继续添加模块'); });
   });
+
+  /* ----- 新需求录入 ----- */
+  var nrList = document.getElementById('nr-list');
+  var nrEmpty = document.getElementById('nr-empty');
+  var nrCount = document.getElementById('nr-count');
+  var nrTotal = document.getElementById('nr-total');
+  var nrTotalStrip = document.getElementById('nr-total-strip');
+  var nrSeq = 2;
+
+  function refreshNr() {
+    var n = nrList.querySelectorAll('.nr-item').length;
+    nrCount.textContent = n ? ('已录入 ' + n + ' 条 · 可留空') : '0 条 · 可留空';
+    nrEmpty.hidden = n > 0;
+    nrTotal.textContent = n;
+    nrTotalStrip.textContent = n;
+  }
+
+  function addNrItem(text, moduleName, no) {
+    var row = document.createElement('div');
+    row.className = 'nr-item';
+    row.dataset.nr = no;
+    var tag = document.createElement('span');
+    tag.className = 'tag teal';
+    tag.textContent = no;
+    var body = document.createElement('div');
+    body.className = 'nr-text';
+    body.textContent = text;
+    var mod = document.createElement('span');
+    mod.className = 'tag';
+    mod.textContent = moduleName || '未填模块';
+    var del = document.createElement('button');
+    del.className = 'btn sm nr-del';
+    del.textContent = '删除';
+    row.appendChild(tag); row.appendChild(body); row.appendChild(mod); row.appendChild(del);
+    nrList.appendChild(row);
+    refreshNr();
+  }
+
+  document.getElementById('btn-add-nr').addEventListener('click', function () {
+    var input = document.getElementById('nr-text');
+    var text = (input.value || '').trim();
+    if (!text) { toast('写一句话即可，再点添加'); return; }
+    if (text.length > 500) { toast('超过 500 字，建议拆成多条'); return; }
+    nrSeq += 1;
+    addNrItem(text, document.getElementById('nr-module').value, 'NR-0' + nrSeq);
+    input.value = '';
+    document.getElementById('nr-module').value = '';
+    toast('已添加新需求 NR-0' + nrSeq, true);
+  });
+
+  nrList.addEventListener('click', function (e) {
+    var btn = e.target.closest('.nr-del');
+    if (!btn) return;
+    btn.parentElement.remove();
+    refreshNr();
+    toast('已删除该条新需求');
+  });
+
+  document.getElementById('nr-restore').addEventListener('click', function () {
+    nrList.innerHTML = '';
+    addNrItem('结算页新增本局高光片段入口，最多 3 段，按击杀/接力排序。', '结算 / UI', 'NR-01');
+    addNrItem('冷启动时预加载大厅好友列表，进入大厅不再空白等待。', '冷启动 / 大厅', 'NR-02');
+    nrSeq = 2;
+    toast('已恢复示例', true);
+  });
+
+  document.getElementById('nr-clear-all').addEventListener('click', function () {
+    nrList.innerHTML = '';
+    refreshNr();
+    toast('已清空新需求；留空不影响用修改点/缺陷筛选');
+  });
+
+  refreshNr();
+  if (new URLSearchParams(window.location.search || '').get('nr') === 'empty') {
+    nrList.innerHTML = '';
+    refreshNr();
+  }
 
   /* ----- 结果：状态演示 ----- */
   var stateSwitch = document.getElementById('state-switch');
