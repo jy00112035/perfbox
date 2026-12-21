@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.4</title>
+<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.4.1</title>
 <style>
   :root {
     --bg: #f5f7fa;
@@ -463,7 +463,7 @@
   <div class="pb-brand">
     <span class="pb-dot"></span>
     <div>
-      <h1>版本用例智能筛选 · 页面原型 v0.4</h1>
+      <h1>版本用例智能筛选 · 页面原型 v0.4.1</h1>
       <p>中间迭代版本 · 修改点 + 新需求 + 合入缺陷 → 候选用例 → 人工确认 → 生成分配</p>
     </div>
   </div>
@@ -786,12 +786,12 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
         <p class="hint" style="margin-top:6px">真实样例 59 列，这里只展示 15 个关键列；基线、工时、人员等其余 44 列默认忽略。内部 BUG 号从「详细描述」解析，不占源列。</p>
 
         <div class="warn-banner" style="margin-top:8px">
-          <span><b>模块、合入版本整列为空（0/12）</b>；状态 12/12 已解决、解决方法 12/12 已修改；文件名声明 107 条，实际 12 行。</span>
+          <span><b>模块、合入版本整列为空（0/12）</b>，仅降召回、<b>不阻断导入</b>；状态 12/12 已解决、解决方法 12/12 已修改；文件名声明 107 条，实际 12 行，差异只做警告。</span>
         </div>
 
         <label class="confirm-line">
           <input type="checkbox" checked>
-          <span>整批视为 <b>v1.3</b> 合入清单（合入版本为空，需人工确认）</span>
+          <span>整批视为 <b>v1.3</b> 合入清单（合入版本为空，勾选确认整批归属，不阻断导入）</span>
         </label>
 
         <div class="panel-head" style="margin-top:10px;margin-bottom:6px">
@@ -811,7 +811,7 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
         </div>
 
         <div class="info-banner" style="margin-top:8px">
-          <span>只读导入：不写缺陷库、不生成回归任务。外部 `ID` 用于去重，内部 `BUG-0001**` 用于关联本地用例历史；状态只到「已解决」，未到「已验证」。</span>
+          <span>只读导入：不写缺陷库、不生成回归任务。外部 <span class="mono">ID</span> 用于去重，内部 <span class="mono">BUG-0001**</span> 用于关联本地用例历史；状态只到「已解决」，未到「已验证」。</span>
         </div>
       </div>
     </div>
@@ -855,7 +855,7 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
     </div>
 
     <div class="anno">
-      <i class="num">2</i><b>关键交互</b>：真实样例 59 列只映射 15 个关键列；`模块`、`合入版本` 整列为空时给列级警告，合入版本为空必须人工勾选「整批视为本版合入清单」。新需求一段文字即可，模块可不填；所有解析都在本地完成。
+      <i class="num">2</i><b>关键交互</b>：真实样例 59 列只映射 15 个关键列；<span class="mono">模块</span>、<span class="mono">合入版本</span> 整列为空时给列级警告，<b>仅降召回、不阻断导入</b>，合入版本为空时勾选「整批视为本版合入清单」即可开始。新需求一段文字即可，模块可不填；所有解析都在本地完成。
     </div>
     <div class="anno gray">
       <i class="num">3</i><b>边界</b>：新需求 MVP 只支持手工录入，不解析 Word/PDF；客户缺陷不做系统直连，导入行不写缺陷库、不生成回归任务；缺陷描述只参与本地匹配，不发给外部 AI。</div>
