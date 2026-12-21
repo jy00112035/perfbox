@@ -1,0 +1,1390 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.1</title>
+<style>
+  :root {
+    --bg: #f5f7fa;
+    --panel: #ffffff;
+    --line: #e2e8f0;
+    --line-soft: #eef2f7;
+    --ink: #1e293b;
+    --ink-strong: #0f172a;
+    --muted: #64748b;
+    --muted-2: #94a3b8;
+    --blue: #2563eb;
+    --blue-dark: #1d4ed8;
+    --blue-bg: #eff6ff;
+    --blue-line: #bfdbfe;
+    --green: #15803d;
+    --green-bg: #f0fdf4;
+    --green-line: #bbf7d0;
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --amber-line: #fde68a;
+    --red: #b91c1c;
+    --red-bg: #fef2f2;
+    --red-line: #fecaca;
+    --violet: #6d28d9;
+    --violet-bg: #f5f3ff;
+    --violet-line: #ddd6fe;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1460px; margin: 0 auto; padding: 18px 24px 56px; }
+
+  /* ---------- 原型顶栏 ---------- */
+  .proto-top {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+    padding: 10px 24px; background: #fff; border-bottom: 1px solid var(--line);
+  }
+  .pb-brand { display: flex; align-items: center; gap: 10px; }
+  .pb-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--blue);
+    box-shadow: 0 0 0 4px rgba(37,99,235,.12); flex: none; }
+  .pb-brand h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: .2px; }
+  .pb-brand p { margin: 2px 0 0; font-size: 11px; color: var(--muted-2); }
+  .proto-legend { display: flex; align-items: center; gap: 14px; margin-left: auto;
+    font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
+  .proto-legend .lg { display: inline-flex; align-items: center; gap: 5px; }
+  .num {
+    display: inline-flex; width: 16px; height: 16px; border-radius: 50%;
+    align-items: center; justify-content: center; font-size: 10px; font-weight: 700;
+    color: #fff; background: #ea580c; flex: none; font-style: normal;
+  }
+  .proto-mode { padding: 3px 9px; border-radius: 999px; background: #f1f5f9;
+    border: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+
+  /* ---------- 步骤条 ---------- */
+  .steps { display: flex; gap: 0; max-width: 1460px; margin: 16px auto 0; padding: 0 24px;
+    flex-wrap: wrap; }
+  .step-btn {
+    flex: 1 1 180px; min-width: 160px; padding: 11px 14px; text-align: left;
+    background: #fff; border: 1px solid var(--line); border-left: 0; cursor: pointer;
+    font-family: inherit; font-size: 13px; color: var(--muted); position: relative;
+  }
+  .step-btn:first-child { border-left: 1px solid var(--line); border-radius: 10px 0 0 10px; }
+  .step-btn:last-child { border-radius: 0 10px 10px 0; }
+  .step-btn b { display: block; color: var(--ink); font-size: 13px; margin-bottom: 2px; }
+  .step-btn small { font-size: 11px; color: var(--muted-2); }
+  .step-btn:hover { background: #f8fafc; }
+  .step-btn.active { background: var(--blue-bg); border-color: var(--blue-line); color: var(--blue-dark); }
+  .step-btn.active b { color: var(--blue-dark); }
+  .step-btn.active small { color: #3b82f6; }
+
+  .step { display: none; margin-top: 16px; }
+  .step.active { display: block; }
+  .step-head { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .step-head h2 { margin: 0; font-size: 17px; font-weight: 650; color: var(--ink-strong); }
+  .step-head p { margin: 0; font-size: 12px; color: var(--muted); }
+  .step-head .spacer { flex: 1; }
+
+  /* ---------- 通用 ---------- */
+  .panel { background: #fff; border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 16px; min-width: 0; }
+  .panel + .panel { margin-top: 14px; }
+  .panel-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  .panel-head h3 { margin: 0 auto 0 0; font-size: 13px; font-weight: 600; color: #334155; }
+  .hint { font-size: 11.5px; color: var(--muted); line-height: 1.6; margin: 0; }
+  .hint b { color: #334155; }
+  .muted { color: var(--muted-2); }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
+  .num-t { font-variant-numeric: tabular-nums; }
+
+  .btn { height: 32px; padding: 0 13px; border: 1px solid #d8e0ea; background: #fff;
+    color: #334155; border-radius: 7px; cursor: pointer; font-family: inherit; font-size: 12.5px; }
+  .btn:hover { border-color: #94a3b8; background: #f8fafc; }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.primary:hover { background: var(--blue-dark); }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--blue); }
+  .btn.ghost:hover { background: var(--blue-bg); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.sm { height: 26px; padding: 0 9px; font-size: 11.5px; border-radius: 6px; }
+  .btn.danger { color: var(--red); border-color: #fecaca; }
+
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field > span { font-size: 11px; color: var(--muted); }
+  .field input, .field select, .field textarea {
+    padding: 7px 10px; border: 1px solid #d8e0ea; border-radius: 7px;
+    background: #fff; color: var(--ink); font-size: 13px; font-family: inherit; outline: none;
+  }
+  .field input, .field select { height: 32px; padding: 0 10px; }
+  .field input:focus, .field select:focus, .field textarea:focus {
+    border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37,99,235,.1); }
+  .field textarea { resize: vertical; line-height: 1.65; }
+
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px;
+    background: #f1f5f9; color: #475569; border: 1px solid var(--line); white-space: nowrap; }
+  .tag.blue { background: var(--blue-bg); color: var(--blue-dark); border-color: var(--blue-line); }
+  .tag.green { background: var(--green-bg); color: var(--green); border-color: var(--green-line); }
+  .tag.amber { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-line); }
+  .tag.red { background: var(--red-bg); color: var(--red); border-color: var(--red-line); }
+  .tag.violet { background: var(--violet-bg); color: var(--violet); border-color: var(--violet-line); }
+  .tag.gray { background: #f8fafc; color: var(--muted-2); }
+
+  table.grid { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.grid th { padding: 7px 8px; text-align: left; font-weight: 600; font-size: 11.5px;
+    color: #475569; background: #f8fafc; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  table.grid td { padding: 7px 8px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
+  table.grid tr:hover td { background: #fbfdff; }
+  .table-wrap { overflow: auto; border: 1px solid var(--line-soft); border-radius: 9px; }
+
+  /* ---------- 标注 ---------- */
+  .anno { position: relative; margin-top: 12px; padding: 9px 12px 9px 12px;
+    border: 1px dashed #fdba74; background: #fffaf5; border-radius: 9px;
+    font-size: 11.5px; line-height: 1.65; color: #9a3412; }
+  .anno b { color: #7c2d12; }
+  .anno .num { margin-right: 5px; vertical-align: 1px; }
+  .anno.blue { border-color: #93c5fd; background: #f8fbff; color: #1e40af; }
+  .anno.blue b { color: #1e3a8a; }
+  .anno.blue .num { background: var(--blue); }
+  .anno.gray { border-color: #cbd5e1; background: #f8fafc; color: var(--muted); }
+  .anno.gray b { color: #334155; }
+  .anno.gray .num { background: #64748b; }
+
+  /* ---------- 入口 ---------- */
+  .entry-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); gap: 16px; }
+  .frame { background: #fff; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .frame-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+    background: #f8fafc; border-bottom: 1px solid var(--line); font-size: 11.5px; color: var(--muted); }
+  .frame-bar .dots { display: flex; gap: 4px; }
+  .frame-bar .dots i { width: 7px; height: 7px; border-radius: 50%; background: #cbd5e1; display: block; }
+  .frame-bar .fname { font-weight: 600; color: #475569; }
+  .frame-bar .fwhere { margin-left: auto; font-size: 10.5px; color: var(--muted-2); }
+  .frame-body { padding: 12px 14px 14px; }
+
+  .mini-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  .mini-table th { text-align: left; padding: 5px 6px; color: var(--muted); font-weight: 600;
+    border-bottom: 1px solid var(--line-soft); font-size: 11px; white-space: nowrap; }
+  .mini-table td { padding: 5px 6px; border-bottom: 1px solid #f5f8fc; }
+  .mini-table tr.sel td { background: var(--blue-bg); }
+
+  .new-ver { margin-top: 10px; padding: 11px 12px; border: 1px solid var(--blue-line);
+    background: #f8fbff; border-radius: 10px; }
+  .new-ver .nv-title { font-size: 12px; font-weight: 600; color: #1e40af; margin-bottom: 8px; }
+  .nv-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .nv-row > label.fl { font-size: 11px; color: var(--muted); min-width: 62px; }
+  .rail { display: flex; border: 1px solid #d8e0ea; border-radius: 7px; overflow: hidden; }
+  .rail button { border: 0; background: #fff; padding: 6px 10px; font-family: inherit;
+    font-size: 11.5px; color: #475569; cursor: pointer; }
+  .rail button + button { border-left: 1px solid var(--line); }
+  .rail button.on { background: var(--blue-bg); color: var(--blue-dark); font-weight: 600; }
+  .checks { display: flex; flex-direction: column; gap: 6px; }
+  .checks label { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; color: #334155; cursor: pointer; }
+  .checks label small { display: block; color: var(--muted-2); font-size: 10.5px; margin-top: 1px; }
+  .checks input { margin: 2px 0 0; flex: none; }
+  .inline-tip { font-size: 10.5px; color: var(--amber); background: var(--amber-bg);
+    border: 1px solid var(--amber-line); border-radius: 6px; padding: 4px 8px; display: inline-block; }
+
+  .ver-banner { display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+    border: 1px solid var(--line); border-radius: 10px; background: #fbfdff; flex-wrap: wrap; }
+  .ver-banner .vb-name { font-size: 15px; font-weight: 700; color: var(--ink-strong); }
+  .ver-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+
+  /* ---------- 输入 ---------- */
+  .ctx-bar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 10px 13px; background: #fff; border: 1px solid var(--line);
+    border-radius: 10px; margin-bottom: 14px; font-size: 12px; }
+  .ctx-bar .k { color: var(--muted-2); font-size: 11px; }
+  .ctx-bar .v { color: var(--ink); font-weight: 600; }
+  .ctx-bar .sep { width: 1px; height: 22px; background: var(--line); }
+
+  .io-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  .tabs { display: flex; gap: 0; border: 1px solid var(--line); border-radius: 7px;
+    overflow: hidden; margin-bottom: 10px; }
+  .tabs button { flex: 1; border: 0; background: #fff; padding: 7px 8px; font-family: inherit;
+    font-size: 11.5px; color: var(--muted); cursor: pointer; }
+  .tabs button + button { border-left: 1px solid var(--line); }
+  .tabs button.on { background: var(--blue-bg); color: var(--blue-dark); font-weight: 600; }
+  .tabs button:disabled { color: #cbd5e1; cursor: not-allowed; }
+  .pane { display: none; }
+  .pane.on { display: block; }
+  .paste-area { width: 100%; min-height: 128px; padding: 8px 10px; border: 1px solid #d8e0ea;
+    border-radius: 7px; background: #fff; color: var(--ink); outline: none; resize: vertical;
+    font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; line-height: 1.7; }
+  .paste-area:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37,99,235,.1); }
+  .file-drop { border: 1px dashed #cbd5e1; border-radius: 9px; padding: 18px 14px;
+    text-align: center; background: #fbfdff; color: var(--muted); font-size: 12px; }
+  .file-drop b { color: var(--blue); }
+  .file-drop small { display: block; margin-top: 5px; color: var(--muted-2); }
+
+  .sum-strip { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 9px 12px; border-radius: 9px; background: #f8fafc; border: 1px solid var(--line);
+    font-size: 11.5px; color: #475569; margin-top: 12px; }
+  .sum-strip b { color: var(--ink-strong); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .sum-strip .dot-sep { width: 1px; height: 18px; background: var(--line); }
+
+  .warn-banner { display: flex; gap: 9px; align-items: flex-start; padding: 9px 11px;
+    border-radius: 8px; background: var(--amber-bg); border: 1px solid var(--amber-line);
+    color: #92400e; font-size: 11.5px; line-height: 1.6; margin-top: 10px; }
+  .warn-banner b { color: var(--amber); }
+  .info-banner { display: flex; gap: 9px; align-items: flex-start; padding: 9px 11px;
+    border-radius: 8px; background: var(--blue-bg); border: 1px solid var(--blue-line);
+    color: #1e40af; font-size: 11.5px; line-height: 1.6; margin-top: 10px; }
+  .danger-banner { display: flex; gap: 9px; align-items: flex-start; padding: 9px 11px;
+    border-radius: 8px; background: var(--red-bg); border: 1px solid var(--red-line);
+    color: #991b1b; font-size: 11.5px; line-height: 1.6; margin-top: 10px; }
+
+  .footer-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+  .footer-actions .spacer { flex: 1; }
+
+  .boundary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
+  .boundary { border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; background: #fff; }
+  .boundary h4 { margin: 0 0 5px; font-size: 12px; color: #334155; }
+  .boundary p { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+  .boundary .btns { margin-top: 8px; display: flex; gap: 8px; }
+
+  /* ---------- 结果 ---------- */
+  .result-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .batch-meta { font-size: 11.5px; color: var(--muted); }
+  .batch-meta b { color: #334155; }
+  .state-switch { display: flex; gap: 0; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .state-switch button { border: 0; background: #fff; padding: 5px 9px; font-family: inherit;
+    font-size: 11px; color: var(--muted); cursor: pointer; }
+  .state-switch button + button { border-left: 1px solid var(--line); }
+  .state-switch button.on { background: #334155; color: #fff; }
+  .state-switch button.on.warn { background: var(--amber); }
+  .state-switch button.on.bad { background: var(--red); }
+  .state-switch button.on.info { background: var(--blue); }
+
+  .kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .kpi { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; }
+  .kpi small { display: block; font-size: 10.5px; color: var(--muted); margin-bottom: 3px; }
+  .kpi strong { font-size: 21px; font-weight: 650; color: var(--ink-strong); font-variant-numeric: tabular-nums; }
+  .kpi strong.green { color: var(--green); }
+  .kpi strong.amber { color: var(--amber); }
+  .kpi strong.gray { color: var(--muted-2); }
+  .kpi em { font-style: normal; margin-left: 4px; font-size: 10.5px; color: var(--muted-2); }
+
+  .result-layout { display: grid; grid-template-columns: 218px minmax(0, 1fr); gap: 14px; align-items: start; }
+  .result-layout.empty-mode { grid-template-columns: 1fr; }
+  .result-layout.empty-mode .side-card,
+  .result-layout.empty-mode #conf-chips,
+  .result-layout.empty-mode #cand-wrap,
+  .result-layout.empty-mode #result-foot { display: none; }
+  .side-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+  .side-card h4 { margin: 0 0 8px; font-size: 12px; color: #334155; }
+  .mod-item { display: flex; align-items: center; gap: 7px; padding: 5px 6px; border-radius: 6px;
+    font-size: 11.5px; color: #475569; cursor: pointer; }
+  .mod-item:hover { background: #f8fafc; }
+  .mod-item.on { background: var(--blue-bg); color: var(--blue-dark); font-weight: 600; }
+  .mod-item .n { margin-left: auto; color: var(--muted-2); font-size: 10.5px; }
+  .mod-item.on .n { color: #3b82f6; }
+  .mod-item .swatch { width: 7px; height: 7px; border-radius: 50%; background: #cbd5e1; flex: none; }
+  .mod-item.on .swatch { background: var(--blue); }
+  .side-note { margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--line);
+    font-size: 10.5px; color: var(--muted-2); line-height: 1.6; }
+
+  .filter-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .chip { border: 1px solid var(--line); background: #fff; border-radius: 999px;
+    padding: 3px 10px; font-size: 11.5px; color: #475569; cursor: pointer; font-family: inherit; }
+  .chip.on { background: var(--blue-bg); border-color: var(--blue-line); color: var(--blue-dark); font-weight: 600; }
+  .chip .n { color: var(--muted-2); margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .chip.on .n { color: #3b82f6; }
+  .chip.sep { margin-left: 6px; }
+
+  .case-cell { max-width: 360px; }
+  .case-no { font-size: 10.5px; color: var(--muted-2); font-family: ui-monospace, Consolas, monospace; }
+  .case-title { font-size: 12px; color: var(--ink); line-height: 1.45; }
+  .case-src { margin-left: 5px; }
+  .conf { display: inline-flex; align-items: baseline; gap: 3px; font-size: 13px;
+    font-weight: 700; font-variant-numeric: tabular-nums; }
+  .conf small { font-size: 10px; font-weight: 400; }
+  .conf.high { color: var(--green); }
+  .conf.mid { color: var(--amber); }
+  .conf.low { color: var(--muted); }
+  .conf-bar { width: 42px; height: 4px; border-radius: 2px; background: #eef2f7; margin-top: 4px; overflow: hidden; }
+  .conf-bar i { display: block; height: 100%; border-radius: 2px; background: var(--green); }
+  .conf-bar.mid i { background: #f59e0b; }
+  .conf-bar.low i { background: #94a3b8; }
+  .ev-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 3px; }
+  .ev { display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px;
+    background: #f8fafc; border: 1px solid var(--line); color: #475569; white-space: nowrap; }
+  .ev.cp { background: var(--blue-bg); border-color: var(--blue-line); color: var(--blue-dark); }
+  .ev.bug { background: var(--red-bg); border-color: var(--red-line); color: var(--red); }
+  .ev.run { background: var(--amber-bg); border-color: var(--amber-line); color: var(--amber); }
+  .ev.man { background: var(--violet-bg); border-color: var(--violet-line); color: var(--violet); }
+  .reason { font-size: 11px; color: var(--muted); line-height: 1.55; }
+  .row-act { display: flex; gap: 6px; white-space: nowrap; }
+  .row-act .btn { height: 24px; padding: 0 8px; font-size: 11px; }
+  tr.excluded td { opacity: .5; background: #fcfcfd; }
+  tr.excluded .case-title { text-decoration: line-through; }
+  tr.adopted td:first-child { box-shadow: inset 3px 0 0 var(--green); }
+
+  .result-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-top: 12px; padding: 11px 13px; background: #fff; border: 1px solid var(--line);
+    border-radius: 10px; font-size: 12px; color: #475569; }
+  .result-foot .spacer { flex: 1; }
+  .result-foot b { color: var(--ink-strong); font-variant-numeric: tabular-nums; }
+  .result-foot .demo { font-size: 10.5px; color: var(--muted-2); }
+
+  .empty-state { padding: 34px 20px; text-align: center; border: 1px dashed #cbd5e1;
+    border-radius: 12px; background: #fbfdff; }
+  .empty-state .es-ico { font-size: 22px; color: var(--muted-2); }
+  .empty-state h4 { margin: 8px 0 5px; font-size: 14px; color: #334155; }
+  .empty-state p { margin: 0 auto 12px; max-width: 520px; font-size: 12px; color: var(--muted); line-height: 1.7; }
+  .diagnose { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; max-width: 720px; margin: 0 auto 12px; }
+  .diagnose div { border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px;
+    font-size: 10.5px; color: var(--muted); background: #fff; line-height: 1.5; }
+  .diagnose b { display: block; color: #334155; font-size: 11px; margin-bottom: 2px; }
+
+  /* ---------- 分配 ---------- */
+  .assign-summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
+  .as-card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .as-card small { display: block; font-size: 10.5px; color: var(--muted); margin-bottom: 3px; }
+  .as-card strong { font-size: 20px; color: var(--ink-strong); font-variant-numeric: tabular-nums; }
+  .as-card strong.bad { color: var(--red); }
+  .as-card .tag { margin-left: 6px; vertical-align: 2px; }
+  .method-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .method-row .lbl { font-size: 11.5px; color: var(--muted); margin-right: 2px; }
+  .method { border: 1px solid var(--line); background: #fff; border-radius: 7px;
+    padding: 6px 10px; font-size: 12px; color: #475569; cursor: pointer; font-family: inherit; }
+  .method.on { background: var(--blue-bg); border-color: var(--blue-line); color: var(--blue-dark); font-weight: 600; }
+  .conflict-box { border: 1px solid var(--red-line); background: #fffafa; border-radius: 10px;
+    padding: 10px 12px; margin-top: 12px; }
+  .conflict-box h4 { margin: 0 0 6px; font-size: 12px; color: var(--red); }
+  .conflict-box ul { margin: 0; padding-left: 16px; font-size: 11.5px; color: #7f1d1d; line-height: 1.7; }
+  .callout-ok { border: 1px solid var(--green-line); background: var(--green-bg); color: #166534;
+    border-radius: 9px; padding: 9px 11px; font-size: 11.5px; line-height: 1.65; margin-top: 12px; }
+
+  /* ---------- 兜底 ---------- */
+  .fallback-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .fb-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 13px 14px; }
+  .fb-head { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
+  .fb-head h4 { margin: 0 auto 0 0; font-size: 13px; color: var(--ink-strong); }
+  .fb-cond { font-size: 11px; color: var(--muted); margin: 0 0 7px; }
+  .fb-mock { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+    background: #fbfdff; font-size: 11.5px; color: #475569; line-height: 1.6; margin-bottom: 8px; }
+  .fb-mock b { color: #334155; }
+  .fb-next { font-size: 11.5px; color: #334155; line-height: 1.6; margin: 0; }
+  .fb-next span { color: var(--muted-2); }
+  .fb-card.warn { border-top: 3px solid #f59e0b; }
+  .fb-card.bad { border-top: 3px solid #ef4444; }
+  .fb-card.info { border-top: 3px solid #3b82f6; }
+  .fb-card.neutral { border-top: 3px solid #94a3b8; }
+  .fb-card.good { border-top: 3px solid #22c55e; }
+
+  /* ---------- 弹层 / toast ---------- */
+  .mask { position: fixed; inset: 0; background: rgba(15,23,42,.36); z-index: 60;
+    display: flex; align-items: flex-start; justify-content: center; padding: 70px 18px; overflow: auto; }
+  .mask[hidden] { display: none; }
+  .dialog { width: min(620px, 100%); background: #fff; border-radius: 14px;
+    border: 1px solid var(--line); box-shadow: 0 24px 60px rgba(15,23,42,.18); padding: 16px 18px; }
+  .dialog h3 { margin: 0 0 4px; font-size: 15px; }
+  .dialog .sub { margin: 0 0 12px; font-size: 11.5px; color: var(--muted); }
+  .search-row { display: flex; gap: 8px; margin-bottom: 10px; }
+  .search-row input { flex: 1; height: 32px; padding: 0 10px; border: 1px solid #d8e0ea;
+    border-radius: 7px; font-family: inherit; font-size: 12px; outline: none; }
+  .search-row input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37,99,235,.1); }
+  .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+
+  .toast { position: fixed; right: 20px; bottom: 20px; max-width: 440px; padding: 10px 14px;
+    border-radius: 9px; font-size: 12px; background: #0f172a; color: #fff; opacity: 0;
+    transform: translateY(6px); transition: opacity .15s, transform .15s; pointer-events: none; z-index: 70; }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.ok { background: #14532d; }
+
+  @media (max-width: 1180px) {
+    .entry-grid, .io-grid, .fallback-grid { grid-template-columns: 1fr; }
+    .kpis { grid-template-columns: repeat(3, 1fr); }
+    .result-layout { grid-template-columns: 1fr; }
+    .diagnose { grid-template-columns: repeat(2, 1fr); }
+    .assign-summary { grid-template-columns: repeat(2, 1fr); }
+    .boundary-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 760px) {
+    .wrap { padding: 12px 12px 40px; }
+    .proto-top { padding: 10px 12px; }
+    .steps { padding: 0 12px; }
+    .kpis { grid-template-columns: repeat(2, 1fr); }
+  }
+</style>
+</head>
+<body>
+
+<header class="proto-top">
+  <div class="pb-brand">
+    <span class="pb-dot"></span>
+    <div>
+      <h1>版本用例智能筛选 · 页面原型 v0.1</h1>
+      <p>中间迭代版本 · 修改点 + 合入缺陷 → 候选用例 → 人工确认 → 生成分配</p>
+    </div>
+  </div>
+  <div class="proto-legend">
+    <span class="lg"><i class="num">1</i>入口位置</span>
+    <span class="lg"><i class="num">2</i>关键交互</span>
+    <span class="lg"><i class="num">3</i>边界与限制</span>
+    <span class="proto-mode">纯静态原型 · 不连后端 · 数据为示意</span>
+  </div>
+</header>
+
+<nav class="steps" role="tablist">
+  <button class="step-btn active" data-step="0"><b>① 入口</b><small>创建版本 / 版本详情</small></button>
+  <button class="step-btn" data-step="1"><b>② 输入</b><small>修改点 + 合入缺陷</small></button>
+  <button class="step-btn" data-step="2"><b>③ 筛选结果</b><small>候选 / 理由 / 置信度</small></button>
+  <button class="step-btn" data-step="3"><b>④ 生成分配</b><small>按人 / 按模块</small></button>
+  <button class="step-btn" data-step="4"><b>⑤ 异常兜底</b><small>空 / 过多 / AI 不可用</small></button>
+</nav>
+
+<main class="wrap">
+
+  <!-- ================= 1 入口 ================= -->
+  <section class="step active" id="step-0">
+    <div class="step-head">
+      <h2>入口放在哪一步</h2>
+      <p>结论：创建版本流程里放主入口，版本详情放回访入口；基线版本、最终发布版本都不出现。</p>
+    </div>
+
+    <div class="entry-grid">
+      <!-- 入口 A -->
+      <div class="frame">
+        <div class="frame-bar">
+          <span class="dots"><i></i><i></i><i></i></span>
+          <span class="fname">管理项目与版本</span>
+          <span class="fwhere">现有：用例管理 → 管理项目与版本</span>
+        </div>
+        <div class="frame-body">
+          <table class="mini-table">
+            <thead><tr><th>项目</th><th>用例</th><th>版本</th><th>最近活动</th></tr></thead>
+            <tbody>
+              <tr><td>体感游戏 A</td><td>128</td><td>4</td><td>今天 10:24</td></tr>
+            </tbody>
+          </table>
+
+          <div style="height:10px"></div>
+          <table class="mini-table">
+            <thead><tr><th>版本</th><th>类型</th><th>用例</th><th>本版差异</th><th>状态</th></tr></thead>
+            <tbody>
+              <tr><td>V1.0</td><td><span class="tag blue">基线</span></td><td>128</td><td>—</td><td>使用中</td></tr>
+              <tr><td>v1.1</td><td><span class="tag">迭代</span></td><td>96</td><td>12</td><td>使用中</td></tr>
+              <tr><td>v1.2</td><td><span class="tag">迭代</span></td><td>126</td><td>8</td><td>使用中</td></tr>
+              <tr><td>v2.0</td><td><span class="tag amber">最终发布</span></td><td>128</td><td>0</td><td>未开始</td></tr>
+            </tbody>
+          </table>
+
+          <div class="new-ver">
+            <div class="nv-title">新建版本</div>
+            <div class="nv-row">
+              <label class="fl">版本号</label>
+              <input value="v1.3" style="height:30px;padding:0 9px;border:1px solid #d8e0ea;border-radius:6px;width:120px;font-family:inherit;font-size:12px">
+              <label class="fl" style="min-width:auto">版本类型</label>
+              <div class="rail" id="type-rail">
+                <button class="on" data-type="iter">迭代版本</button>
+                <button data-type="final">最终发布版本</button>
+              </div>
+            </div>
+            <div class="nv-row" style="align-items:flex-start">
+              <label class="fl" style="padding-top:2px">用例来源</label>
+              <div class="checks">
+                <label><input type="radio" name="src" value="all"><span>从基线全量带入<small>保持现在的默认行为</small></span></label>
+                <label><input type="radio" name="src" value="ai" checked><span>按修改点智能挑选<small>创建后直接进入筛选工作台</small></span></label>
+                <label><input type="radio" name="src" value="empty"><span>先建空版本<small>之后再从基线拉取或手工挑</small></span></label>
+              </div>
+            </div>
+            <div class="nv-row" style="margin-bottom:0">
+              <button class="btn primary" id="btn-create-ai">创建并挑选用例</button>
+              <span class="inline-tip" id="final-tip" hidden>最终发布版本按全量回归，不做智能筛选</span>
+            </div>
+          </div>
+
+          <div class="anno">
+            <i class="num">1</i><b>入口 A（推荐主入口）</b>：新建版本这一步选「按修改点智能挑选」。默认仍是全量带入，不改变老习惯；只有选了智能挑选才会进入工作台，且创建时不再默认拉全部基线用例。
+          </div>
+          <div class="anno gray">
+            <i class="num">3</i><b>边界</b>：基线版本没有这个选项；选了「最终发布版本」后，用例来源只剩全量带入，并显示说明。
+          </div>
+        </div>
+      </div>
+
+      <!-- 入口 B -->
+      <div class="frame">
+        <div class="frame-bar">
+          <span class="dots"><i></i><i></i><i></i></span>
+          <span class="fname">版本详情 · v1.3（回访）</span>
+          <span class="fwhere">现有：版本管理弹层 / 分配页顶部</span>
+        </div>
+        <div class="frame-body">
+          <div class="ver-banner">
+            <span class="vb-name">v1.3</span>
+            <span class="tag">迭代版本</span>
+            <span class="tag green">使用中</span>
+            <span class="hint">已纳入 126 条 · 本版差异 8 · 未纳入 2</span>
+          </div>
+          <div style="height:10px"></div>
+          <table class="mini-table">
+            <thead><tr><th>本版用例</th><th>差异</th><th>未纳入</th><th>基线总数</th></tr></thead>
+            <tbody><tr><td>126</td><td>8</td><td>2</td><td>128</td></tr></tbody>
+          </table>
+          <div class="ver-actions">
+            <button class="btn">从基线拉取 / 追加</button>
+            <button class="btn primary" id="btn-entry-b">智能挑选用例</button>
+            <button class="btn">归档</button>
+          </div>
+          <div class="info-banner" style="margin-top:10px">
+            <span>上次筛选：12-20 14:30 · 候选 46 条 · 采纳 38 条 · 模式：规则</span>
+          </div>
+          <div class="anno blue">
+            <i class="num">2</i><b>入口 B（回访）</b>：需求变更、又合入 bug 时从这里重跑。生成新批次，不覆盖旧结果；已分配的用例在生成分配阶段自动跳过。
+          </div>
+
+          <div style="margin-top:10px">
+            <div class="panel-head" style="margin-bottom:6px"><h3 style="font-size:12px">筛选批次</h3><span class="hint">只留档，不覆盖</span></div>
+            <table class="mini-table">
+              <thead><tr><th>批次</th><th>时间</th><th>输入</th><th>候选</th><th>采纳</th><th>模式</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">#S-20261220-02</td><td>12-20 14:30</td><td>4 修改点 + 6 缺陷</td><td>46</td><td>38</td><td>规则</td></tr>
+                <tr><td class="mono">#S-20261218-01</td><td>12-18 09:12</td><td>2 修改点 + 3 缺陷</td><td>21</td><td>18</td><td>规则</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="anno gray">
+            <i class="num">3</i><b>边界</b>：归档版本入口灰化；从「分配」页进入时，若本版已无未分配用例，只提示、不重复派。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-top:16px">
+      <div class="panel-head"><h3>为什么两处都放</h3></div>
+      <table class="grid">
+        <thead><tr><th style="width:22%">方案</th><th>好处</th><th>问题</th><th style="width:12%">结论</th></tr></thead>
+        <tbody>
+          <tr><td>只放创建流程</td><td>符合「创建时交材料」；修改点就在手边</td><td>后期补合入 bug、需求变更时没入口；创建表单变重</td><td><span class="tag">不够</span></td></tr>
+          <tr><td>只放版本详情</td><td>版本页干净，随时可重跑</td><td>创建时容易漏；新能力在创建流程里没有体现</td><td><span class="tag">不够</span></td></tr>
+          <tr style="background:#f8fbff"><td><b>两处都放</b></td><td>创建时顺手用；后续可回访、可重跑、可对比批次</td><td>两处必须进同一个工作台、共用同一套状态</td><td><span class="tag green">采用</span></td></tr>
+        </tbody>
+      </table>
+      <p class="hint" style="margin-top:9px">创建动作仍然先落版本，筛选是版本创建后的下一步：筛选失败、AI 超时都不影响版本本身，可随时从入口 B 重来。</p>
+    </div>
+  </section>
+
+  <!-- ================= 2 输入 ================= -->
+  <section class="step" id="step-1">
+    <div class="step-head">
+      <h2>把修改点和合入缺陷交给系统</h2>
+      <p>支持粘贴和 Excel / CSV；先解析预览，确认后再筛选。</p>
+    </div>
+
+    <div class="ctx-bar">
+      <span><span class="k">项目</span> <span class="v">体感游戏 A</span></span>
+      <span class="sep"></span>
+      <span><span class="k">版本</span> <span class="v">v1.3</span> <span class="tag">迭代版本</span></span>
+      <span class="sep"></span>
+      <span><span class="k">本版用例池</span> <span class="v">126</span> 条 <span class="muted">（基线 118 + 本版新增 8）</span></span>
+      <span class="sep"></span>
+      <span><span class="k">筛选模式</span> <span class="tag">规则打底</span> <span class="muted">AI 未启用</span></span>
+    </div>
+
+    <div class="io-grid">
+      <!-- 修改点 -->
+      <div class="panel" style="margin-top:0">
+        <div class="panel-head">
+          <h3>修改点</h3>
+          <span class="hint" id="cp-count">已识别 6 条</span>
+        </div>
+        <div class="tabs" id="cp-tabs">
+          <button class="on" data-pane="cp-paste">粘贴文本</button>
+          <button data-pane="cp-file">上传 Excel / CSV</button>
+          <button disabled title="二期：对接需求系统">从需求系统同步</button>
+        </div>
+        <div class="pane on" id="cp-paste">
+          <textarea class="paste-area" spellcheck="false">CP-01  冷启动首帧耗时优化            冷启动 / 启动优化      优化   REQ-221
+CP-02  家庭账号切换后体感动作漂移修复   账号与切换 / 登录态     修复   BUG-000231
+CP-03  新增双人接力模式（入口/计分/结算） 双人模式 / 玩法        新增   REQ-245
+CP-04  结算页文案与按钮改版            结算 / UI             优化   REQ-247
+CP-05  手柄断连重连逻辑调整            设备连接 / 手柄         修复   BUG-000244
+CP-06  隐私协议弹窗补齐                启动 / 合规            新增   REQ-250</textarea>
+          <p class="hint" style="margin-top:6px">一行一条，支持「编号 标题 模块 类型 关联单号」，字段缺失会尽量猜；解析失败的行会单独标出来，不丢整批。</p>
+        </div>
+        <div class="pane" id="cp-file">
+          <div class="file-drop">
+            <b>点击选择文件</b> 或拖到这里<br>
+            支持 .xlsx / .csv，可先下载修改点模板
+            <small>复用现有 caseimport 的纯标准库解析能力，不引入第三方依赖</small>
+          </div>
+          <div style="margin-top:8px;display:flex;gap:8px">
+            <button class="btn sm">下载修改点模板</button>
+            <button class="btn sm">下载缺陷模板</button>
+          </div>
+        </div>
+
+        <div style="margin-top:12px">
+          <div class="panel-head"><h3 style="font-size:12px">解析预览</h3><span class="hint">模块可手工改，改了才能参与召回</span></div>
+          <div class="table-wrap">
+            <table class="grid">
+              <thead><tr><th>编号</th><th>修改点</th><th>识别模块</th><th>类型</th><th>关联</th><th>状态</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">CP-01</td><td>冷启动首帧耗时优化</td><td>冷启动 / 启动优化</td><td>优化</td><td>REQ-221</td><td><span class="tag green">已识别</span></td></tr>
+                <tr><td class="mono">CP-02</td><td>家庭账号切换后体感动作漂移修复</td><td>账号与切换 / 登录态</td><td>修复</td><td><span class="ev bug">BUG-000231</span></td><td><span class="tag green">已识别</span></td></tr>
+                <tr><td class="mono">CP-03</td><td>新增双人接力模式（入口/计分/结算）</td><td>双人模式 / 玩法</td><td>新增</td><td>REQ-245</td><td><span class="tag green">已识别</span></td></tr>
+                <tr><td class="mono">CP-04</td><td>结算页文案与按钮改版</td><td>结算 / UI</td><td>优化</td><td>REQ-247</td><td><span class="tag green">已识别</span></td></tr>
+                <tr><td class="mono">CP-05</td><td>手柄断连重连逻辑调整</td><td>设备连接 / 手柄</td><td>修复</td><td><span class="ev bug">BUG-000244</span></td><td><span class="tag green">已识别</span></td></tr>
+                <tr><td class="mono">CP-06</td><td>隐私协议弹窗补齐</td><td>启动 / 合规</td><td>新增</td><td>REQ-250</td><td><span class="tag green">已识别</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 缺陷 -->
+      <div class="panel" style="margin-top:0">
+        <div class="panel-head">
+          <h3>合入缺陷清单</h3>
+          <span class="hint">8 条 · 已关联 5 条</span>
+        </div>
+        <div class="tabs" id="bug-tabs">
+          <button class="on" data-pane="bug-local">本系统缺陷</button>
+          <button data-pane="bug-file">外部导出文件</button>
+          <button data-pane="bug-paste">粘贴</button>
+        </div>
+        <div class="pane on" id="bug-local">
+          <div class="hint" style="margin-bottom:7px">输入来源：
+            <select style="height:26px;border:1px solid #d8e0ea;border-radius:6px;font-family:inherit;font-size:11.5px">
+              <option>本系统缺陷（按合入版本）</option>
+              <option>外部缺陷系统导出</option>
+              <option>手工粘贴</option>
+            </select>
+            <span class="muted">外部清单没有 case_id，只能靠模块/编号/标题匹配</span>
+          </div>
+          <div class="table-wrap">
+            <table class="grid">
+              <thead><tr><th>单号</th><th>标题</th><th>模块</th><th>严重级</th><th>合入</th><th>匹配</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">BUG-000231</td><td>家庭账号切换后动作漂移</td><td>账号与切换 / 登录态</td><td><span class="tag red">严重</span></td><td>v1.2</td><td><span class="tag green">已关联 C-0142</span></td></tr>
+                <tr><td class="mono">BUG-000244</td><td>手柄断连后不自动重连</td><td>设备连接 / 手柄</td><td><span class="tag amber">一般</span></td><td>v1.2</td><td><span class="tag green">已关联 C-0087</span></td></tr>
+                <tr><td class="mono">BUG-000229</td><td>首次进入大厅黑屏约 2 秒</td><td>冷启动 / 大厅</td><td><span class="tag red">严重</span></td><td>v1.2</td><td><span class="tag blue">同模块</span></td></tr>
+                <tr><td class="mono">BUG-000237</td><td>双人模式结算分数错误</td><td style="color:var(--amber)">未识别</td><td><span class="tag amber">一般</span></td><td>v1.2</td><td><span class="tag amber">待指定</span></td></tr>
+                <tr><td class="mono">BUG-000219</td><td>隐私弹窗关闭后重复弹出</td><td>启动 / 合规</td><td><span class="tag amber">一般</span></td><td>v1.2</td><td><span class="tag green">已关联 C-0170</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="hint" style="margin-top:6px">共 8 条，表格展示 5 条；「待指定」的行需要补模块或用例编号，否则不参与召回。</p>
+        </div>
+        <div class="pane" id="bug-file">
+          <div class="file-drop"><b>选择缺陷系统导出的 .xlsx / .csv</b><br>列名支持中英文别名；单号、标题必填<small>导入后可选择「只作为本次输入」或「同时写入缺陷库」</small></div>
+        </div>
+        <div class="pane" id="bug-paste">
+          <textarea class="paste-area" spellcheck="false">BUG-000231  家庭账号切换后动作漂移   账号与切换/登录态   严重
+BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般</textarea>
+        </div>
+
+        <div class="sum-strip">
+          <span>修改点 <b>6</b></span><span class="dot-sep"></span>
+          <span>缺陷 <b>8</b></span><span class="dot-sep"></span>
+          <span>命中模块 <b>5</b></span><span class="dot-sep"></span>
+          <span>直接关联用例 <b>5</b></span><span class="dot-sep"></span>
+          <span>待人工处理 <b>3</b></span>
+        </div>
+
+        <div class="warn-banner">
+          <span><b>2 条修改点没有模块</b>，已按标题关键词猜为「冷启动」「结算」；<b>1 条缺陷模块为空</b>。建议补全后再筛选，召回质量会明显更好。</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="boundary-grid">
+      <div class="boundary">
+        <h4>没有修改点怎么办</h4>
+        <p>仍可按缺陷清单筛选，但会提示「可能漏掉新增功能」，置信度上限降为「中」。若缺陷也没有，主按钮不可用，引导从基线全量带入或手工挑。</p>
+        <div class="btns"><button class="btn sm" disabled>开始筛选</button><span class="tag amber">两者都空时禁用</span></div>
+      </div>
+      <div class="boundary">
+        <h4>没有合入缺陷怎么办</h4>
+        <p>按修改点正常筛选，历史缺陷线索用不上；提示测试负责人重点复核新增功能相关模块。</p>
+        <div class="btns"><button class="btn sm primary">开始筛选</button><span class="tag">允许</span></div>
+      </div>
+    </div>
+
+    <div class="anno">
+      <i class="num">2</i><b>关键交互</b>：修改点、缺陷的解析都在本地完成，先出预览表再让人确认；不会「点了上传就直接跑 AI」。字段不完整时标黄，不静默丢弃。
+    </div>
+    <div class="anno gray">
+      <i class="num">3</i><b>边界</b>：外部缺陷系统直连放二期；MVP 只吃粘贴和文件，避免被对方接口和网络策略卡住。
+    </div>
+
+    <div class="footer-actions">
+      <button class="btn" id="btn-save-draft">存草稿</button>
+      <span class="hint">草稿只保存在本版本下，换人也能接着编</span>
+      <span class="spacer"></span>
+      <button class="btn primary" id="btn-run-select">开始筛选</button>
+    </div>
+  </section>
+
+  <!-- ================= 3 结果 ================= -->
+  <section class="step" id="step-2">
+    <div class="step-head">
+      <h2>候选用例：为什么选它、有多确定</h2>
+      <p>规则给出候选和分数，AI 只负责重排和写理由；采纳、排除、补录都由人决定。</p>
+    </div>
+
+    <div class="result-top">
+      <span class="batch-meta">批次 <b>#S-20261221-01</b> · 模式 <span class="tag">规则打底</span> · 用时 0.8s · 输入 6 修改点 + 8 缺陷</span>
+      <span class="spacer" style="flex:1"></span>
+      <span class="hint">切换状态演示：</span>
+      <div class="state-switch" id="state-switch">
+        <button class="on" data-state="normal">正常</button>
+        <button data-state="empty">结果为空</button>
+        <button data-state="many">结果过多</button>
+        <button data-state="noai">AI 不可用</button>
+      </div>
+    </div>
+
+    <div id="result-banner"></div>
+
+    <div class="kpis" id="kpi-row">
+      <div class="kpi"><small>候选用例</small><strong id="kpi-total">48</strong><em>建议 30–150</em></div>
+      <div class="kpi"><small>高置信</small><strong class="green" id="kpi-high">21</strong><em>≥80</em></div>
+      <div class="kpi"><small>待复核</small><strong class="amber" id="kpi-mid">19</strong><em>60–79</em></div>
+      <div class="kpi"><small>低置信</small><strong class="gray" id="kpi-low">8</strong><em>40–59</em></div>
+      <div class="kpi"><small>覆盖模块</small><strong id="kpi-mod">5<em>/ 5</em></strong></div>
+      <div class="kpi"><small>本版池</small><strong>126</strong><em>条</em></div>
+    </div>
+
+    <div class="result-layout" id="result-layout">
+      <aside class="side-card">
+        <h4>命中模块</h4>
+        <div id="mod-list">
+          <div class="mod-item on" data-module="all"><span class="swatch"></span>全部<span class="n">48</span></div>
+          <div class="mod-item" data-module="cold"><span class="swatch"></span>冷启动 / 启动优化<span class="n">12</span></div>
+          <div class="mod-item" data-module="double"><span class="swatch"></span>双人模式 / 玩法<span class="n">15</span></div>
+          <div class="mod-item" data-module="settle"><span class="swatch"></span>结算 / UI<span class="n">7</span></div>
+          <div class="mod-item" data-module="device"><span class="swatch"></span>设备连接 / 手柄<span class="n">6</span></div>
+          <div class="mod-item" data-module="account"><span class="swatch"></span>账号与切换 / 登录态<span class="n">5</span></div>
+          <div class="mod-item" data-module="misc"><span class="swatch"></span>未分类 / 其他<span class="n">3</span></div>
+        </div>
+        <div class="side-note">树上的数字是<b>全批次</b>候选数；表格是演示用的 10 条。点模块可筛本页。</div>
+      </aside>
+
+      <div class="panel" style="margin-top:0;padding:12px">
+        <div class="filter-row" id="conf-chips">
+          <button class="chip on" data-conf="all">全部 <span class="n" id="chip-all">48</span></button>
+          <button class="chip" data-conf="high">高置信 <span class="n" id="chip-high">21</span></button>
+          <button class="chip" data-conf="mid">待复核 <span class="n" id="chip-mid">19</span></button>
+          <button class="chip" data-conf="low">低置信 <span class="n" id="chip-low">8</span></button>
+          <button class="chip sep" data-conf="adopted">已采纳 <span class="n" id="chip-adopted">38</span></button>
+          <button class="chip" data-conf="excluded">已排除 <span class="n" id="chip-excluded">4</span></button>
+        </div>
+
+        <div class="table-wrap" id="cand-wrap">
+          <table class="grid" id="cand-table">
+            <thead><tr>
+              <th style="width:24%">用例</th>
+              <th style="width:13%">模块</th>
+              <th style="width:9%">置信度</th>
+              <th style="width:30%">命中依据 / 推荐理由</th>
+              <th style="width:8%">来源</th>
+              <th style="width:16%">操作</th>
+            </tr></thead>
+            <tbody id="cand-body">
+              <tr data-conf="high" data-module="cold" data-decision="adopted">
+                <td class="case-cell"><span class="case-no">C-0108</span><div class="case-title">冷启动 - 首次启动首帧耗时 ≤ 1.2s</div></td>
+                <td>冷启动 / 启动优化</td>
+                <td><span class="conf high">92<small>%</small></span><div class="conf-bar"><i style="width:92%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev cp">CP-01 同模块</span><span class="ev run">上版失败</span></div><div class="reason">修改点就在启动优化；上版执行失败，本次必须回归。</div></td>
+                <td><span class="tag">基线</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="high" data-module="account" data-decision="adopted">
+                <td class="case-cell"><span class="case-no">C-0142</span><div class="case-title">账号 - 家庭账号切换后动作校准</div></td>
+                <td>账号与切换 / 登录态</td>
+                <td><span class="conf high">96<small>%</small></span><div class="conf-bar"><i style="width:96%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev bug">BUG-000231 关联用例</span><span class="ev cp">CP-02</span></div><div class="reason">缺陷就是这条用例执行时发现的，修复后必须回归。</div></td>
+                <td><span class="tag">基线</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="high" data-module="double" data-decision="adopted">
+                <td class="case-cell"><span class="case-no">C-0155</span><div class="case-title">双人模式 - 双人接力计分与结算</div></td>
+                <td>双人模式 / 玩法</td>
+                <td><span class="conf high">88<small>%</small></span><div class="conf-bar"><i style="width:88%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev cp">CP-03 新增功能</span><span class="ev">本版新增用例</span></div><div class="reason">修改点新增双人模式，本版已新增对应用例，优先验证。</div></td>
+                <td><span class="tag green">本版新增</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="high" data-module="device" data-decision="adopted">
+                <td class="case-cell"><span class="case-no">C-0087</span><div class="case-title">手柄 - 断连后自动重连</div></td>
+                <td>设备连接 / 手柄</td>
+                <td><span class="conf high">90<small>%</small></span><div class="conf-bar"><i style="width:90%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev bug">BUG-000244 关联用例</span><span class="ev cp">CP-05</span></div><div class="reason">缺陷来源用例；修改点也改了重连逻辑，双重命中。</div></td>
+                <td><span class="tag">基线</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="high" data-module="misc" data-decision="adopted">
+                <td class="case-cell"><span class="case-no">C-0170</span><div class="case-title">隐私 - 首次启动隐私协议弹窗</div></td>
+                <td>启动 / 合规</td>
+                <td><span class="conf high">86<small>%</small></span><div class="conf-bar"><i style="width:86%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev cp">CP-06 同模块</span><span class="ev bug">BUG-000219</span></div><div class="reason">修改点补齐隐私弹窗；同模块有已修复缺陷，建议一起验。</div></td>
+                <td><span class="tag green">本版新增</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="mid" data-module="double" data-decision="pending">
+                <td class="case-cell"><span class="case-no">C-0160</span><div class="case-title">双人模式 - 断线重连后继续对局</div></td>
+                <td>双人模式 / 联机</td>
+                <td><span class="conf mid">64<small>%</small></span><div class="conf-bar mid"><i style="width:64%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev cp">CP-03 同模块</span><span class="ev">关键词：接力 / 重连</span></div><div class="reason">同属新增玩法模块，标题含重连；没有直接证据，建议复核。</div></td>
+                <td><span class="tag">基线</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="mid" data-module="settle" data-decision="adopted">
+                <td class="case-cell"><span class="case-no">C-0120</span><div class="case-title">结算 - 分数结算页展示与按钮</div></td>
+                <td>结算 / UI</td>
+                <td><span class="conf mid">71<small>%</small></span><div class="conf-bar mid"><i style="width:71%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev cp">CP-04 关键词</span><span class="ev">近 3 版选中 2 次</span></div><div class="reason">修改点改结算页文案与按钮，这条覆盖展示与按钮。</div></td>
+                <td><span class="tag">基线</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="low" data-module="cold" data-decision="pending">
+                <td class="case-cell"><span class="case-no">C-0201</span><div class="case-title">大厅 - 进入大厅首屏加载</div></td>
+                <td>冷启动 / 大厅</td>
+                <td><span class="conf low">47<small>%</small></span><div class="conf-bar low"><i style="width:47%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev bug">BUG-000229 同模块</span><span class="ev">关键词：黑屏</span></div><div class="reason">缺陷描述含黑屏，用例只覆盖首屏加载，需人工判断是否相关。</div></td>
+                <td><span class="tag">基线</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="low" data-module="device" data-decision="excluded">
+                <td class="case-cell"><span class="case-no">C-0091</span><div class="case-title">手柄 - 多手柄同时连接</div></td>
+                <td>设备连接 / 手柄</td>
+                <td><span class="conf low">52<small>%</small></span><div class="conf-bar low"><i style="width:52%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev cp">CP-05 同模块</span><span class="ev">无直接证据</span></div><div class="reason">只命中同模块，与本次断连重连改动无直接关系，已排除。</div></td>
+                <td><span class="tag">基线</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+              <tr data-conf="low" data-module="account" data-decision="pending">
+                <td class="case-cell"><span class="case-no">C-0133</span><div class="case-title">账号 - 退出登录后数据清理</div></td>
+                <td>账号与切换 / 数据</td>
+                <td><span class="conf low">44<small>%</small></span><div class="conf-bar low"><i style="width:44%"></i></div></td>
+                <td><div class="ev-chips"><span class="ev cp">CP-02 同模块</span><span class="ev">泛匹配</span></div><div class="reason">同属账号与切换，但修改点是切换后动作漂移，相关度低。</div></td>
+                <td><span class="tag">基线</span></td>
+                <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="empty-state" id="empty-state" hidden>
+          <div class="es-ico">∅</div>
+          <h4>没有找到候选用例</h4>
+          <p>批次已保留，不会生成空分配。先看看是哪一类原因，再决定放宽还是手工挑。</p>
+          <div class="diagnose">
+            <div><b>输入为空？</b>修改点/缺陷都没录</div>
+            <div><b>模块没对上？</b>修改点缺模块或模块名不一致</div>
+            <div><b>本版池为空？</b>还没从基线拉取用例</div>
+            <div><b>阈值太高？</b>当前只收 ≥40 分</div>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+            <button class="btn">放宽：只按模块召回</button>
+            <button class="btn">降低阈值到 30</button>
+            <button class="btn">手工挑选用例</button>
+            <button class="btn primary" id="empty-back">回去补输入</button>
+          </div>
+        </div>
+
+        <div class="result-foot" id="result-foot">
+          <span>本页：采纳 <b id="foot-adopt">6</b> · 待定 <b id="foot-pending">3</b> · 排除 <b id="foot-exclude">1</b></span>
+          <span class="demo">（演示 10 条；全批次已采纳 38 + 手工 6）</span>
+          <span class="spacer"></span>
+          <button class="btn sm" id="btn-adopt-high">全选高置信</button>
+          <button class="btn sm" id="btn-manual">手工添加用例</button>
+          <button class="btn sm" id="btn-export">导出候选 CSV</button>
+          <button class="btn primary" id="btn-next-assign">下一步：生成分配</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="anno">
+      <i class="num">2</i><b>关键交互</b>：置信度是「证据强度」，不是「通过概率」；点采纳/排除会实时改底部计数；「全选高置信」只选 ≥80 的，低置信永远要人看。
+    </div>
+    <div class="anno gray">
+      <i class="num">3</i><b>边界</b>：低置信（40–59）单独展示，不自动采纳；手工添加的用例也会留痕，理由标「手工添加」。超过 150 条按分数截断并明确提示，不静默丢。
+    </div>
+  </section>
+
+  <!-- ================= 4 分配 ================= -->
+  <section class="step" id="step-3">
+    <div class="step-head">
+      <h2>确认后生成这个版本的分配</h2>
+      <p>只写本版归属和分配记录，不复制用例、不改 cases.version_id。</p>
+    </div>
+
+    <div class="assign-summary">
+      <div class="as-card"><small>采纳并去重</small><strong>44</strong></div>
+      <div class="as-card"><small>需纳入本版</small><strong>6</strong><span class="tag blue">原池外</span></div>
+      <div class="as-card"><small>重复跳过</small><strong>2</strong></div>
+      <div class="as-card"><small>冲突</small><strong class="bad">1</strong></div>
+    </div>
+
+    <div class="panel" style="margin-top:0">
+      <div class="panel-head"><h3>分配方式</h3><span class="hint">MVP 只做手工指定；自动均分放后续版本</span></div>
+      <div class="method-row" id="method-row">
+        <span class="lbl">方式</span>
+        <button class="method on">按人分配</button>
+        <button class="method">按模块负责人</button>
+        <button class="method">只纳入本版，暂不分配</button>
+      </div>
+      <div class="table-wrap">
+        <table class="grid">
+          <thead><tr><th>执行人</th><th>工位</th><th>负责模块</th><th>用例数</th><th>截止日期</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr><td>张伟</td><td>工位 03</td><td>冷启动、账号与切换</td><td class="num-t">12</td><td>2026-12-24</td><td><button class="btn sm">调整</button></td></tr>
+            <tr><td>李娜</td><td>工位 05</td><td>双人模式、结算</td><td class="num-t">14</td><td>2026-12-24</td><td><button class="btn sm">调整</button></td></tr>
+            <tr><td>王强</td><td>工位 02</td><td>设备连接、启动</td><td class="num-t">10</td><td>2026-12-25</td><td><button class="btn sm">调整</button></td></tr>
+            <tr><td class="muted">未指派</td><td>—</td><td>未分类 / 其他</td><td class="num-t">8</td><td>—</td><td><button class="btn sm">指定</button></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="conflict-box">
+        <h4>冲突预览（沿用现有分配规则）</h4>
+        <ul>
+          <li>C-0108 已由 <b>王强</b> 持有（v1.3 待执行）→ 本次跳过，不重复派。</li>
+          <li>C-0170 已分配给 <b>李娜</b> → 本次跳过。</li>
+        </ul>
+      </div>
+
+      <div class="callout-ok">
+        <b>写入说明：</b>基线用例只写入 <span class="mono">version_pull_items</span>（纳入本版），<span class="mono">cases.version_id</span> 仍然指向基线；分配记录写 <span class="mono">assignments(version_id=v1.3, case_id=基线ID, person_id, station_id, kind='case')</span>。执行端任务、结果页、分配看板都按 version_id 查，现有逻辑不用改。
+      </div>
+
+      <div class="anno">
+        <i class="num">2</i><b>关键交互</b>：确认前先调 <span class="mono">assignment_preview</span> 展示 already / taken / will_assign；确认后才写库，冲突行不写入，其余正常生成。
+      </div>
+      <div class="anno gray">
+        <i class="num">3</i><b>边界</b>：最终生成的数量 = 采纳数 − 重复 − 冲突；本版已执行的用例仍可再次分配（回归），但会提示「本版已执行过」。
+      </div>
+
+      <div class="footer-actions">
+        <button class="btn" id="btn-back-result">返回调整</button>
+        <span class="hint">调整后会重新计算去重和冲突</span>
+        <span class="spacer"></span>
+        <button class="btn primary" id="btn-confirm-assign">确认生成分配</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 5 兜底 ================= -->
+  <section class="step" id="step-4">
+    <div class="step-head">
+      <h2>失败与兜底</h2>
+      <p>任何自动化失败，至少保留规则结果和已录入的输入；不自动生成分配。</p>
+    </div>
+
+    <div class="fallback-grid">
+      <div class="fb-card warn">
+        <div class="fb-head"><h4>AI 未配置 / 超时 / 报错</h4><span class="tag amber">降级</span></div>
+        <p class="fb-cond">触发：未开启大模型、请求超时 30s、模型返回不合规。</p>
+        <div class="fb-mock"><b>提示：</b>AI 超时，已用规则结果完成本次筛选。<br><span class="muted">模式：规则打底 · 可重试 AI</span></div>
+        <p class="fb-next">系统：保留规则候选，批次标 <span class="mono">rule_fallback</span>。<br><span>用户：直接确认，或点重试；不会卡在空白页。</span></p>
+      </div>
+
+      <div class="fb-card info">
+        <div class="fb-head"><h4>结果为空</h4><span class="tag blue">分诊</span></div>
+        <p class="fb-cond">触发：输入为空、模块没对上、本版池为空、阈值过高。</p>
+        <div class="fb-mock"><b>没有找到候选用例。</b><br><span class="muted">可能原因：2 条修改点模块为空 / 阈值 40 偏高</span></div>
+        <p class="fb-next">系统：不生成空分配，批次保留。<br><span>用户：放宽只按模块、降阈值、手工挑。</span></p>
+      </div>
+
+      <div class="fb-card info">
+        <div class="fb-head"><h4>结果过多</h4><span class="tag blue">截断</span></div>
+        <p class="fb-cond">触发：候选 &gt; 150 条（建议上限）。</p>
+        <div class="fb-mock"><b>候选 186 条，超过建议上限 150；</b>已按分数保留前 150 条，截断 36 条。</div>
+        <p class="fb-next">系统：每模块设上限，记录截断数。<br><span>用户：查看全部、提高阈值、调每模块上限。</span></p>
+      </div>
+
+      <div class="fb-card bad">
+        <div class="fb-head"><h4>映射不准</h4><span class="tag red">必须人工</span></div>
+        <p class="fb-cond">触发：模块识别错、关键词误命中、低置信占比高。</p>
+        <div class="fb-mock">低置信区 8 条，每条可展开「命中依据」；行内提供 <b>「这条不对」</b> 反馈。</div>
+        <p class="fb-next">系统：只记录反馈，不自动改权重。<br><span>用户：排除、补模块后重筛、手工加用例。</span></p>
+      </div>
+
+      <div class="fb-card neutral">
+        <div class="fb-head"><h4>没有修改点</h4><span class="tag">降级输入</span></div>
+        <p class="fb-cond">触发：只拿到合入缺陷清单。</p>
+        <div class="fb-mock"><b>提示：</b>本次没有修改点，可能漏掉新增功能；置信度最高为「中」。</div>
+        <p class="fb-next">系统：仍按缺陷召回，标记输入缺口。<br><span>用户：复核高/中置信，必要时手工补。</span></p>
+      </div>
+
+      <div class="fb-card neutral">
+        <div class="fb-head"><h4>没有合入缺陷</h4><span class="tag">降级输入</span></div>
+        <p class="fb-cond">触发：只有修改点，缺陷清单未提供。</p>
+        <div class="fb-mock"><b>提示：</b>历史缺陷线索用不上，回归优先级可能偏低。</div>
+        <p class="fb-next">系统：按修改点召回，置信度上限「中」。<br><span>用户：补缺陷清单后重跑，或接受并复核。</span></p>
+      </div>
+
+      <div class="fb-card neutral">
+        <div class="fb-head"><h4>两者都没有</h4><span class="tag red">禁止空跑</span></div>
+        <p class="fb-cond">触发：修改点和缺陷都为空。</p>
+        <div class="fb-mock">「开始筛选」灰化，说明：<b>请录入修改点或缺陷，或改用全量带入 / 手工挑选。</b></div>
+        <p class="fb-next">系统：不创建批次，避免误以为「本版不用测」。<br><span>用户：补输入，或换来源方式。</span></p>
+      </div>
+
+      <div class="fb-card warn">
+        <div class="fb-head"><h4>解析失败 / 断网 / 重启</h4><span class="tag amber">可恢复</span></div>
+        <p class="fb-cond">触发：文件格式不对、行字段缺失、筛选途中服务重启。</p>
+        <div class="fb-mock">第 4、7 行解析失败：缺少标题。其余 12 行已解析，可 <b>跳过错误行继续</b>。</div>
+        <p class="fb-next">系统：批次状态「未完成，可重试」，已存输入不丢。<br><span>用户：改行后重试，或先跳过。</span></p>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-top:16px">
+      <div class="panel-head"><h3>底线规则</h3></div>
+      <table class="grid">
+        <thead><tr><th style="width:26%">原则</th><th>落地方式</th></tr></thead>
+        <tbody>
+          <tr><td>不让人「什么都没有」</td><td>AI 失败保留规则结果；筛选失败保留输入和批次；解析失败保留正确行。</td></tr>
+          <tr><td>不自动派活</td><td>生成分配必须人点确认；冲突、重复先预览再写。</td></tr>
+          <tr><td>不静默截断 / 丢弃</td><td>截断说数量，解析失败说行号，低置信单独可见。</td></tr>
+          <tr><td>不猜关键业务规则</td><td>最终发布版本是否参与、缺陷是否写库，都由人显式选择。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+</main>
+
+<!-- 手工添加用例 -->
+<div class="mask" id="manual-mask" hidden>
+  <div class="dialog" role="dialog" aria-modal="true">
+    <h3>手工添加用例</h3>
+    <p class="sub">搜索范围是本版用例池；池外的基线用例选中后会先纳入本版。</p>
+    <div class="search-row">
+      <input id="manual-q" placeholder="输入编号 / 标题 / 模块，例如：冷启动">
+      <button class="btn">搜索</button>
+    </div>
+    <div class="table-wrap">
+      <table class="grid">
+        <thead><tr><th>编号</th><th>用例</th><th>模块</th><th>操作</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">C-0210</td><td>冷启动 - 低温环境启动耗时</td><td>冷启动 / 启动优化</td><td><button class="btn sm add-case" data-no="C-0210" data-title="冷启动 - 低温环境启动耗时" data-module="cold" data-mod="冷启动 / 启动优化">加入候选</button></td></tr>
+          <tr><td class="mono">C-0302</td><td>双人模式 - 观战席位切换</td><td>双人模式 / 观战</td><td><button class="btn sm add-case" data-no="C-0302" data-title="双人模式 - 观战席位切换" data-module="double" data-mod="双人模式 / 观战">加入候选</button></td></tr>
+          <tr><td class="mono">C-0401</td><td>结算 - 网络异常重试</td><td>结算 / 异常</td><td><button class="btn sm add-case" data-no="C-0401" data-title="结算 - 网络异常重试" data-module="settle" data-mod="结算 / 异常">加入候选</button></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="dialog-foot"><button class="btn" id="manual-close">关闭</button></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var stepButtons = Array.prototype.slice.call(document.querySelectorAll('.step-btn'));
+  var steps = Array.prototype.slice.call(document.querySelectorAll('.step'));
+  function goStep(n) {
+    stepButtons.forEach(function (b, i) { b.classList.toggle('active', i === n); });
+    steps.forEach(function (s, i) { s.classList.toggle('active', i === n); });
+    if (window.history && history.replaceState) {
+      try {
+        var url = new URL(window.location.href);
+        url.searchParams.set('step', n);
+        url.hash = '';
+        history.replaceState(null, '', url.toString());
+      } catch (err) { /* file:// 下个别浏览器限制，忽略即可 */ }
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  stepButtons.forEach(function (b) {
+    b.addEventListener('click', function () { goStep(Number(b.dataset.step)); });
+  });
+
+  var toastEl = document.getElementById('toast');
+  var toastTimer = 0;
+  function toast(text, ok) {
+    toastEl.textContent = text;
+    toastEl.classList.toggle('ok', !!ok);
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2600);
+  }
+
+  /* ----- 入口：版本类型 / 来源 ----- */
+  var typeRail = document.getElementById('type-rail');
+  typeRail.addEventListener('click', function (e) {
+    var btn = e.target.closest('button');
+    if (!btn) return;
+    Array.prototype.forEach.call(typeRail.children, function (b) {
+      b.classList.toggle('on', b === btn);
+    });
+    var isFinal = btn.dataset.type === 'final';
+    document.getElementById('final-tip').hidden = !isFinal;
+    var radios = document.querySelectorAll('input[name="src"]');
+    if (isFinal) {
+      radios[0].checked = true;
+      radios[1].disabled = true;
+      radios[2].disabled = true;
+    } else {
+      radios[1].disabled = false;
+      radios[2].disabled = false;
+      radios[1].checked = true;
+    }
+  });
+
+  document.getElementById('btn-create-ai').addEventListener('click', function () {
+    var isFinal = typeRail.querySelector('.on').dataset.type === 'final';
+    if (isFinal) {
+      toast('最终发布版本不参与智能筛选，已按全量带入创建');
+      return;
+    }
+    toast('版本 v1.3 已创建，正在打开筛选工作台…', true);
+    setTimeout(function () { goStep(1); }, 350);
+  });
+  document.getElementById('btn-entry-b').addEventListener('click', function () {
+    goStep(1);
+    toast('进入 v1.3 的筛选工作台（可复制上次批次）');
+  });
+
+  /* ----- 输入：tab 切换 ----- */
+  function bindTabs(rootId) {
+    var root = document.getElementById(rootId);
+    root.addEventListener('click', function (e) {
+      var btn = e.target.closest('button[data-pane]');
+      if (!btn || btn.disabled) return;
+      Array.prototype.forEach.call(root.children, function (b) {
+        b.classList.toggle('on', b === btn);
+      });
+      var panel = root.parentElement;
+      Array.prototype.forEach.call(panel.querySelectorAll('.pane'), function (p) {
+        p.classList.toggle('on', p.id === btn.dataset.pane);
+      });
+    });
+  }
+  bindTabs('cp-tabs');
+  bindTabs('bug-tabs');
+
+  document.getElementById('btn-run-select').addEventListener('click', function () {
+    setResultState('normal');
+    goStep(2);
+    toast('筛选完成：48 条候选，用时 0.8s', true);
+  });
+  document.getElementById('btn-save-draft').addEventListener('click', function () {
+    toast('草稿已保存到 v1.2');
+  });
+
+  /* ----- 结果：状态演示 ----- */
+  var stateSwitch = document.getElementById('state-switch');
+  var banner = document.getElementById('result-banner');
+  var layout = document.getElementById('result-layout');
+  var empty = document.getElementById('empty-state');
+  var foot = document.getElementById('result-foot');
+  var kpiTotal = document.getElementById('kpi-total');
+  var kpiHigh = document.getElementById('kpi-high');
+  var kpiMid = document.getElementById('kpi-mid');
+  var kpiLow = document.getElementById('kpi-low');
+  var kpiMod = document.getElementById('kpi-mod');
+  var chipIds = ['all', 'high', 'mid', 'low', 'adopted', 'excluded'];
+
+  function setBanner(html) { banner.innerHTML = html || ''; }
+  function setChips(values) {
+    chipIds.forEach(function (key, i) {
+      var el = document.getElementById('chip-' + key);
+      if (el) el.textContent = values[i];
+    });
+  }
+  function setResultState(state) {
+    Array.prototype.forEach.call(stateSwitch.children, function (b) {
+      b.className = b.dataset.state === state ? 'on' : '';
+      if (b.dataset.state === state) {
+        if (state === 'many' || state === 'noai') b.classList.add('warn');
+        if (state === 'empty') b.classList.add('bad');
+        if (state === 'normal') b.classList.add('info');
+      }
+    });
+    layout.classList.toggle('empty-mode', state === 'empty');
+    empty.hidden = state !== 'empty';
+    foot.hidden = state === 'empty';
+    if (state === 'normal') {
+      kpiTotal.textContent = '48'; kpiHigh.textContent = '21';
+      kpiMid.textContent = '19'; kpiLow.textContent = '8';
+      kpiMod.innerHTML = '5<em>/ 5</em>';
+      setChips([48, 21, 19, 8, 38, 4]);
+      setBanner('');
+    } else if (state === 'many') {
+      kpiTotal.textContent = '186'; kpiHigh.textContent = '24';
+      kpiMid.textContent = '98'; kpiLow.textContent = '64';
+      kpiMod.innerHTML = '5<em>/ 5</em>';
+      setChips([186, 24, 98, 64, 150, 6]);
+      setBanner('<div class="info-banner"><span><b>候选 186 条，超过建议上限 150；</b>已按分数保留前 150 条，截断 36 条。可查看全部，或调高阈值 / 设每模块上限。</span></div>');
+    } else if (state === 'noai') {
+      kpiTotal.textContent = '41'; kpiHigh.textContent = '15';
+      kpiMid.textContent = '18'; kpiLow.textContent = '8';
+      kpiMod.innerHTML = '4<em>/ 5</em>';
+      setChips([41, 15, 18, 8, 33, 3]);
+      setBanner('<div class="warn-banner"><span><b>AI 未启用 / 本次超时，已用规则结果完成筛选。</b>不影响继续确认；可稍后重试 AI 重排（只改排序和理由，不改名单）。</span></div>');
+    } else {
+      kpiTotal.textContent = '0'; kpiHigh.textContent = '0';
+      kpiMid.textContent = '0'; kpiLow.textContent = '0';
+      kpiMod.innerHTML = '0<em>/ 5</em>';
+      setChips([0, 0, 0, 0, 0, 0]);
+      setBanner('');
+    }
+  }
+  stateSwitch.addEventListener('click', function (e) {
+    var btn = e.target.closest('button');
+    if (!btn) return;
+    setResultState(btn.dataset.state);
+  });
+
+  /* ----- 结果：筛选与决策 ----- */
+  var body = document.getElementById('cand-body');
+  var confFilter = 'all';
+  var moduleFilter = 'all';
+
+  function rows() { return Array.prototype.slice.call(body.querySelectorAll('tr')); }
+
+  function applyFilter() {
+    rows().forEach(function (tr) {
+      var okConf = confFilter === 'all' ||
+        (confFilter === 'adopted' && tr.dataset.decision === 'adopted') ||
+        (confFilter === 'excluded' && tr.dataset.decision === 'excluded') ||
+        tr.dataset.conf === confFilter;
+      var okMod = moduleFilter === 'all' || tr.dataset.module === moduleFilter;
+      tr.style.display = (okConf && okMod) ? '' : 'none';
+    });
+  }
+
+  function refreshCounts() {
+    var adopted = 0, pending = 0, excluded = 0;
+    rows().forEach(function (tr) {
+      var d = tr.dataset.decision;
+      if (d === 'adopted') adopted++;
+      else if (d === 'excluded') excluded++;
+      else pending++;
+      tr.classList.toggle('adopted', d === 'adopted');
+      tr.classList.toggle('excluded', d === 'excluded');
+      var ok = tr.querySelector('.ok');
+      var no = tr.querySelector('.no');
+      if (ok) ok.textContent = d === 'adopted' ? '已采纳' : '采纳';
+      if (no) no.textContent = d === 'excluded' ? '已排除' : '排除';
+    });
+    document.getElementById('foot-adopt').textContent = adopted;
+    document.getElementById('foot-pending').textContent = pending;
+    document.getElementById('foot-exclude').textContent = excluded;
+  }
+
+  body.addEventListener('click', function (e) {
+    var ok = e.target.closest('.ok');
+    var no = e.target.closest('.no');
+    var tr = e.target.closest('tr');
+    if (!tr) return;
+    if (ok) {
+      tr.dataset.decision = tr.dataset.decision === 'adopted' ? 'pending' : 'adopted';
+      refreshCounts(); applyFilter();
+    } else if (no) {
+      tr.dataset.decision = tr.dataset.decision === 'excluded' ? 'pending' : 'excluded';
+      refreshCounts(); applyFilter();
+    }
+  });
+
+  document.getElementById('conf-chips').addEventListener('click', function (e) {
+    var chip = e.target.closest('.chip');
+    if (!chip) return;
+    confFilter = chip.dataset.conf;
+    Array.prototype.forEach.call(this.children, function (c) {
+      c.classList.toggle('on', c === chip);
+    });
+    applyFilter();
+  });
+
+  document.getElementById('mod-list').addEventListener('click', function (e) {
+    var item = e.target.closest('.mod-item');
+    if (!item) return;
+    moduleFilter = item.dataset.module;
+    Array.prototype.forEach.call(this.children, function (c) {
+      c.classList.toggle('on', c === item);
+    });
+    applyFilter();
+  });
+
+  document.getElementById('btn-adopt-high').addEventListener('click', function () {
+    var n = 0;
+    rows().forEach(function (tr) {
+      if (tr.dataset.conf === 'high' && tr.dataset.decision !== 'adopted') {
+        tr.dataset.decision = 'adopted';
+        n++;
+      }
+    });
+    refreshCounts(); applyFilter();
+    toast(n ? ('已采纳 ' + n + ' 条高置信用例') : '高置信用例已全部采纳', true);
+  });
+
+  document.getElementById('empty-back').addEventListener('click', function () { goStep(1); });
+
+  /* ----- 手工添加 ----- */
+  var mask = document.getElementById('manual-mask');
+  document.getElementById('btn-manual').addEventListener('click', function () { mask.hidden = false; });
+  document.getElementById('manual-close').addEventListener('click', function () { mask.hidden = true; });
+  mask.addEventListener('click', function (e) { if (e.target === mask) mask.hidden = true; });
+
+  mask.addEventListener('click', function (e) {
+    var btn = e.target.closest('.add-case');
+    if (!btn) return;
+    var tr = document.createElement('tr');
+    tr.dataset.conf = 'mid';
+    tr.dataset.module = btn.dataset.module;
+    tr.dataset.decision = 'adopted';
+    tr.dataset.manual = '1';
+    tr.innerHTML =
+      '<td class="case-cell"><span class="case-no">' + btn.dataset.no + '</span>' +
+      '<div class="case-title">' + btn.dataset.title + '</div></td>' +
+      '<td>' + btn.dataset.mod + '</td>' +
+      '<td><span class="tag violet">手工</span></td>' +
+      '<td><div class="ev-chips"><span class="ev man">手工添加</span></div>' +
+      '<div class="reason">人工补入，不计入自动分；生成分配时会一起纳入本版。</div></td>' +
+      '<td><span class="tag violet">手工</span></td>' +
+      '<td><div class="row-act"><button class="btn sm ok">已采纳</button>' +
+      '<button class="btn sm danger no">排除</button></div></td>';
+    body.appendChild(tr);
+    refreshCounts(); applyFilter();
+    mask.hidden = true;
+    toast('已加入候选：' + btn.dataset.no, true);
+  });
+
+  document.getElementById('btn-export').addEventListener('click', function () {
+    toast('已导出当前候选 CSV（原型不产生文件）');
+  });
+  document.getElementById('btn-next-assign').addEventListener('click', function () { goStep(3); });
+  document.getElementById('btn-back-result').addEventListener('click', function () { goStep(2); });
+  document.getElementById('btn-confirm-assign').addEventListener('click', function () {
+    toast('已生成 44 条分配，跳过 2 条，冲突 1 条', true);
+  });
+
+  document.getElementById('method-row').addEventListener('click', function (e) {
+    var m = e.target.closest('.method');
+    if (!m) return;
+    Array.prototype.forEach.call(this.querySelectorAll('.method'), function (b) {
+      b.classList.toggle('on', b === m);
+    });
+  });
+
+  refreshCounts();
+  applyFilter();
+  setResultState('normal');
+  var qs = new URLSearchParams(window.location.search || '');
+  var st = qs.get('state');
+  if (st === 'empty' || st === 'many' || st === 'noai') setResultState(st);
+  var stepParam = qs.get('step');
+  var initial = /^#step-([0-4])$/.exec(window.location.hash || '');
+  if (stepParam !== null && /^[0-4]$/.test(stepParam)) {
+    goStep(Number(stepParam));
+  } else if (initial) {
+    goStep(Number(initial[1]));
+  }
+  window.scrollTo(0, 0);
+})();
+</script>
+</body>
+</html>
