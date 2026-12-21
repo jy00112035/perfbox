@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.1</title>
+<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.2</title>
 <style>
   :root {
     --bg: #f5f7fa;
@@ -137,6 +137,14 @@
     color: #475569; background: #f8fafc; border-bottom: 1px solid var(--line); white-space: nowrap; }
   table.grid td { padding: 7px 8px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
   table.grid tr:hover td { background: #fbfdff; }
+  .map-table td { padding: 5px 6px; vertical-align: middle; }
+  .map-table select { height: 24px; max-width: 132px; padding: 0 5px; border: 1px solid #d8e0ea;
+    border-radius: 5px; background: #fff; font-family: inherit; font-size: 11px; color: #334155; }
+  .cp-table td { font-size: 11.5px; }
+  .cp-table td:first-child, .cp-table th:first-child { width: 56px; white-space: nowrap; }
+  .cp-table td:nth-child(4), .cp-table th:nth-child(4) { width: 42px; white-space: nowrap; }
+  .cp-table td:last-child, .cp-table th:last-child { width: 86px; }
+  .cp-table .tag { font-size: 10px; padding: 0 5px; }
   .table-wrap { overflow: auto; border: 1px solid var(--line-soft); border-radius: 9px; }
 
   /* ---------- 标注 ---------- */
@@ -417,7 +425,7 @@
   <div class="pb-brand">
     <span class="pb-dot"></span>
     <div>
-      <h1>版本用例智能筛选 · 页面原型 v0.1</h1>
+      <h1>版本用例智能筛选 · 页面原型 v0.2</h1>
       <p>中间迭代版本 · 修改点 + 合入缺陷 → 候选用例 → 人工确认 → 生成分配</p>
     </div>
   </div>
@@ -443,7 +451,7 @@
   <section class="step active" id="step-0">
     <div class="step-head">
       <h2>入口放在哪一步</h2>
-      <p>结论：创建版本流程里放主入口，版本详情放回访入口；基线版本、最终发布版本都不出现。</p>
+      <p>结论：创建版本时放主入口，版本详情放回访入口；基线版本、最终 release 都不出现。</p>
     </div>
 
     <div class="entry-grid">
@@ -469,7 +477,7 @@
               <tr><td>V1.0</td><td><span class="tag blue">基线</span></td><td>128</td><td>—</td><td>使用中</td></tr>
               <tr><td>v1.1</td><td><span class="tag">迭代</span></td><td>96</td><td>12</td><td>使用中</td></tr>
               <tr><td>v1.2</td><td><span class="tag">迭代</span></td><td>126</td><td>8</td><td>使用中</td></tr>
-              <tr><td>v2.0</td><td><span class="tag amber">最终发布</span></td><td>128</td><td>0</td><td>未开始</td></tr>
+              <tr><td>v2.0</td><td><span class="tag amber">最终 release</span></td><td>128</td><td>0</td><td>未开始</td></tr>
             </tbody>
           </table>
 
@@ -480,9 +488,13 @@
               <input value="v1.3" style="height:30px;padding:0 9px;border:1px solid #d8e0ea;border-radius:6px;width:120px;font-family:inherit;font-size:12px">
               <label class="fl" style="min-width:auto">版本类型</label>
               <div class="rail" id="type-rail">
-                <button class="on" data-type="iter">迭代版本</button>
-                <button data-type="final">最终发布版本</button>
+                <button class="on" data-type="iter">中间迭代</button>
+                <button data-type="final">最终 release</button>
               </div>
+            </div>
+            <div class="nv-row" style="margin-top:-2px">
+              <label class="fl"></label>
+              <span class="hint">版本类型创建时选定并保存，创建后只读</span>
             </div>
             <div class="nv-row" style="align-items:flex-start">
               <label class="fl" style="padding-top:2px">用例来源</label>
@@ -494,15 +506,15 @@
             </div>
             <div class="nv-row" style="margin-bottom:0">
               <button class="btn primary" id="btn-create-ai">创建并挑选用例</button>
-              <span class="inline-tip" id="final-tip" hidden>最终发布版本按全量回归，不做智能筛选</span>
+              <span class="inline-tip" id="final-tip" hidden>最终 release 按全量回归，不出现智能筛选入口</span>
             </div>
           </div>
 
           <div class="anno">
-            <i class="num">1</i><b>入口 A（推荐主入口）</b>：新建版本这一步选「按修改点智能挑选」。默认仍是全量带入，不改变老习惯；只有选了智能挑选才会进入工作台，且创建时不再默认拉全部基线用例。
+            <i class="num">1</i><b>入口 A（推荐主入口）</b>：新建版本时先选版本类型，再选「按修改点智能挑选」。默认仍是全量带入，不改变老习惯；只有选了智能挑选才会进入工作台，且创建时不再默认拉全部基线用例。
           </div>
           <div class="anno gray">
-            <i class="num">3</i><b>边界</b>：基线版本没有这个选项；选了「最终发布版本」后，用例来源只剩全量带入，并显示说明。
+            <i class="num">3</i><b>边界</b>：基线版本没有这个选项；选「最终 release」后，用例来源只剩全量带入，且版本创建后类型只读，避免中途改口径。
           </div>
         </div>
       </div>
@@ -574,7 +586,7 @@
   <section class="step" id="step-1">
     <div class="step-head">
       <h2>把修改点和合入缺陷交给系统</h2>
-      <p>支持粘贴和 Excel / CSV；先解析预览，确认后再筛选。</p>
+      <p>修改点支持粘贴 / Excel；缺陷必须上传客户系统导出文件，先做字段映射和校验。</p>
     </div>
 
     <div class="ctx-bar">
@@ -584,7 +596,7 @@
       <span class="sep"></span>
       <span><span class="k">本版用例池</span> <span class="v">126</span> 条 <span class="muted">（基线 118 + 本版新增 8）</span></span>
       <span class="sep"></span>
-      <span><span class="k">筛选模式</span> <span class="tag">规则打底</span> <span class="muted">AI 未启用</span></span>
+      <span><span class="k">筛选模式</span> <span class="tag">规则</span> <span class="muted">外部大模型未配置 key</span></span>
     </div>
 
     <div class="io-grid">
@@ -602,11 +614,11 @@
         <div class="pane on" id="cp-paste">
           <textarea class="paste-area" spellcheck="false">CP-01  冷启动首帧耗时优化            冷启动 / 启动优化      优化   REQ-221
 CP-02  家庭账号切换后体感动作漂移修复   账号与切换 / 登录态     修复   BUG-000231
-CP-03  新增双人接力模式（入口/计分/结算） 双人模式 / 玩法        新增   REQ-245
+CP-03  新增双人接力模式（入口/计分/结算） 双人模式/玩法 + 双人模式/结算  新增   REQ-245
 CP-04  结算页文案与按钮改版            结算 / UI             优化   REQ-247
 CP-05  手柄断连重连逻辑调整            设备连接 / 手柄         修复   BUG-000244
 CP-06  隐私协议弹窗补齐                启动 / 合规            新增   REQ-250</textarea>
-          <p class="hint" style="margin-top:6px">一行一条，支持「编号 标题 模块 类型 关联单号」，字段缺失会尽量猜；解析失败的行会单独标出来，不丢整批。</p>
+          <p class="hint" style="margin-top:6px">一行一条，支持「编号 标题 模块 类型 关联单号」；<b>一条修改点可填多个模块</b>（用 + 或逗号分隔），每个模块都会参与召回。解析失败的行单独标出，不丢整批。</p>
         </div>
         <div class="pane" id="cp-file">
           <div class="file-drop">
@@ -621,77 +633,104 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
         </div>
 
         <div style="margin-top:12px">
-          <div class="panel-head"><h3 style="font-size:12px">解析预览</h3><span class="hint">模块可手工改，改了才能参与召回</span></div>
+          <div class="panel-head"><h3 style="font-size:12px">解析预览</h3><span class="hint">模块可多个、可手工增删，改了才参与召回</span></div>
           <div class="table-wrap">
-            <table class="grid">
+            <table class="grid cp-table">
               <thead><tr><th>编号</th><th>修改点</th><th>识别模块</th><th>类型</th><th>关联</th><th>状态</th></tr></thead>
               <tbody>
                 <tr><td class="mono">CP-01</td><td>冷启动首帧耗时优化</td><td>冷启动 / 启动优化</td><td>优化</td><td>REQ-221</td><td><span class="tag green">已识别</span></td></tr>
                 <tr><td class="mono">CP-02</td><td>家庭账号切换后体感动作漂移修复</td><td>账号与切换 / 登录态</td><td>修复</td><td><span class="ev bug">BUG-000231</span></td><td><span class="tag green">已识别</span></td></tr>
-                <tr><td class="mono">CP-03</td><td>新增双人接力模式（入口/计分/结算）</td><td>双人模式 / 玩法</td><td>新增</td><td>REQ-245</td><td><span class="tag green">已识别</span></td></tr>
+                <tr><td class="mono">CP-03</td><td>新增双人接力模式（入口/计分/结算）</td><td><span class="tag blue">双人模式 / 玩法</span> <span class="tag blue">双人模式 / 结算</span> <button class="btn sm" title="继续添加模块">+</button></td><td>新增</td><td>REQ-245</td><td><span class="tag green">已识别 2 个模块</span></td></tr>
                 <tr><td class="mono">CP-04</td><td>结算页文案与按钮改版</td><td>结算 / UI</td><td>优化</td><td>REQ-247</td><td><span class="tag green">已识别</span></td></tr>
                 <tr><td class="mono">CP-05</td><td>手柄断连重连逻辑调整</td><td>设备连接 / 手柄</td><td>修复</td><td><span class="ev bug">BUG-000244</span></td><td><span class="tag green">已识别</span></td></tr>
                 <tr><td class="mono">CP-06</td><td>隐私协议弹窗补齐</td><td>启动 / 合规</td><td>新增</td><td>REQ-250</td><td><span class="tag green">已识别</span></td></tr>
               </tbody>
             </table>
           </div>
+          <div class="info-banner" style="margin-top:8px">
+            <span><b>CP-03 填了 2 个模块</b>：两个模块都会参与召回；同一用例只出现一次，理由里合并展示命中的模块。</span>
+          </div>
         </div>
       </div>
-
-      <!-- 缺陷 -->
       <div class="panel" style="margin-top:0">
         <div class="panel-head">
           <h3>合入缺陷清单</h3>
-          <span class="hint">8 条 · 已关联 5 条</span>
-        </div>
-        <div class="tabs" id="bug-tabs">
-          <button class="on" data-pane="bug-local">本系统缺陷</button>
-          <button data-pane="bug-file">外部导出文件</button>
-          <button data-pane="bug-paste">粘贴</button>
-        </div>
-        <div class="pane on" id="bug-local">
-          <div class="hint" style="margin-bottom:7px">输入来源：
-            <select style="height:26px;border:1px solid #d8e0ea;border-radius:6px;font-family:inherit;font-size:11.5px">
-              <option>本系统缺陷（按合入版本）</option>
-              <option>外部缺陷系统导出</option>
-              <option>手工粘贴</option>
-            </select>
-            <span class="muted">外部清单没有 case_id，只能靠模块/编号/标题匹配</span>
-          </div>
-          <div class="table-wrap">
-            <table class="grid">
-              <thead><tr><th>单号</th><th>标题</th><th>模块</th><th>严重级</th><th>合入</th><th>匹配</th></tr></thead>
-              <tbody>
-                <tr><td class="mono">BUG-000231</td><td>家庭账号切换后动作漂移</td><td>账号与切换 / 登录态</td><td><span class="tag red">严重</span></td><td>v1.2</td><td><span class="tag green">已关联 C-0142</span></td></tr>
-                <tr><td class="mono">BUG-000244</td><td>手柄断连后不自动重连</td><td>设备连接 / 手柄</td><td><span class="tag amber">一般</span></td><td>v1.2</td><td><span class="tag green">已关联 C-0087</span></td></tr>
-                <tr><td class="mono">BUG-000229</td><td>首次进入大厅黑屏约 2 秒</td><td>冷启动 / 大厅</td><td><span class="tag red">严重</span></td><td>v1.2</td><td><span class="tag blue">同模块</span></td></tr>
-                <tr><td class="mono">BUG-000237</td><td>双人模式结算分数错误</td><td style="color:var(--amber)">未识别</td><td><span class="tag amber">一般</span></td><td>v1.2</td><td><span class="tag amber">待指定</span></td></tr>
-                <tr><td class="mono">BUG-000219</td><td>隐私弹窗关闭后重复弹出</td><td>启动 / 合规</td><td><span class="tag amber">一般</span></td><td>v1.2</td><td><span class="tag green">已关联 C-0170</span></td></tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="hint" style="margin-top:6px">共 8 条，表格展示 5 条；「待指定」的行需要补模块或用例编号，否则不参与召回。</p>
-        </div>
-        <div class="pane" id="bug-file">
-          <div class="file-drop"><b>选择缺陷系统导出的 .xlsx / .csv</b><br>列名支持中英文别名；单号、标题必填<small>导入后可选择「只作为本次输入」或「同时写入缺陷库」</small></div>
-        </div>
-        <div class="pane" id="bug-paste">
-          <textarea class="paste-area" spellcheck="false">BUG-000231  家庭账号切换后动作漂移   账号与切换/登录态   严重
-BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般</textarea>
+          <span class="hint">客户缺陷系统导出 · 12 行</span>
         </div>
 
-        <div class="sum-strip">
-          <span>修改点 <b>6</b></span><span class="dot-sep"></span>
-          <span>缺陷 <b>8</b></span><span class="dot-sep"></span>
-          <span>命中模块 <b>5</b></span><span class="dot-sep"></span>
-          <span>直接关联用例 <b>5</b></span><span class="dot-sep"></span>
-          <span>待人工处理 <b>3</b></span>
+        <div class="file-drop" style="text-align:left;padding:10px 12px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="tag green">已读取</span>
+            <b class="mono">bugfix_export_v1.3.xlsx</b>
+            <span class="muted">12 行 · 9 列</span>
+            <span style="margin-left:auto;display:flex;gap:6px">
+              <button class="btn sm">重新选择</button>
+              <button class="btn sm">下载模板</button>
+            </span>
+          </div>
+          <small>只读导入：仅用于本次筛选用例，不写入缺陷库、不生成回归任务</small>
         </div>
 
-        <div class="warn-banner">
-          <span><b>2 条修改点没有模块</b>，已按标题关键词猜为「冷启动」「结算」；<b>1 条缺陷模块为空</b>。建议补全后再筛选，召回质量会明显更好。</span>
+        <div class="sum-strip" style="margin-top:10px">
+          <span>字段匹配 <b>8</b>/9</span><span class="dot-sep"></span>
+          <span>通过 <b>10</b></span><span class="dot-sep"></span>
+          <span>警告 <b style="color:var(--amber)">1</b></span><span class="dot-sep"></span>
+          <span>错误 <b style="color:var(--red)">1</b></span>
+        </div>
+
+        <div class="panel-head" style="margin-top:10px;margin-bottom:6px">
+          <h3 style="font-size:12px">字段映射预览</h3>
+          <span class="hint">必填未映射时不能开始筛选</span>
+        </div>
+        <div class="table-wrap">
+          <table class="grid map-table">
+            <thead><tr><th>系统字段</th><th>必填</th><th>源列</th><th>示例值</th><th>校验</th></tr></thead>
+            <tbody>
+              <tr><td>缺陷单号</td><td><span class="tag red">是</span></td><td><select><option>Bug ID</option><option>缺陷编号</option><option>不使用</option></select></td><td class="mono">BUG-000231</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>缺陷标题</td><td><span class="tag red">是</span></td><td><select><option>Summary</option><option>标题</option><option>不使用</option></select></td><td>家庭账号切换后动作漂移</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>模块</td><td><span class="tag amber">建议</span></td><td><select><option>Module</option><option>所属模块</option><option>不使用</option></select></td><td>账号与切换 / 登录态</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>合入版本</td><td><span class="tag amber">建议</span></td><td><select><option>Fix Version</option><option>合入版本</option><option>不使用</option></select></td><td>v1.3</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>关联用例编号</td><td><span class="tag">否</span></td><td><select><option>Case No</option><option>用例编号</option><option>不使用</option></select></td><td class="mono">C-0142</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>严重级</td><td><span class="tag">否</span></td><td><select><option>Priority</option><option>严重程度</option><option>不使用</option></select></td><td>严重</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>状态</td><td><span class="tag">否</span></td><td><select><option>Status</option><option>状态</option><option>不使用</option></select></td><td>已关闭</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>出问题版本</td><td><span class="tag">否</span></td><td><select><option>不使用</option><option>Found Version</option></select></td><td>—</td><td><span class="tag gray">忽略</span></td></tr>
+              <tr><td>处理人</td><td><span class="tag">否</span></td><td><select><option>Assignee</option><option>处理人</option><option>不使用</option></select></td><td>李娜</td><td><span class="tag green">已匹配</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="warn-banner" style="margin-top:8px">
+          <span><b>第 7 行</b> 缺陷单号为空，默认跳过；<b>第 9 行</b> 模块为空，可继续但只能按标题匹配，置信度会降档。其余 10 行通过。</span>
+        </div>
+
+        <div class="panel-head" style="margin-top:10px;margin-bottom:6px">
+          <h3 style="font-size:12px">数据预览</h3>
+          <span class="hint">只展示前 4 行</span>
+        </div>
+        <div class="table-wrap">
+          <table class="grid">
+            <thead><tr><th>单号</th><th>标题</th><th>模块</th><th>合入</th><th>关联用例</th><th>校验</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">BUG-000231</td><td>家庭账号切换后动作漂移</td><td>账号与切换 / 登录态</td><td>v1.3</td><td class="mono">C-0142</td><td><span class="tag green">通过</span></td></tr>
+              <tr><td class="mono">BUG-000244</td><td>手柄断连后不自动重连</td><td>设备连接 / 手柄</td><td>v1.3</td><td class="mono">C-0087</td><td><span class="tag green">通过</span></td></tr>
+              <tr><td class="mono">BUG-000237</td><td>双人模式结算分数错误</td><td style="color:var(--amber)">未识别</td><td>v1.3</td><td class="muted">—</td><td><span class="tag amber">警告</span></td></tr>
+              <tr><td class="mono">BUG-000219</td><td>隐私弹窗关闭后重复弹出</td><td>启动 / 合规</td><td>v1.3</td><td class="mono">C-0170</td><td><span class="tag green">通过</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="info-banner" style="margin-top:8px">
+          <span>导入的缺陷只存在本次筛选里：<b>不会写入缺陷库</b>，不会生成回归任务，也不进缺陷统计；同号本地缺陷只读来做历史关联。</span>
         </div>
       </div>
+    </div>
+
+    <div class="sum-strip" style="margin-top:0">
+      <span>修改点 <b>6</b> 条</span><span class="dot-sep"></span>
+      <span>导入缺陷 <b>12</b> 行（有效 11）</span><span class="dot-sep"></span>
+      <span>命中模块 <b>6</b></span><span class="dot-sep"></span>
+      <span>直接关联用例 <b>5</b></span><span class="dot-sep"></span>
+      <span>待人工处理 <b>2</b></span>
     </div>
 
     <div class="boundary-grid">
@@ -702,17 +741,16 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
       </div>
       <div class="boundary">
         <h4>没有合入缺陷怎么办</h4>
-        <p>按修改点正常筛选，历史缺陷线索用不上；提示测试负责人重点复核新增功能相关模块。</p>
+        <p>按修改点正常筛选，历史缺陷线索用不上；提示测试负责人重点复核新增功能相关模块。也可以只导缺陷、不填修改点。</p>
         <div class="btns"><button class="btn sm primary">开始筛选</button><span class="tag">允许</span></div>
       </div>
     </div>
 
     <div class="anno">
-      <i class="num">2</i><b>关键交互</b>：修改点、缺陷的解析都在本地完成，先出预览表再让人确认；不会「点了上传就直接跑 AI」。字段不完整时标黄，不静默丢弃。
+      <i class="num">2</i><b>关键交互</b>：缺陷走「上传 → 字段映射 → 校验预览」三步，必填列没映射就不让开始；错误行可跳过，不整批丢弃。修改点和缺陷的解析都在本地完成，确认后才跑筛选。
     </div>
     <div class="anno gray">
-      <i class="num">3</i><b>边界</b>：外部缺陷系统直连放二期；MVP 只吃粘贴和文件，避免被对方接口和网络策略卡住。
-    </div>
+      <i class="num">3</i><b>边界</b>：客户缺陷不做系统直连；导入行只用于本次筛选，不写缺陷库、不生成回归任务。缺陷描述只参与本地关键词匹配，不发给外部 AI。</div>
 
     <div class="footer-actions">
       <button class="btn" id="btn-save-draft">存草稿</button>
@@ -726,12 +764,13 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
   <section class="step" id="step-2">
     <div class="step-head">
       <h2>候选用例：为什么选它、有多确定</h2>
-      <p>规则给出候选和分数，AI 只负责重排和写理由；采纳、排除、补录都由人决定。</p>
+      <p>规则先出候选；AI 通过外部大模型只做重排和写理由，没配 key 或超时自动回落。</p>
     </div>
 
     <div class="result-top">
-      <span class="batch-meta">批次 <b>#S-20261221-01</b> · 模式 <span class="tag">规则打底</span> · 用时 0.8s · 输入 6 修改点 + 8 缺陷</span>
+      <span class="batch-meta">批次 <b>#S-20261221-01</b> · 模式 <span class="tag">规则</span> <span class="tag amber">AI 未配置 key</span> · 用时 0.8s · 输入 6 修改点 + 12 缺陷</span>
       <span class="spacer" style="flex:1"></span>
+      <button class="btn sm" id="btn-ai-settings">AI 设置</button>
       <span class="hint">切换状态演示：</span>
       <div class="state-switch" id="state-switch">
         <button class="on" data-state="normal">正常</button>
@@ -808,7 +847,7 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
                 <td class="case-cell"><span class="case-no">C-0155</span><div class="case-title">双人模式 - 双人接力计分与结算</div></td>
                 <td>双人模式 / 玩法</td>
                 <td><span class="conf high">88<small>%</small></span><div class="conf-bar"><i style="width:88%"></i></div></td>
-                <td><div class="ev-chips"><span class="ev cp">CP-03 新增功能</span><span class="ev">本版新增用例</span></div><div class="reason">修改点新增双人模式，本版已新增对应用例，优先验证。</div></td>
+                <td><div class="ev-chips"><span class="ev cp">CP-03 命中 2 个模块</span><span class="ev">本版新增用例</span></div><div class="reason">修改点同时覆盖玩法和结算，这条用例两边都验；同一用例只出现一次。</div></td>
                 <td><span class="tag green">本版新增</span></td>
                 <td><div class="row-act"><button class="btn sm ok">采纳</button><button class="btn sm danger no">排除</button></div></td>
               </tr>
@@ -981,10 +1020,10 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
 
     <div class="fallback-grid">
       <div class="fb-card warn">
-        <div class="fb-head"><h4>AI 未配置 / 超时 / 报错</h4><span class="tag amber">降级</span></div>
-        <p class="fb-cond">触发：未开启大模型、请求超时 30s、模型返回不合规。</p>
-        <div class="fb-mock"><b>提示：</b>AI 超时，已用规则结果完成本次筛选。<br><span class="muted">模式：规则打底 · 可重试 AI</span></div>
-        <p class="fb-next">系统：保留规则候选，批次标 <span class="mono">rule_fallback</span>。<br><span>用户：直接确认，或点重试；不会卡在空白页。</span></p>
+        <div class="fb-head"><h4>AI 未配置 / 超时 / 鉴权失败</h4><span class="tag amber">降级</span></div>
+        <p class="fb-cond">触发：没填 key、未启用、30 秒超时、401/403/429、返回不合规。</p>
+        <div class="fb-mock"><b>提示：</b>AI 鉴权失败 / 超时，已回落规则结果。<br><span class="muted">模式：规则 · 批次标 ai_status=none / ai_fallback</span></div>
+        <p class="fb-next">系统：先出规则结果，AI 只重排；失败不写半成品，key 不回显、不落日志。<br><span>用户：补 key 或重试，也可直接确认规则结果。</span></p>
       </div>
 
       <div class="fb-card info">
@@ -1008,18 +1047,18 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
         <p class="fb-next">系统：只记录反馈，不自动改权重。<br><span>用户：排除、补模块后重筛、手工加用例。</span></p>
       </div>
 
-      <div class="fb-card neutral">
-        <div class="fb-head"><h4>没有修改点</h4><span class="tag">降级输入</span></div>
-        <p class="fb-cond">触发：只拿到合入缺陷清单。</p>
-        <div class="fb-mock"><b>提示：</b>本次没有修改点，可能漏掉新增功能；置信度最高为「中」。</div>
-        <p class="fb-next">系统：仍按缺陷召回，标记输入缺口。<br><span>用户：复核高/中置信，必要时手工补。</span></p>
+      <div class="fb-card bad">
+        <div class="fb-head"><h4>字段映射 / 校验不通过</h4><span class="tag red">阻断</span></div>
+        <p class="fb-cond">触发：必填列未映射、必填单元格为空、文件格式/编码错误。</p>
+        <div class="fb-mock"><b>缺陷单号未映射，无法开始筛选。</b><br><span class="muted">或：12 行中第 7 行单号为空，可跳过该行继续。</span></div>
+        <p class="fb-next">系统：必填未映射直接阻断；错误行默认跳过；文件错误要求重新导出。<br><span>用户：补映射、改文件、或跳过错误行。</span></p>
       </div>
 
       <div class="fb-card neutral">
-        <div class="fb-head"><h4>没有合入缺陷</h4><span class="tag">降级输入</span></div>
-        <p class="fb-cond">触发：只有修改点，缺陷清单未提供。</p>
-        <div class="fb-mock"><b>提示：</b>历史缺陷线索用不上，回归优先级可能偏低。</div>
-        <p class="fb-next">系统：按修改点召回，置信度上限「中」。<br><span>用户：补缺陷清单后重跑，或接受并复核。</span></p>
+        <div class="fb-head"><h4>缺修改点 / 缺缺陷</h4><span class="tag">降级输入</span></div>
+        <p class="fb-cond">触发：只拿到一边输入。</p>
+        <div class="fb-mock"><b>没有修改点：</b>可能漏掉新增功能，置信度最高为「中」。<br><b>没有缺陷：</b>历史缺陷线索用不上，回归优先级可能偏低。</div>
+        <p class="fb-next">系统：允许单边筛选，并在批次标记输入缺口。<br><span>用户：复核中/高置信，必要时手工补；两边都空见下一张。</span></p>
       </div>
 
       <div class="fb-card neutral">
@@ -1030,10 +1069,10 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
       </div>
 
       <div class="fb-card warn">
-        <div class="fb-head"><h4>解析失败 / 断网 / 重启</h4><span class="tag amber">可恢复</span></div>
-        <p class="fb-cond">触发：文件格式不对、行字段缺失、筛选途中服务重启。</p>
-        <div class="fb-mock">第 4、7 行解析失败：缺少标题。其余 12 行已解析，可 <b>跳过错误行继续</b>。</div>
-        <p class="fb-next">系统：批次状态「未完成，可重试」，已存输入不丢。<br><span>用户：改行后重试，或先跳过。</span></p>
+        <div class="fb-head"><h4>筛选途中断网 / 服务重启</h4><span class="tag amber">可恢复</span></div>
+        <p class="fb-cond">触发：批次跑到一半服务重启、浏览器断网。</p>
+        <div class="fb-mock">批次状态：<b>未完成，可重试</b>。已录入的修改点、导入缺陷和映射都还在。</div>
+        <p class="fb-next">系统：不生成半批候选，保留输入与导入记录。<br><span>用户：点重试；已完成的批次不受影响。</span></p>
       </div>
     </div>
 
@@ -1045,7 +1084,7 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
           <tr><td>不让人「什么都没有」</td><td>AI 失败保留规则结果；筛选失败保留输入和批次；解析失败保留正确行。</td></tr>
           <tr><td>不自动派活</td><td>生成分配必须人点确认；冲突、重复先预览再写。</td></tr>
           <tr><td>不静默截断 / 丢弃</td><td>截断说数量，解析失败说行号，低置信单独可见。</td></tr>
-          <tr><td>不猜关键业务规则</td><td>最终发布版本是否参与、缺陷是否写库，都由人显式选择。</td></tr>
+          <tr><td>不猜关键业务规则</td><td>版本类型创建时必选；最终 release 不参与筛选；导入缺陷只读、不写库；AI 开关与地址由管理员显式配置。</td></tr>
         </tbody>
       </table>
     </div>
@@ -1073,6 +1112,31 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
       </table>
     </div>
     <div class="dialog-foot"><button class="btn" id="manual-close">关闭</button></div>
+  </div>
+</div>
+
+<!-- AI 设置 -->
+<div class="mask" id="ai-mask" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" style="width:min(560px,100%)">
+    <h3>AI 设置（外部大模型 API）</h3>
+    <p class="sub">未配置 key、超时或鉴权失败时自动回落规则结果，不影响筛选与分配。</p>
+    <div class="danger-banner" style="margin-top:0">
+      <span>启用后，修改点/缺陷的<b>编号、标题、模块摘要</b>会发送到局域网外的模型服务；不发送日志、截图、人员信息和用例步骤全文。</span>
+    </div>
+    <div class="field" style="margin-top:10px"><span>API 地址</span><input value="https://api.example.com/v1/chat/completions"></div>
+    <div class="field" style="margin-top:8px"><span>模型名</span><input value="customer-llm-chat"></div>
+    <div class="field" style="margin-top:8px"><span>API Key</span><input type="password" id="ai-key" placeholder="未配置；填写后只显示后 4 位"></div>
+    <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap">
+      <div class="field" style="flex:1;min-width:104px"><span>超时（秒）</span><input value="30"></div>
+      <div class="field" style="flex:1;min-width:104px"><span>候选上限</span><input value="200"></div>
+      <div class="field" style="flex:1;min-width:104px"><span>AI 重排</span><select><option>开启</option><option>关闭</option></select></div>
+    </div>
+    <p class="hint" style="margin-top:8px">Key 只存服务器环境变量或受限文件（权限 600），<b>不进数据库、不落日志、不回显明文</b>；已配置时页面只显示 <span class="mono">sk-****9f2c</span>（后 4 位）。</p>
+    <div class="dialog-foot">
+      <button class="btn" id="ai-test">测试连接</button>
+      <button class="btn" id="ai-close">关闭</button>
+      <button class="btn primary" id="ai-save">保存</button>
+    </div>
   </div>
 </div>
 
@@ -1136,7 +1200,7 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
   document.getElementById('btn-create-ai').addEventListener('click', function () {
     var isFinal = typeRail.querySelector('.on').dataset.type === 'final';
     if (isFinal) {
-      toast('最终发布版本不参与智能筛选，已按全量带入创建');
+      toast('最终 release 不参与智能筛选，已按全量带入创建');
       return;
     }
     toast('版本 v1.3 已创建，正在打开筛选工作台…', true);
@@ -1163,7 +1227,6 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
     });
   }
   bindTabs('cp-tabs');
-  bindTabs('bug-tabs');
 
   document.getElementById('btn-run-select').addEventListener('click', function () {
     setResultState('normal');
@@ -1171,7 +1234,10 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
     toast('筛选完成：48 条候选，用时 0.8s', true);
   });
   document.getElementById('btn-save-draft').addEventListener('click', function () {
-    toast('草稿已保存到 v1.2');
+    toast('草稿已保存到 v1.3');
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('.cp-table .btn'), function (b) {
+    b.addEventListener('click', function () { toast('原型示意：这里会弹出模块选择器，可继续添加模块'); });
   });
 
   /* ----- 结果：状态演示 ----- */
@@ -1223,7 +1289,7 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
       kpiMid.textContent = '18'; kpiLow.textContent = '8';
       kpiMod.innerHTML = '4<em>/ 5</em>';
       setChips([41, 15, 18, 8, 33, 3]);
-      setBanner('<div class="warn-banner"><span><b>AI 未启用 / 本次超时，已用规则结果完成筛选。</b>不影响继续确认；可稍后重试 AI 重排（只改排序和理由，不改名单）。</span></div>');
+      setBanner('<div class="warn-banner"><span><b>AI 未配置 / 超时 / 鉴权失败，已用规则结果完成筛选。</b>不影响继续确认；可稍后到「AI 设置」里补 key 或重试，重排只改排序和理由，不改名单。</span></div>');
     } else {
       kpiTotal.textContent = '0'; kpiHigh.textContent = '0';
       kpiMid.textContent = '0'; kpiLow.textContent = '0';
@@ -1356,6 +1422,20 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
   document.getElementById('btn-export').addEventListener('click', function () {
     toast('已导出当前候选 CSV（原型不产生文件）');
   });
+
+  /* ----- AI 设置 ----- */
+  var aiMask = document.getElementById('ai-mask');
+  document.getElementById('btn-ai-settings').addEventListener('click', function () { aiMask.hidden = false; });
+  document.getElementById('ai-close').addEventListener('click', function () { aiMask.hidden = true; });
+  aiMask.addEventListener('click', function (e) { if (e.target === aiMask) aiMask.hidden = true; });
+  document.getElementById('ai-test').addEventListener('click', function () {
+    toast('原型示意：未配置 key 时不能测试；已配置也不会回显 key');
+  });
+  document.getElementById('ai-save').addEventListener('click', function () {
+    aiMask.hidden = true;
+    toast('AI 配置已保存；key 只保留后 4 位，未配置时继续走规则', true);
+  });
+
   document.getElementById('btn-next-assign').addEventListener('click', function () { goStep(3); });
   document.getElementById('btn-back-result').addEventListener('click', function () { goStep(2); });
   document.getElementById('btn-confirm-assign').addEventListener('click', function () {
@@ -1376,6 +1456,7 @@ BUG-000244  手柄断连后不自动重连     设备连接/手柄       一般<
   var qs = new URLSearchParams(window.location.search || '');
   var st = qs.get('state');
   if (st === 'empty' || st === 'many' || st === 'noai') setResultState(st);
+  if (qs.get('ai') === '1') aiMask.hidden = false;
   var stepParam = qs.get('step');
   var initial = /^#step-([0-4])$/.exec(window.location.hash || '');
   if (stepParam !== null && /^[0-4]$/.test(stepParam)) {
