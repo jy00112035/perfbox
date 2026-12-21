@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.3</title>
+<title>PerfBox 原型 · 中间迭代版本用例智能筛选 v0.4</title>
 <style>
   :root {
     --bg: #f5f7fa;
@@ -141,8 +141,14 @@
     color: #475569; background: #f8fafc; border-bottom: 1px solid var(--line); white-space: nowrap; }
   table.grid td { padding: 7px 8px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
   table.grid tr:hover td { background: #fbfdff; }
+  .map-table { table-layout: fixed; }
   .map-table td { padding: 5px 6px; vertical-align: middle; }
-  .map-table select { height: 24px; max-width: 132px; padding: 0 5px; border: 1px solid #d8e0ea;
+  .map-table th:nth-child(1), .map-table td:nth-child(1) { width: 88px; }
+  .map-table th:nth-child(2), .map-table td:nth-child(2) { width: 44px; }
+  .map-table th:nth-child(3), .map-table td:nth-child(3) { width: 116px; }
+  .map-table th:nth-child(5), .map-table td:nth-child(5) { width: 76px; }
+  .map-table .tag { font-size: 10px; padding: 0 4px; white-space: nowrap; }
+  .map-table select { height: 24px; max-width: 110px; padding: 0 5px; border: 1px solid #d8e0ea;
     border-radius: 5px; background: #fff; font-family: inherit; font-size: 11px; color: #334155; }
   .cp-table { table-layout: fixed; }
   .cp-table td { font-size: 11.5px; }
@@ -171,6 +177,10 @@
     margin-top: 12px; padding: 8px 12px; border: 1px solid var(--green-line);
     background: var(--green-bg); border-radius: 8px; font-size: 11.5px; color: #475569; }
   .input-check.blocked { border-color: var(--red-line); background: var(--red-bg); }
+  .confirm-line { display: flex; align-items: flex-start; gap: 7px; margin-top: 8px;
+    padding: 8px 10px; border: 1px solid var(--amber-line); background: var(--amber-bg);
+    border-radius: 8px; font-size: 11.5px; line-height: 1.55; color: #475569; }
+  .confirm-line input { margin-top: 2px; }
   .table-wrap { overflow: auto; border: 1px solid var(--line-soft); border-radius: 9px; }
 
   /* ---------- 标注 ---------- */
@@ -453,7 +463,7 @@
   <div class="pb-brand">
     <span class="pb-dot"></span>
     <div>
-      <h1>版本用例智能筛选 · 页面原型 v0.3</h1>
+      <h1>版本用例智能筛选 · 页面原型 v0.4</h1>
       <p>中间迭代版本 · 修改点 + 新需求 + 合入缺陷 → 候选用例 → 人工确认 → 生成分配</p>
     </div>
   </div>
@@ -723,14 +733,14 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
       <div class="panel" style="margin-top:0">
         <div class="panel-head">
           <h3>合入缺陷清单</h3>
-          <span class="hint">客户缺陷系统导出 · 12 行</span>
+          <span class="hint">客户导出 · <span class="mono">Bug_list</span> · 12 行</span>
         </div>
 
         <div class="file-drop" style="text-align:left;padding:10px 12px">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="tag green">已读取</span>
-            <b class="mono">bugfix_export_v1.3.xlsx</b>
-            <span class="muted">12 行 · 9 列</span>
+            <b class="mono">缺陷导出_已解决.xlsx</b>
+            <span class="muted">12 行 · 59 列 · 1 个 sheet</span>
             <span style="margin-left:auto;display:flex;gap:6px">
               <button class="btn sm">重新选择</button>
               <button class="btn sm">下载模板</button>
@@ -740,10 +750,10 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
         </div>
 
         <div class="sum-strip" style="margin-top:10px">
-          <span>字段匹配 <b>8</b>/9</span><span class="dot-sep"></span>
-          <span>通过 <b>10</b></span><span class="dot-sep"></span>
+          <span>源列匹配 <b>15</b>/15</span><span class="dot-sep"></span>
+          <span>通过 <b>11</b></span><span class="dot-sep"></span>
           <span>警告 <b style="color:var(--amber)">1</b></span><span class="dot-sep"></span>
-          <span>错误 <b style="color:var(--red)">1</b></span>
+          <span>错误 <b>0</b></span>
         </div>
 
         <div class="panel-head" style="margin-top:10px;margin-bottom:6px">
@@ -754,41 +764,54 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
           <table class="grid map-table">
             <thead><tr><th>系统字段</th><th>必填</th><th>源列</th><th>示例值</th><th>校验</th></tr></thead>
             <tbody>
-              <tr><td>缺陷单号</td><td><span class="tag red">是</span></td><td><select><option>Bug ID</option><option>缺陷编号</option><option>不使用</option></select></td><td class="mono">BUG-000231</td><td><span class="tag green">已匹配</span></td></tr>
-              <tr><td>缺陷标题</td><td><span class="tag red">是</span></td><td><select><option>Summary</option><option>标题</option><option>不使用</option></select></td><td>家庭账号切换后动作漂移</td><td><span class="tag green">已匹配</span></td></tr>
-              <tr><td>模块</td><td><span class="tag amber">建议</span></td><td><select><option>Module</option><option>所属模块</option><option>不使用</option></select></td><td>账号与切换 / 登录态</td><td><span class="tag green">已匹配</span></td></tr>
-              <tr><td>合入版本</td><td><span class="tag amber">建议</span></td><td><select><option>Fix Version</option><option>合入版本</option><option>不使用</option></select></td><td>v1.3</td><td><span class="tag green">已匹配</span></td></tr>
-              <tr><td>关联用例编号</td><td><span class="tag">否</span></td><td><select><option>Case No</option><option>用例编号</option><option>不使用</option></select></td><td class="mono">C-0142</td><td><span class="tag green">已匹配</span></td></tr>
-              <tr><td>严重级</td><td><span class="tag">否</span></td><td><select><option>Priority</option><option>严重程度</option><option>不使用</option></select></td><td>严重</td><td><span class="tag green">已匹配</span></td></tr>
-              <tr><td>状态</td><td><span class="tag">否</span></td><td><select><option>Status</option><option>状态</option><option>不使用</option></select></td><td>已关闭</td><td><span class="tag green">已匹配</span></td></tr>
-              <tr><td>出问题版本</td><td><span class="tag">否</span></td><td><select><option>不使用</option><option>Found Version</option></select></td><td>—</td><td><span class="tag gray">忽略</span></td></tr>
-              <tr><td>处理人</td><td><span class="tag">否</span></td><td><select><option>Assignee</option><option>处理人</option><option>不使用</option></select></td><td>李娜</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>外部 ID</td><td><span class="tag red">是</span></td><td><select><option>ID</option><option>不使用</option></select></td><td class="mono">1215***</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>标题</td><td><span class="tag red">是</span></td><td><select><option>标题</option><option>不使用</option></select></td><td>【应用A】…性别字段缺失</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>详细描述</td><td><span class="tag amber">建议</span></td><td><select><option>详细描述</option><option>不使用</option></select></td><td>【内部bug编号】BUG-0001**</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>状态</td><td><span class="tag red">是</span></td><td><select><option>状态</option><option>不使用</option></select></td><td>已解决（12/12）</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>优先级</td><td><span class="tag">否</span></td><td><select><option>优先级</option><option>不使用</option></select></td><td>中 / 高</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>严重程度</td><td><span class="tag">否</span></td><td><select><option>严重程度</option><option>不使用</option></select></td><td>一般 / 严重</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>发现版本</td><td><span class="tag">否</span></td><td><select><option>发现版本</option><option>不使用</option></select></td><td>1.0.0</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>模块</td><td><span class="tag amber">建议</span></td><td><select><option>模块</option><option>不使用</option></select></td><td>（空）</td><td><span class="tag amber">空列警告</span></td></tr>
+              <tr><td>合入版本</td><td><span class="tag amber">建议</span></td><td><select><option>合入版本</option><option>不使用</option></select></td><td>（空）</td><td><span class="tag amber">空列警告</span></td></tr>
+              <tr><td>关联需求</td><td><span class="tag">否</span></td><td><select><option>关联需求</option><option>不使用</option></select></td><td>（空）</td><td><span class="tag gray">忽略</span></td></tr>
+              <tr><td>解决方法</td><td><span class="tag amber">建议</span></td><td><select><option>解决方法</option><option>不使用</option></select></td><td>已修改（12/12）</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>处理人</td><td><span class="tag">否</span></td><td><select><option>处理人</option><option>不使用</option></select></td><td>张*；</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>创建时间</td><td><span class="tag">否</span></td><td><select><option>创建时间</option><option>不使用</option></select></td><td class="mono">2026-12-17 18:22:09</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>解决时间</td><td><span class="tag">否</span></td><td><select><option>解决时间</option><option>不使用</option></select></td><td class="mono">2026-12-18 19:38:20</td><td><span class="tag green">已匹配</span></td></tr>
+              <tr><td>评论</td><td><span class="tag">否</span></td><td><select><option>评论</option><option>不使用</option></select></td><td>含人名/时间（脱敏）</td><td><span class="tag gray">忽略</span></td></tr>
             </tbody>
           </table>
         </div>
 
+        <p class="hint" style="margin-top:6px">真实样例 59 列，这里只展示 15 个关键列；基线、工时、人员等其余 44 列默认忽略。内部 BUG 号从「详细描述」解析，不占源列。</p>
+
         <div class="warn-banner" style="margin-top:8px">
-          <span><b>第 7 行</b> 缺陷单号为空，默认跳过；<b>第 9 行</b> 模块为空，可继续但只能按标题匹配，置信度会降档。其余 10 行通过。</span>
+          <span><b>模块、合入版本整列为空（0/12）</b>；状态 12/12 已解决、解决方法 12/12 已修改；文件名声明 107 条，实际 12 行。</span>
         </div>
+
+        <label class="confirm-line">
+          <input type="checkbox" checked>
+          <span>整批视为 <b>v1.3</b> 合入清单（合入版本为空，需人工确认）</span>
+        </label>
 
         <div class="panel-head" style="margin-top:10px;margin-bottom:6px">
           <h3 style="font-size:12px">数据预览</h3>
-          <span class="hint">只展示前 4 行</span>
+          <span class="hint">只展示前 4 行 · 已脱敏</span>
         </div>
         <div class="table-wrap">
           <table class="grid">
-            <thead><tr><th>单号</th><th>标题</th><th>模块</th><th>合入</th><th>关联用例</th><th>校验</th></tr></thead>
+            <thead><tr><th>外部 ID</th><th>标题</th><th>模块</th><th>状态</th><th>合入</th><th>内部号</th><th>校验</th></tr></thead>
             <tbody>
-              <tr><td class="mono">BUG-000231</td><td>家庭账号切换后动作漂移</td><td>账号与切换 / 登录态</td><td>v1.3</td><td class="mono">C-0142</td><td><span class="tag green">通过</span></td></tr>
-              <tr><td class="mono">BUG-000244</td><td>手柄断连后不自动重连</td><td>设备连接 / 手柄</td><td>v1.3</td><td class="mono">C-0087</td><td><span class="tag green">通过</span></td></tr>
-              <tr><td class="mono">BUG-000237</td><td>双人模式结算分数错误</td><td style="color:var(--amber)">未识别</td><td>v1.3</td><td class="muted">—</td><td><span class="tag amber">警告</span></td></tr>
-              <tr><td class="mono">BUG-000219</td><td>隐私弹窗关闭后重复弹出</td><td>启动 / 合规</td><td>v1.3</td><td class="mono">C-0170</td><td><span class="tag green">通过</span></td></tr>
+              <tr><td class="mono">1215***</td><td>【应用A】…性别字段缺失</td><td class="muted">（空）</td><td>已解决</td><td class="muted">（空）</td><td class="mono">BUG-0001**</td><td><span class="tag green">通过</span></td></tr>
+              <tr><td class="mono">1215***</td><td>【应用A】…freeze 特效衔接过快</td><td class="muted">（空）</td><td>已解决</td><td class="muted">（空）</td><td class="mono">BUG-0001**</td><td><span class="tag green">通过</span></td></tr>
+              <tr><td class="mono">1215***</td><td>【应用A】…结算界面卡路里图标不显示</td><td class="muted">（空）</td><td>已解决</td><td class="muted">（空）</td><td class="muted">（缺）</td><td><span class="tag amber">警告</span></td></tr>
+              <tr><td class="mono">1215***</td><td>【应用A】…家长端验证码收不到</td><td class="muted">（空）</td><td>已解决</td><td class="muted">（空）</td><td class="mono">BUG-0001**</td><td><span class="tag green">通过</span></td></tr>
             </tbody>
           </table>
         </div>
 
         <div class="info-banner" style="margin-top:8px">
-          <span>导入的缺陷只存在本次筛选里：<b>不会写入缺陷库</b>，不会生成回归任务，也不进缺陷统计；同号本地缺陷只读来做历史关联。</span>
+          <span>只读导入：不写缺陷库、不生成回归任务。外部 `ID` 用于去重，内部 `BUG-0001**` 用于关联本地用例历史；状态只到「已解决」，未到「已验证」。</span>
         </div>
       </div>
     </div>
@@ -796,7 +819,7 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
     <div class="sum-strip" style="margin-top:0">
       <span>修改点 <b>6</b> 条</span><span class="dot-sep"></span>
       <span>新需求 <b id="nr-total-strip">2</b> 条</span><span class="dot-sep"></span>
-      <span>导入缺陷 <b>12</b> 行（有效 11）</span><span class="dot-sep"></span>
+      <span>导入缺陷 <b>12</b> 行（有效 12）</span><span class="dot-sep"></span>
       <span>命中模块 <b>6</b></span><span class="dot-sep"></span>
       <span>直接关联用例 <b>5</b></span><span class="dot-sep"></span>
       <span>待人工处理 <b>2</b></span>
@@ -832,7 +855,7 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
     </div>
 
     <div class="anno">
-      <i class="num">2</i><b>关键交互</b>：新需求一段文字即可，模块可不填；缺陷走「上传 → 字段映射 → 校验预览」三步，必填列没映射就不让开始；错误行可跳过。所有解析都在本地完成，确认后才跑筛选。
+      <i class="num">2</i><b>关键交互</b>：真实样例 59 列只映射 15 个关键列；`模块`、`合入版本` 整列为空时给列级警告，合入版本为空必须人工勾选「整批视为本版合入清单」。新需求一段文字即可，模块可不填；所有解析都在本地完成。
     </div>
     <div class="anno gray">
       <i class="num">3</i><b>边界</b>：新需求 MVP 只支持手工录入，不解析 Word/PDF；客户缺陷不做系统直连，导入行不写缺陷库、不生成回归任务；缺陷描述只参与本地匹配，不发给外部 AI。</div>
@@ -853,7 +876,7 @@ CP-06  隐私协议弹窗补齐                启动 / 合规            新增
     </div>
 
     <div class="result-top">
-      <span class="batch-meta">批次 <b>#S-20261221-01</b> · 模式 <span class="tag">规则</span> <span class="tag amber">AI 未配置 key</span> · 用时 0.8s · 输入 6 修改点 + 2 新需求 + 12 缺陷（有效 11）</span>
+      <span class="batch-meta">批次 <b>#S-20261221-01</b> · 模式 <span class="tag">规则</span> <span class="tag amber">AI 未配置 key</span> · 用时 0.8s · 输入 6 修改点 + 2 新需求 + 12 缺陷（有效 12）</span>
       <span class="spacer" style="flex:1"></span>
       <button class="btn sm" id="btn-ai-settings">AI 设置</button>
       <span class="hint">切换状态演示：</span>
