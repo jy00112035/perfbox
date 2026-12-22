@@ -2,7 +2,8 @@
 
 > 状态：产品方案 + 静态原型，不含后端代码改动，不提交代码。
 > 配套原型：`prototype.html`（同目录，纯静态单文件，双击即可打开）。
-> 代码核对基线：本工作区 `270a683`（分支 `trae/agent-c36272675964994c`）。任务描述里的 Gitee 分支 `public-https` / HEAD `d88caae` 在当前工作区不存在（`git cat-file` 报 Not a valid object name，`origin` 指向 `github.com/jy00112035/perfbox.git`，只有 `main`）。下文所有「现有字段」结论都来自 `270a683` 的真实代码；如果 `public-https` 上另有 AI 模块，需要拿到该分支后按实际接口再对齐一次。
+> 代码核对基线：**Gitee `public-https` @ `d88caae`**，依据开发提供的 `code-facts.md`（405 行）和 `perfbox-code-facts-d88caae.zip`。本方案的表名、函数名、路由、权限均按该分支；初稿里基于 GitHub `main`（`270a683`）的结论已逐条修正。
+> 本次修订重点：复用 `aiclient.py` + 现有 AI 内联卡片；导出闸改到「送客户批次」；用例同步改为 copy-on-write 新行；缺陷仅审计 description + 用例预期 + run 证据。
 
 ---
 
@@ -12,16 +13,17 @@
 
 | 功能 | 解决的问题 | 关键机制 | 不做什么 |
 | --- | --- | --- | --- |
-| 飞书用例导入与每日同步 | 用例在飞书表里持续被「豆包改 + 人工复核」，PerfBox 里没有同步机制，只能手工导 Excel，且导入只进基线 | 以 `全局编号` 为稳定键，每天读 Hermes 导出的 JSON，按 P（复核状态）决定是否应用内容；先预览确认再落库；只改当前版本，基线不动；每次变更留 revision | 不直连飞书 HTTP、不写回飞书、不自动改基线、不自动应用待复核内容 |
+| 飞书用例导入与每日同步 | 用例在飞书表里持续被「豆包改 + 人工复核」，PerfBox 里没有同步机制，只能手工导 Excel，且导入只进基线 | 以 `全局编号` 为稳定键，每天读 Hermes 导出的 JSON，按 P（复核状态）决定是否应用内容；先预览确认再落库；只改当前版本，基线不动；每次变更生成新用例行，旧行停用保留 | 不直连飞书 HTTP、不写回飞书、不自动改基线、不自动应用待复核内容 |
 | Bug 描述审计 + 预期依据 | 缺陷描述质量参差，复现步骤/预期/证据缺失，送客户前没人把关；预期结果在策划案里有没有依据说不清 | 建单/改单后异步审计，给出「通过/建议补充/不合格/未审计」+ 分数 + 问题点 + 改写建议 + 策划案引用；不合格/未审计/依据待确认的缺陷拦住「导出送客户」 | 不自动改缺陷内容、不自动关闭缺陷、不替代审核人拍板、不做模型训练 |
 
-### 0.2 必须先说清的三个代码事实（与需求假设不一致）
+### 0.2 四个必须先说清的代码事实
 
-| # | 需求里的说法 | 代码里的实际情况 | 本方案的处理 |
+| # | 事实 | 代码依据 | 对方案的影响 |
 | --- | --- | --- | --- |
-| 1 | 「复用现有 DeepSeek/OpenAI 兼容客户端和 AI 设置」 | **当前仓库没有任何 AI 客户端、AI 设置页、审计表或审计字段**。全仓检索 `deepseek / chat\/completions / api_key / 审计` 无业务实现；只有 `app_meta` 这个通用 KV 表（`server/storage.py:325-329`、`574-587`）。历史方案 `version-case-ai-selection-plan.md` 提过 OpenAI 兼容调用，但那是文档，不是代码 | 方案按「新增最小 AI 调用封装 + 复用 `app_meta` 存配置」写，接口按 OpenAI 兼容 `/chat/completions` 设计；如果 `public-https` 上已有客户端，替换成它的函数即可，上层流程不变。见 §3.11 和 §5 待确认 |
-| 2 | 「导出送客户」 | 现有代码没有「送客户」这个概念，只有 `GET /api/test/bugs/export`（缺陷 Excel，`server/testapi.py:685-748`，路由 `5081-5082`）和 `GET /api/test/results/export`（执行结果 Excel，`3151+`）。两者都无任何质量门槛 | 把缺陷导出当作「送客户」入口加闸；执行结果导出不在本次范围（见 §3.6、§5）。加闸会改变 tester 现在能直接导出的行为，需要确认 |
-| 3 | Bug 有「复现步骤 / 预期 / 实际 / 截图」 | `bugs` 只有 `title` 和一个 8000 字的 `description`（`server/storage.py:332-357`），没有结构化步骤、预期、实际字段；附件只有 run 的录像和日志，**没有截图字段**。`environment` 是拼出来的文本（工位/设备/包名/版本/执行端/录制端），没有机型和系统版本（`server/testapi.py:625-650`） | 审计按「描述文本 + 关联用例 expected/requirement_ref + run 证据」做，能判「有没有写」，不能保证「写得对」；「截图」这一项按当前模型不存在，只能要求录像/日志。是否新增结构化字段见 §5 |
+| 1 | **AI 能力已经存在**：`server/aiclient.py` 负责 key、OpenAI 兼容调用、超时/限流/脱敏；配置存在 `app_meta`，页面卡片是「版本用例筛选 → ①输入」里的 `#sel-ai-card`，仅 `manage_ai`（admin）可见；**页面没有 key 输入框**，key 只认 `PERFBOX_AI_KEY` / `PERFBOX_AI_KEY_FILE` | `server/aiclient.py:1-220`、`server/testapi.py:4795-4865`、`server/static/test.html:764-783`、`server/static/test.js:5074-5115` | 审计直接复用 `aiclient.chat()`、`ai_config()` 和同一张卡片；不新建 AI 设置页、不做 key 输入框。只在卡片里增「缺陷描述审计」开关和可选模型 |
+| 2 | **「送客户」是批次链路**，不是列表导出：`bug_external_batches`（建批次）→ 导出 Excel/CSV → `batch_submit` 标记送出 → 回填客户单号 | `server/storage.py:563-599`、`4215-4410`；`server/testapi.py:1879-2020` | 闸加在 `_bug_batch_export` 和 `_bug_batch_submit`；列表导出 `_export_bugs` 保留为内部使用并明确标注 |
+| 3 | **`bugs` 只有 `description`**：没有结构化复现步骤/预期/实际，也没有截图字段；证据只有 run 的录像和日志 | `server/storage.py:480-511`、`342-380` | 审计输入固定为 description + 关联用例 `cases.expected`/`requirement_ref` + run 的 `video_state`/`log_state`；不写「审计截图」 |
+| 4 | **`cases` 没有 revision/快照**，结果页和导出都 `JOIN cases` 活行；改文字会穿透历史执行 | `server/storage.py:297-324`、`6924/6988/7099`、`server/testapi.py:1250-1375` | 功能一选 **copy-on-write 新用例行**（不是快照表）：新行承载新内容，旧行停用但保留，`runs.case_id` 永远指向旧行；不用 `case_revisions` |
 
 ### 0.3 方案边界
 
@@ -32,126 +34,118 @@
 
 ---
 
-## 1. 代码核对结论（方案的事实基础）
+## 1. 代码核对结论（d88caae）
 
-### 1.1 `cases`：用例主表
+### 1.1 `cases` 与执行记录：为什么必须 copy-on-write
 
-`server/storage.py:155-182`，25 列：
+`server/storage.py:297-324`：
 
-| 字段 | 类型/默认 | 含义 | 本方案用途 |
-| --- | --- | --- | --- |
-| `id` | INTEGER PK | 用例行 ID | 执行记录、任务、缺陷都引用它 |
-| `suite` | TEXT | 套件，导入时取一级模块 | 飞书「线别」写入 |
-| `title` | TEXT NOT NULL | 用例标题 | 飞书「用例标题」 |
-| `precondition` | TEXT | 前置条件 | 飞书「前置条件」 |
-| `steps` | TEXT NOT NULL | **JSON 数组字符串**，不是纯文本 | 飞书「测试步骤」按行拆成数组 |
-| `expected` | TEXT NOT NULL | 预期结果（纯文本，可多行） | 飞书「预期结果」 |
-| `priority` | INTEGER 默认 2 | 只允许 1/2/3 | 飞书 P0-P3 需映射，原文另存 |
-| `enabled` | INTEGER 默认 1 | 软删除位 | 同步删除时置 0 或走 drop |
-| `created_at / updated_at` | REAL | 时间戳 | revision 需另建，不能只靠它 |
-| `project_id / version_id` | INTEGER | 归属项目/版本；基线行 `version_id=基线版本 ID` | 同步只写目标版本 |
-| `case_no` | TEXT | 用例编号；唯一索引是 `(version_id, case_no)`，基线行与版本副本因 `version_id` 不同可以同号；`_case_no_taken()` 只校验基线行（`server/storage.py:384-385`、`2268-2282`） | 飞书「全局编号」写入 |
-| `owner_kind` | TEXT 默认 `baseline` | `baseline` / `version` | 版本副本判断 |
-| `baseline_case_id` | INTEGER | 版本副本指向的基线行 | 版本副本溯源 |
-| `case_type / case_type_raw` | TEXT | `func/perf/other` + 原文 | 飞书无此列，需定口径 |
-| `module_l1/l2/l3` | TEXT | 三级模块 | 线别 / 所属模块 / 子功能 |
-| `test_item / design_method / coverage / body_action / test_data` | TEXT | Excel 模板字段 | 飞书无对应列，空着或按映射 |
-| `overlap_refs` | TEXT | 备注（重叠通用用例编号） | **语义与飞书「备注（假设/待确认）」不同，不能直接复用** |
-| `requirement_ref` | TEXT | 关联需求出处 | 飞书「追溯需求点」 |
+| 字段 | 说明 | 本方案用途 |
+| --- | --- | --- |
+| `id` | 用例行 ID；assignments/runs/bugs 都引用它 | COW 的关键：新内容=新 `id` |
+| `case_no` | 编号；唯一索引是 `(version_id, case_no)` 部分索引，基线行与版本副本因 `version_id` 不同可同号 | 飞书「全局编号」 |
+| `owner_kind / baseline_case_id` | `baseline` 或 `version`；版本副本指向基线行 | 版本副本已有模型 |
+| `version_id` | 基线行=基线版本 ID；版本行=版本 ID | 决定写哪一版 |
+| `enabled` | 软删除位 | 停用旧行，但保留给历史 run |
+| `title/precondition/steps/expected/...` | 内容字段 | 新行完整复制后替换 |
+| `priority` | 1/2/3 | P0-P3 映射 |
+| `module_l1/l2/l3`、`requirement_ref`、`case_type` 等 | 分类与追溯 | 飞书映射 |
 
-**没有的东西（不能假设存在）**：来源系统、外部稳定键、原编号、复核状态/建议、优先级原文、数值标注、内容哈希、revision 号、最后修改人。
+**没有**：`source_key`、`source_no`、`review_state`、`review_note`、`replaces_case_id`、内容哈希、revision。
 
-### 1.2 项目/版本：基线 + 版本差异模型
+结果页/导出确实 `JOIN cases` 活行：
 
-- `projects`：`id/name/code/active/note/created_at`，名称唯一（`server/storage.py:253-261`）。
-- `project_versions`：`kind` 为 `baseline` 或 `release`；每个项目只允许一个 `baseline`（部分唯一索引，`server/storage.py:277-278`）；`source_version_id`、`baseline_cutoff`、`state=active/archived`。
-- 新建项目会自动建「基线」+「v1.0」（`server/storage.py:739-770`，常量 `DEFAULT_BASELINE="基线"`、`FIRST_VERSION="v1.0"`）。
-- `version_pull_items(version_id, baseline_case_id)`：版本从基线拉了哪些用例。
-- `version_case_changes`：`op=add/modify/drop` + `case_id` + `changed_fields`（**只有字段名，没有旧值/新值、没有操作人、没有时间线**，`server/storage.py:290-303`）。
-- 现有编辑语义（`server/storage.py:2369-2450`）：
-  - 在基线视图编辑 → 直接改基线行，所有继承该行的版本立刻看到；
-  - 在版本视图编辑基线行 → **新建一条版本副本**（`owner_kind='version'`、`baseline_case_id=基线行`），基线不动；
-  - 再编辑版本副本 → 改副本，`changed_fields` 取并集。
-- 现有 Excel 导入（`server/caseimport.py:501-584`、`server/testapi.py:2008-2047`）**只写基线**，并且先 dry-run 出 digest，确认时校验 digest，整批单事务、失败整体回滚（`server/storage.py:2301-2350`）。
+- `list_results` 的 FROM 是 `runs r LEFT JOIN cases c ON c.id=r.case_id`（`server/storage.py:6924/6988/7099`）；
+- 缺陷批次导出也实时 `get_case(bug.case_id)` 取 `expected`（`server/testapi.py:1921-1985`）；
+- 列表导出同样 JOIN 活用例（`server/testapi.py:1250-1375`）。
 
-> 结论：现有模型天然支持「基线不动、版本副本承载变化」。每日同步应复用「版本副本」这条路，而不是直接改基线。但 `version_case_changes` 不足以承担「用例变更历史」，需要新增 `case_revisions`。
+> 所以：**不能原地改用例文字**。只要 `runs.case_id` 还指向同一行，改 `expected` 就会让历史执行记录显示新文字。功能一采用 copy-on-write：新内容插入新行，旧行 `enabled=0`，历史 run 的 `case_id` 不动；新任务指向新行。
 
-### 1.3 `bugs` / `bug_events`
+### 1.2 版本模型：基线 + pull/drop/add/modify
 
-`server/storage.py:332-376`：
+`server/storage.py:402-450`、`1779-1812`、`2117-2160`：
 
-| 字段 | 说明 |
-| --- | --- |
-| `bug_no` | 自动编号，唯一（非空时） |
-| `title` | 标题，必填 |
-| `description` | 问题描述，最长 8000 字，**复现步骤/预期/实际都混在这里** |
-| `severity` | `blocker/critical/major/minor/trivial` |
-| `state` | `pending/confirmed/fixing/verifying/closed/rejected`，状态机在 `server/testapi.py:884-915` |
-| `source` | `manual` 或 `run`（执行失败自动建单） |
-| `run_id / case_id` | 关联执行与用例 |
-| `version_id / project_id` | 归属 |
-| `case_no_snapshot / case_title_snapshot / module_snapshot` | 建单时的用例快照 |
-| `reporter_person_id / assignee_person_id` | 人 |
-| `probability / probability_detail` | 出现概率枚举 + 具体次数 |
-| `environment` | 测试环境文本（500 字） |
-| `resolution` | 处理说明 |
-| `created_at / updated_at / closed_at / deleted_at` | 时间 |
+- `project_versions`：基线唯一；release 版本 = `version_pull_items` − `drop` + `add/modify` 的用例行。
+- `version_case_changes`：`op=add/modify/drop`，`baseline_case_id` 非 0 时有唯一索引（一个基线用例在一个版本只有一条 modify/drop 记录）。
+- `update_case()`（`server/storage.py:5807-5894`）：
+  - 基线视图编辑 → 直接改基线行；
+  - 版本视图编辑基线行 → 复制成版本副本（`op=modify`），基线不动；
+  - 版本视图编辑版本副本 → **原地改副本**（这正是历史穿透的风险点）。
+- `version_diff()` 统计 add 时只读 `enabled=1`，modify/drop 只读记录本身。
 
-`bug_events`：`from_state/to_state/actor_person_id/comment/created_at/event_type/run_id`，已承担流转记录（`event_type='state'` 等）。**可以复用来展示审计人工操作留痕**。
+> COW 与现有模型兼容：每次内容变化插入新版本行，把对应的 `version_case_changes.case_id` 从旧行改指新行；删除走 `drop_case`（基线行）或 `enabled=0`（版本行）。版本计数不会因为多插一行而膨胀。
 
-执行失败自动建单的真实路径：`POST /api/test/runs/{id}/result` → `server/testapi.py:2665-2695` 要求 fail 至少带一条缺陷 → `finish_run_with_bugs()`（`server/storage.py:3051-3130`）在一个事务里插入 `source='run'` 的缺陷。**目前没有任何异步任务/队列**，审计要新增。
+### 1.3 `bugs` 与送客户批次
 
-### 1.4 现有导入（Excel/CSV）能复用与不能复用的部分
+`server/storage.py:480-511`：
+
+- `bugs` 字段：`title`、`description`（8000 字）、`severity`、`state`、`stage`、`probability/probability_detail`、`environment`、`case_id`、`run_id`、`version_id`、`case_no_snapshot`、`case_title_snapshot`、`module_snapshot`、`reporter/assignee`、`customer_id`、`external_issue_no`。
+- **没有**结构化 `steps/expected/actual/screenshot`；审计只能读 description。
+- `stage` 是流程真相：`pending_review/review_rejected/to_send/sent/regress_failed/...`（`server/storage.py:1010`）。
+- 批次：`bug_external_batches`（`draft/sent/partial/done/cancelled`）+ `bug_external_links`（每个 bug 一个有效客户单，回填 `issue_no`），见 `server/storage.py:563-599`。
+- 批次导出实时 `JOIN bugs` + `get_case(bug.case_id)`，**不存导出快照**（`server/testapi.py:1921-1985`）；`batch_set_exported` 只写 `exported_at/file_name`，`batch_submit` 才把 bug stage 推到 `sent`（`server/storage.py:4363-4415`）。
+
+> 闸门要加在批次导出和 `batch_submit`；同时补一个导出摘要（`export_digest`），防止导出后有人改描述/用例，再原样标记送出。
+
+### 1.4 现有 Excel 导入：复用工具，不复用 16 列映射
 
 `server/caseimport.py`：
 
-- 16 个规范列 `FIELDS`（`21-25`），表头别名词典、`_find_header()`、合并单元格警告、`_parse_priority()`、`_split_steps()`、digest、预览计划都现成。
-- 但规范列是「用例编号/一级模块/二级模块/三级模块/用例名称/优先级/测试项/设计方法/覆盖点/体感动作与站位/前置条件/测试数据/测试步骤/预期结果/备注（重叠通用用例编号）/关联需求出处」，**与飞书的 17 列只有一部分同名**。
-- `备注（假设/待确认）` 会被别名匹配到 `overlap_refs`（`server/caseimport.py:54-56`），语义错误；`线别/所属模块/子功能/原编号/数值标注/执行状态/执行方式/复核状态/复核建议` 都没有对应。
-- `MAX_IMPORT=5MB`（`server/testapi.py:87`），562 行 JSON 远小于上限。
+- 16 个规范列 `FIELDS`、`_find_header()`、合并单元格警告、`_parse_priority()`、`_split_steps()`、digest 都是现成的。
+- 但规范列名与飞书 17 列只有部分重合；`备注（假设/待确认）` 会被别名匹配到 `overlap_refs`（语义错误）。
+- 现有导入只写基线（`server/testapi.py:2008-2047`），不能直接用于每日同步。
 
-> 结论：**不要直接套用 `caseimport.py` 的 16 列表头映射**。新增独立的飞书解析/映射模块，复用其通用工具函数（优先级解析、步骤拆分、digest、xlsxout）即可。
+> 新增独立 `server/feishu_sync.py`，复用 `caseimport` 的通用函数，但不套 16 列表头。
 
-### 1.5 导出送客户现状
+### 1.5 导出链路与 tester 可见范围
 
-- 缺陷导出：`GET /api/test/bugs/export` → `_export_bugs()`（`server/testapi.py:685-748`），复用列表筛选，最多 10000 条，生成 21 列 xlsx；**没有任何质量校验，也没有「客户/内部」参数**。
-- 执行结果导出：`GET /api/test/results/export`（`server/testapi.py:3151+`），独立功能。
-- 权限：tester 的 GET 白名单里包含 `bugs/export`（`server/testapi.py:4909-4913`），也就是说 tester 现在可以导出缺陷。
+| 链路 | 代码 | 是否送客户 | 本方案 |
+| --- | --- | --- | --- |
+| 缺陷列表导出 `GET /api/test/bugs/export` | `_export_bugs`（`server/testapi.py:1250-1375`） | **不是**，内部用 | 保留；tester 仍只能导出「自己提交/负责」；文件名加 `PerfBox_内部缺陷清单_`，页面标「内部使用，不能直接送客户」；**不加审计闸** |
+| 批次导出 `GET /api/test/bug-batches/{id}/export` | `_bug_batch_export`（`server/testapi.py:1921-1985`） | 是 | 加审计闸 + 导出摘要 |
+| 批次标记送出 `POST /api/test/bug-batches/{id}/submit` | `_bug_batch_submit`（`server/testapi.py:1987-2007`） | 是 | 再加一次闸；校验导出摘要 |
+| 执行结果导出 | `_results_export` | 不是缺陷 | 不动 |
 
-> 结论：加闸只有两个落点——导出接口本身（权威、绕不过）和前端按钮（提示前置）。方案选「接口硬拦 + 前端预检」，不依赖前端。
+tester 的 GET 白名单包含 `bugs/export`，不包含 `bug-batches`（`server/testapi.py:8701-8735`）；批次链路实际是 lead/admin。负责人默认能过所有非管理路由（`_permission_problem`，`server/testapi.py:8737-8776`）。
 
-### 1.6 权限模型
+### 1.6 AI 配置与现有卡片
 
-`server/testapi.py:4464-4482` 与 `4928-4948`：
+`server/aiclient.py`：
 
-| 角色 | 能力 |
-| --- | --- |
-| `admin` | 全部；项目/版本/工位/账号管理 |
-| `lead` | 用例管理、任务分配、看板、缺陷状态；不能改人员/工位/项目/版本 |
-| `tester` | 只读白名单 + 执行任务 + 提交缺陷/结果；不能进用例管理、不能建项目/版本 |
+- `read_key()`：`PERFBOX_AI_KEY` 优先，其次 `PERFBOX_AI_KEY_FILE` 指向的文件；**key 永不进数据库、不回显、不落日志**。
+- `chat(cfg, messages)`：OpenAI 兼容 `/chat/completions`，带超时、429/5xx 重试分类、脱敏；`test_connection(cfg)` 可测连通。
+- `ai_config(store)`（`server/testapi.py:4813-4825`）读 `app_meta`：`ai_enabled/ai_base_url/ai_model/ai_timeout_s/ai_max_candidates/ai_insecure_tls`。
+- 路由：`GET/PUT /api/test/ai/settings`、`POST /api/test/ai/test`；PUT 只在配置了 `PERFBOX_AI_KEY_FILE` 时允许写 key 文件，否则提示设置环境变量（`server/testapi.py:4837-4865`）。
+- 前端：`#sel-ai-card`（`server/static/test.html:764-783`）+ `loadAiSettings/saveAiSettings/testAiConnection`（`server/static/test.js:5074-5115`）；`manage_ai` 仅 admin（`server/testapi.py:8260`）。
 
-前端权限位来自 `/api/test/bootstrap` 的 `permissions`；后端以 `_permission_problem()` 为准。新功能的权限要同时加这两处，不能只藏按钮。
+> 审计复用同一套：新增 `ai_audit_enabled`（默认 `1`，跟 `ai_enabled` 同时满足才跑）和可选 `ai_audit_model`（空=沿用全局模型），只在这张卡片里加两个控件；不新建设置页，不加 key 输入框。
 
-### 1.7 AI 现状
+### 1.7 权限模型（与本方案相关的部分）
 
-- 没有 AI 客户端、没有 `api_key` 配置、没有出网调用、没有审计表。
-- 有 `app_meta(key, value, updated_at)` 通用 KV，可存非敏感配置；密钥不建议明文存库（见 §3.11）。
-- `deploy/docker-compose.yml:10-22` 已设置 `TZ=Asia/Shanghai`、`PERFBOX_DB/ARTIFACTS/LOGS/APKS`，挂载 `./data:/data`；**没有 AI 相关环境变量，也没有 exports 目录变量**。
+`server/testapi.py:8244-8275`、`8701-8735`：
+
+| 能力 | admin | lead | tester |
+| --- | --- | --- | --- |
+| `manage_cases` | ✅ | ✅ | ❌ |
+| `manage_ai` | ✅ | ❌ | ❌ |
+| `review_bugs` / `send_bugs` / `fill_external` | ✅ | ✅ | ❌ |
+| `manage_bugs_state` / `manage_customers` | ✅ | ❌ | ❌ |
+| 列表导出 | ✅ | ✅ | ✅（仅自己提交/负责） |
+| 批次导出/送出 | ✅ | ✅ | ❌ |
+| 用例导入/同步 | ✅ | ✅（源配置仅 admin） | ❌ |
 
 ### 1.8 代码改动点清单（供开发评估，不在本次实施）
 
 | 文件 | 改动 |
 | --- | --- |
-| `server/storage.py` | `SCHEMA` 增表；`MIGRATIONS` 给 `cases/bugs` 补列；`POST_MIGRATION_INDEXES` 增索引；新增同步/审计读写方法 |
-| 新增 `server/feishu_sync.py` | JSON 读取、表头识别、17 列映射、校验、diff、批次计划、快照归档 |
-| 新增 `server/bugaudit.py` | 审计 prompt、OpenAI 兼容调用、策划案检索、结果落库、导出闸函数 |
-| `server/testapi.py` | 新路由与 handler；`_export_bugs` 加闸；`_create_bug/_update_bug/_run_result` 投递审计任务；`_role_permissions` 增权限位 |
-| `server/app.py` | 启动/停止后台线程（每日扫描 + 审计 worker）；优雅退出 |
-| `server/static/test.html` / `test.js` / `style.css` | 用例页入口、导入向导、同步差异页、变更历史、缺陷审计列/抽屉/拦截/覆盖弹窗 |
-| `deploy/docker-compose.yml` | 可选：`PERFBOX_FEISHU_DIR=/data/exports/feishu`、`PERFBOX_AI_*` 环境变量；目录已由 `./data:/data` 覆盖，不需要新卷 |
+| `server/aiclient.py` | 不改调用层；如要审计单独限流，只加一个 `throttle_check_key` 或复用现有模式，不改 key 规则 |
+| `server/storage.py` | 新增 `case_sources/case_sync_batches/case_sync_items/case_sync_state`；`cases` 补 `source_id/source_key/source_no/review_state/review_note/source_meta/content_hash/replaces_case_id`；`bugs` 补审计投影列；新增 `bug_audits/bug_audit_actions/plan_docs/plan_chunks`；`bug_external_batches` 补 `export_digest/export_snapshot_json`；新增 COW 应用方法 `apply_feishu_sync` |
+| 新增 `server/feishu_sync.py` | JSON 解析、17 列映射、校验、diff、COW 应用、快照归档 |
+| 新增 `server/bugaudit.py` | 审计 prompt、复用 `aiclient.chat`、策划案检索、本地预检、闸门函数 `batch_block_reason` |
+| `server/testapi.py` | 新增飞书同步/批次/审计路由；`_bug_batch_export` 与 `_bug_batch_submit` 加闸；`_create_bug/_update_bug/_run_result` 投递审计；`_ai_settings_get/put` 增加 `audit_enabled/audit_model`；`_role_permissions` 增加 `review_bug_audit`、`trigger_bug_audit` |
+| `server/static/test.html` / `test.js` | `#sel-ai-card` 加审计开关/模型；缺陷页审计列、抽屉、批次详情/拦截弹窗；用例页导入向导、同步差异、变更历史 |
+| `deploy/docker-compose.yml` | 增加 `PERFBOX_AI_KEY` / `PERFBOX_AI_KEY_FILE` 环境变量（当前没有）；可选挂载 `/data/secrets/ai_key` |
 | `agent/`、`apps/` | **不改** |
-
----
 
 ## 2. 功能一：飞书用例导入与每日同步
 
@@ -162,7 +156,7 @@
 1. 第一次导入把「百变贪吃蛇-测试用例 V2.4」562 条有效用例建成新项目的基线，并让当前版本（默认 v1.0）可见、可分配、可执行。
 2. 以后每天读取 Hermes 导出的 JSON，按 `全局编号` 算出新增/修改/删除，**先给差异，人确认后才落库**。
 3. 修改是否应用由 P（复核状态）决定，P/Q 状态和复核建议在 PerfBox 里可见。
-4. 只改当前版本；基线内容一个字节都不动；每次应用留 revision，旧内容和执行记录都在。
+4. 只改当前版本；基线内容一个字节都不动；每次应用生成新用例行，旧内容仍在旧行，执行记录不变。
 5. 每次同步都留批次和原始文件快照，任何一条变更都能回答「哪一天、哪个文件、从什么改成什么、谁确认的」。
 
 **非目标**
@@ -183,11 +177,11 @@
 
 **场景 A：首次接入（一次性）**
 
-管理员在「用例管理 → 飞书导入」里选来源文件，向导校验表头 17 列、显示 563 行/562 条数据、列出错误行；选择「新建项目」填项目名（百变贪吃蛇）、版本名（默认 v1.0）、用例类型口径；确认后：建项目（自动生成基线 + v1.0）→ 562 条写入基线 → 全部拉入 v1.0 → 每条写 r1 revision。全程单事务，失败整体回滚。
+管理员在「用例管理 → 飞书导入」里选来源文件，向导校验表头 17 列、显示 563 行/562 条数据、列出错误行；选择「新建项目」填项目名（百变贪吃蛇）、版本名（默认 v1.0）、用例类型口径；确认后：建项目（自动生成基线 + v1.0）→ 562 条写入基线 → 全部拉入 v1.0 → 每条生成 v1.0 当前行。全程单事务，失败整体回滚。
 
 **场景 B：每日同步（主场景）**
 
-Hermes 06:00 导出 `A1:Q563` 到宿主机 `/opt/perfbox/data/exports/feishu/`（容器 `/data/exports/feishu/`）。PerfBox 每 10 分钟扫一次目录，发现新 md5 就生成一个「待确认」批次，用例页出现角标。负责人打开差异页：新增 2、可应用修改 7、待复核 3、不采纳 1、存疑 1、删除 1、无变化 547。取消勾选 2 条不想现在应用的修改，确认后：只改 v1.0；基线快照哈希前后一致；新增 9 条 revision；批次状态 applied。
+Hermes 06:00 导出 `A1:Q563` 到宿主机 `/opt/perfbox/data/exports/feishu/`（容器 `/data/exports/feishu/`）。PerfBox 每 10 分钟扫一次目录，发现新 md5 就生成一个「待确认」批次，用例页出现角标。负责人打开差异页：新增 2、可应用修改 7、待复核 3、不采纳 1、存疑 1、删除 1、无变化 547。取消勾选 2 条不想现在应用的修改，确认后：只改 v1.0；基线快照哈希前后一致；新增 9 条用例行（旧行停用）；批次状态 applied。
 
 **场景 C：P=待复核，第二天被采纳**
 
@@ -221,10 +215,10 @@ Hermes 定时导出（宿主机 /opt/perfbox/data/exports/feishu/*.json）
         │
         ▼
 [5] 确认应用（digest 校验 + 单事务）
-        │  ├─ 新增：在当前版本建用例 + r(n)
-        │  ├─ 修改：更新/创建版本副本 + r(n)
-        │  ├─ 删除：版本副本 enabled=0 或基线行 drop + r(n)
-        │  └─ 只改 P/Q：更新展示字段，不产生内容 revision
+        │  ├─ 新增：插入 v1.0 新行
+        │  ├─ 修改：插入新行（replaces_case_id=旧行），旧行 enabled=0
+        │  ├─ 删除：drop 或停用旧行/删除 add 记录
+        │  └─ 只改 P/Q：只更新元数据，不产生新行
         ▼
 [6] 批次 applied + 写 case_sync_state（上次看到/已应用）
         │
@@ -382,18 +376,18 @@ upstream_diff = incoming_hash != last_seen_hash      # 上游今天改过
 | --- | --- | --- | --- |
 | key 不存在于 `case_sync_state`，本地也没有 | `create` | ✅ | 新增建用例 |
 | key 存在，`needs_apply=false`，P/Q 也没变 | `unchanged` | — | 无变化，不显示在默认筛选 |
-| key 存在，`needs_apply=false`，只有 P/Q 变了 | `status` | ✅ | 只更新复核状态/建议，不产生内容 revision |
+| key 存在，`needs_apply=false`，只有 P/Q 变了 | `status` | ✅ | 只更新复核状态/建议，不产生新用例行 |
 | `needs_apply=true`，P=`已采纳` | `update` | ✅ | 应用内容 |
 | `needs_apply=true`，P 为空 | `update` | ✅ | 「豆包已改完」，正常应用 |
 | `needs_apply=true`，P=`待复核` | `pending` | ❌ | 只记录 Q/差异，不应用；本地保持旧内容 |
 | `needs_apply=true`，P=`不采纳` | `rejected` | ❌ | 不应用；即使以前应用过也不回滚 |
 | `needs_apply=true`，P=`存疑` | `doubt` | ❌ | 不应用，等人工结论 |
-| 上游有、本批没有 | `delete` | ⚠️ 默认勾选，有未执行任务时默认取消 | 软删除；保留 revision 和执行记录 |
+| 上游有、本批没有 | `delete` | ⚠️ 默认勾选，有未执行任务时默认取消 | 软删除；保留旧用例行和执行记录 |
 | 解析/校验失败的行 | `blocked` | ❌ | 不可应用；修表后重新导出 |
 
 补充规则：
 
-1. **已采纳但内容没变化**（`needs_apply=false`）→ `unchanged`，不产生 revision。
+1. **已采纳但内容没变化**（`needs_apply=false`）→ `unchanged`，不产生新用例行。
 2. **待复核只记录不应用**：`last_seen` 仍然推进（否则每天重复提示同一差异）；`applied_hash` 不变，所以第二天变「已采纳」时 `needs_apply=true`，能正确应用。
 3. **不采纳/存疑不回滚**：如果本地已经应用过旧版本，保持现状；差异页明确写「上游不采纳，本地未变更」。
 4. **删除不按 P 判断**：上游没了就是没了；但仍要人确认。
@@ -424,45 +418,67 @@ upstream_diff = incoming_hash != last_seen_hash      # 上游今天改过
 }
 ```
 
-### 2.8 应用规则（只改当前版本，基线不动）
+### 2.8 应用规则：只改当前版本、不动基线、旧执行不变
 
 #### 2.8.1 目标版本
 
-- 同步必须绑定一个 `release` 版本（当前用例页选中的版本）；选中基线时，同步入口禁用并提示「请先选择版本；首次导入请用导入向导」。
+- 同步必须绑定一个 `release` 版本（用例页当前选中的版本）；选中基线时入口禁用并提示「请先选择版本；首次导入请用导入向导」。
 - 版本必须 `state='active'`，归档版本拒绝（`version_archived`）。
-- 首次导入例外：先写基线，再把全部基线用例拉进新项目的 v1.0。
+- 首次导入例外：先写基线，再把全部基线用例拉进新项目的 v1.0（拉入动作本身也是 copy-on-write，见下）。
 
-#### 2.8.2 每种动作的落库方式
+#### 2.8.2 两种方案取舍：选 copy-on-write，不选快照表
 
-| action | 落库 |
+| 维度 | copy-on-write 新用例行（**选它**） | 新增 `case_revisions` 快照表（不选） |
+| --- | --- | --- |
+| 历史执行记录 | `runs.case_id` 不动，JOIN 到旧行，文字天然不变 | 必须给 `runs` 加 `case_revision_id` 并在所有结果/导出 JOIN 里按 revision 取文字；漏一处就穿透 |
+| 结果页/导出 | 现有 `runs LEFT JOIN cases` 不用改 | 要改 `list_results`、结果导出、批次导出、缺陷详情等所有 JOIN |
+| 用例页当前内容 | 当前行 `enabled=1`，旧行 `enabled=0`，查询天然只取当前 | 主表只有最新内容，历史在快照表；要靠版本/时间判断 |
+| 任务与缺陷 | 待执行任务、未关闭缺陷需要从旧行改指新行（一次性、可控） | 任务/缺陷仍指主表，主表内容是新的，历史缺陷的依据会被动变化 |
+| 存储增长 | 每条实际内容变化 +1 行（562 条约 1-3KB/行） | 每次变化 +1 条快照（体积相近），但读路径复杂 |
+| 实施风险 | 低：复用现有「版本副本」语义，只把原地改改成插新行 | 高：跨模块 JOIN 改造，回归面大 |
+
+> 结论：**copy-on-write**。它直接满足「只改当前版本、不动基线、旧执行记录不变」，且不触碰结果页和导出的 SQL。
+
+#### 2.8.3 每种动作的落库方式
+
+| action | 落库步骤（单事务） |
 | --- | --- |
-| `create` | 在目标版本插入 `cases`：`owner_kind='version'`、`baseline_case_id=0`、`version_id=目标版本`；`version_case_changes(op='add')`；写 revision r1 |
-| `update`（目标版本已有该用例的版本副本） | 直接更新副本内容 + `changed_fields` 并集；写 revision |
-| `update`（目标版本只有继承的基线行，且已 pull） | 复用现有语义：复制基线行成版本副本（`owner_kind='version'`、`baseline_case_id=基线行`），`op='modify'`，基线不动；写 revision |
-| `update`（目标版本还没 pull 这条基线行） | 先 `version_pull_items` 纳入，再复制成版本副本并应用；写 revision |
-| `status` | 只更新目标版本可见行的 `review_state/review_note`；不写内容 revision；如果该行还是基线行，**不能直接改基线** → 同样复制成版本副本再改状态 |
-| `delete`（存在版本副本） | `enabled=0` + `updated_at`；写 revision（action=delete，保留删除前内容） |
-| `delete`（只有继承的基线行） | 复用 `drop_case()`：`version_case_changes(op='drop')`，基线行不动；写 revision |
+| `create` | 插入 `cases`：`version_id=目标版本`、`owner_kind='version'`、`baseline_case_id=0`、`replaces_case_id=0`、`source_key/source_batch_id` 写入；`version_case_changes(op='add')`；`case_sync_state.current_case_id=新行` |
+| `update`（当前行是版本副本） | 1) 复制当前行内容到新行，写入新内容，`replaces_case_id=旧行.id`、`source_batch_id=本批`；2) **先**把旧行 `enabled=0`（部分唯一索引要求同版本同 key 只能有一个启用行）；3) 插入新行；4) 把 `version_case_changes` 里 `case_id=旧行` 的记录改指新行（`baseline_case_id>0` 时是 modify，`=0` 时是 add）；5) 更新 `case_sync_state` |
+| `update`（当前行还是基线行） | 1) 复制基线行内容到新版本行，替换变更字段，`owner_kind='version'`、`baseline_case_id=基线行.id`、`replaces_case_id=基线行.id`；2) **不修改基线行**；3) `version_case_changes` 按 `(version_id, baseline_case_id)` 写 `modify`，`case_id=新行`；4) `version_pull_items` 补登；5) 更新 `case_sync_state` |
+| `status`（只改 P/Q） | 只更新当前版本可见行的 `review_state/review_note`（新列）。若当前行是基线行，**只刷新这两列元数据，不改任何内容字段**；这是「基线不动」的唯一例外，需在验收里单独确认。不插新行、不产生内容变更 |
+| `delete`（当前行是版本副本，`baseline_case_id>0`） | 1) `enabled=0`；2) 把 `version_case_changes` 里该 `(version_id, baseline_case_id)` 的 modify 记录改成 `op='drop'`（唯一索引要求只能一条）；3) `case_sync_state.deleted=1`。`_version_case_source` 的 add/modify 分支不再包含它 |
+| `delete`（当前行是版本新增行，`baseline_case_id=0`） | 1) `enabled=0`；2) **删除** `version_case_changes(op='add', case_id=旧行)` 这条记录；3) `case_sync_state.deleted=1`。否则 `_version_case_source` 的 add 分支还会返回停用行 |
+| `delete`（只有继承的基线行） | 复用 `drop_case()`：写 `op='drop'`，基线行不动；`case_sync_state.deleted=1` |
 | `unchanged` | 不写库 |
 
-#### 2.8.3 revision
+关键顺序：**先停旧行，再插新行**。`cases` 会加部分唯一索引 `(version_id, source_key) WHERE source_key<>'' AND enabled=1`；如果先插新行会撞唯一键。事务回滚能保证失败时旧行恢复。
 
-每次应用 create/update/delete 都写一条 `case_revisions`：
+#### 2.8.4 对 assignments / runs / bugs 的影响
 
-- `revision_no` 按「项目 + 全局编号」 lineage 递增，不按 `case_id`（版本副本会换行）；
-- `content_json` 保存**完整内容快照**（映射后的 15 个内容字段 + source_meta + P/Q），便于任意时点还原；
-- `source='feishu'`、`batch_id`、`changed_fields`、`created_by`；
-- 首次导入每条写 r1（`source='baseline'`，`batch_id` 指向首次导入批次）。
+| 对象 | 同步修改（内容变化） | 同步删除 |
+| --- | --- | --- |
+| `assignments`（state=0 待执行，且没有 running run） | 把 `case_id` 从旧行改指新行；仍是同一条任务，不新增分配 | 取消分配（`state=2`）；不再出现在任务列表 |
+| `assignments`（state=0，但已有 running run） | **不改**，让本次跑完；结果记在旧行文字上；下一次分配用新行 | 不改，本次跑完；跑完后用例已停用，不再产生新任务 |
+| `assignments`（state=1 已完成 / state=2 已取消） | **不改**，历史任务保持旧行 | 不改 |
+| `runs` | **永远不改 `case_id`**；旧 run 继续显示旧标题/旧预期 | 同上；历史结果、录像、日志、缺陷全部保留 |
+| `bugs`（`stage` 未到 `sent/closed/cancelled/rejected`） | `case_id` 改指新行，投递重审（见 §4.2）；`case_*_snapshot` 保留建单时文字 | 不改 `case_id`；缺陷继续引用已停用行，历史依据可查 |
+| `bugs`（`sent/closed/rejected`） | **不改**，保持送客户时的依据 | 不改 |
+| `bug_external_batches`（draft） | 批次明细实时 JOIN bug → 自动看到新用例预期；导出摘要会变化，标记送出前必须重新导出 | 同左；已导出的批次用摘要校验，避免静默变化 |
+| 版本统计 / 看板 | `version_diff` 的 modify 记录已改指新行，计数不变；`assignment_summary` 只认 `enabled=1` 的当前行，不会因为旧行停用而虚增 | `drop`/`enabled=0` 后计数减少，符合预期 |
 
-「旧用例保留」的口径：
+**为什么任务可以改指、执行不能改指**：任务还没产生结果，改指只是让测试员执行最新内容；run 已经产生录像/日志/结论，必须和当时的文字绑定。
 
-- 被修改的旧内容在上一版 revision 里完整可查；
-- 被删除的用例 `enabled=0`，执行记录、缺陷、任务仍然引用原 `case_id`，不会断链；
-- 不做物理删除；不重建 `case_id`（避免执行记录指空）。
+#### 2.8.5 历史怎么查（没有 `case_revisions`）
 
-#### 2.8.4 事务与幂等
+- `cases.replaces_case_id` 形成链：当前行 → 上一行 → … → 首次导入行；`case_sync_state.current_case_id` 直接给当前行。
+- 每条用例行带 `source_batch_id`，可以回到 `case_sync_batches` 看原始文件、md5、操作人。
+- 历史接口返回链上的行（含停用行）和字段 diff；UI 用「第 N 版 · 用例行 #id · 批次 #id」展示。
+- 删除的用例仍在链上（`enabled=0`），执行记录和缺陷可以继续点开。
 
-- 整个 apply 在一个 `BEGIN IMMEDIATE` 事务里完成：批次状态、items、cases、version_case_changes、revisions、sync_state 全成或全败。
+#### 2.8.6 事务与幂等
+
+- 整个 apply 在一个 `BEGIN IMMEDIATE` 事务里完成：批次状态、items、cases、version_case_changes、assignments、sync_state 全成或全败。
 - 应用前校验：`batch.state='preview'`、`digest` 一致、`item_ids` 都属于该批次、目标版本未变。
 - 同一批次重复提交 → 409 `batch_already_applied`，返回已应用结果。
 - 同一来源同一时间只允许一个 apply（进程内锁 + 批次状态兜底）。
@@ -487,7 +503,7 @@ upstream_diff = incoming_hash != last_seen_hash      # 上游今天改过
 | 1 数据源 | 表名、目录、最近导出时间、文件大小/md5、行数；「重新扫描」；可手动选文件 | 下一步 | 目录不可读：红字 + 排查提示（挂载/权限/文件名） |
 | 2 表头校验 | 17 行映射表：飞书列 → 目标字段、必填/可选、识别状态；缺失列红、未识别列黄、额外列灰 | 下一步（有阻断时禁用） | 缺必填列：列出列名和修复建议 |
 | 3 预览 | 统计卡（数据行/新增/修改/待复核/不采纳/存疑/删除/无变化/错误）；错误行表格（行号/编号/字段/原因）；合并单元格继承提示；重复键提示 | 下一步（错误>0 禁用） | 行级错误可导出 CSV 便于修表 |
-| 4 落库 | 目标项目/版本（新建 or 选择已有）；首次导入勾选「写入基线并全部拉入当前版本」；展示「将写入 562 条、生成 562 条 r1」 | 确认导入 | 写库失败：整体回滚 + 保留预览可重试 |
+| 4 落库 | 目标项目/版本（新建 or 选择已有）；首次导入勾选「写入基线并全部拉入当前版本」；展示「将写入基线 562 条、生成 v1.0 当前行 562 条」 | 确认导入 | 写库失败：整体回滚 + 保留预览可重试 |
 
 交互细节：
 
@@ -508,10 +524,10 @@ upstream_diff = incoming_hash != last_seen_hash      # 上游今天改过
   - P 标签 + Q 摘要（点击展开全文）；
   - 来源行号；
   - 展开箭头。
-- 行展开：字段级「旧 → 新」对照，长文本折叠 6 行；删除行显示「删除后仍保留执行记录和 revision」。
+- 行展开：字段级「旧 → 新」对照，长文本折叠 6 行；删除行显示「删除后仍保留执行记录和旧用例行」。
 - 底部操作条：`已选 N 条`、`全选可应用`、`取消全选`、`忽略本批次`、`确认应用`。
 - 有未执行任务的删除行：黄色警示 + 需要二次勾选「同时取消未执行任务」，否则该行不可应用。
-- 确认弹窗：列出将执行的数量 + 一句「基线不会变化；旧内容会保留为 revision；已完成的执行记录不受影响」；要求输入/确认 digest 不暴露给用户，只做后台校验。
+- 确认弹窗：列出将执行的数量 + 一句「基线不会变化；旧内容会保留为停用的旧用例行；已完成的执行记录不受影响」；要求输入/确认 digest 不暴露给用户，只做后台校验。
 - 成功后：toast「已应用：新增 2、修改 7、删除 1；基线未变」+ 自动刷新用例列表和角标。
 
 #### UI-4 用例变更历史
@@ -519,9 +535,10 @@ upstream_diff = incoming_hash != last_seen_hash      # 上游今天改过
 入口两处：同步差异页的批次号、用例行的「历史」链接。
 
 - 抽屉宽 720px，头部：用例编号 + 标题 + 当前 P 标签。
-- 时间线卡片：`r7 · 飞书同步 · 2026-12-22 06:10 · 批次 #31 · 张三`；下面列 changed fields；点「查看快照」展开字段对照。
-- r1 标「基线导入」，带原始文件 md5；首次导入前的空状态显示「无历史」。
-- 删除动作显示红色节点，内容仍可查看（快照保留）。
+- 时间线卡片：`第 7 版 · 飞书同步 · 2026-12-22 06:10 · 批次 #31 · 用例行 #4821 · 张三`；下面列 changed fields 和「替换 #4790」；点「查看快照」展开字段对照。
+- 第一条标「基线导入 / v1.0 首次导入」，带原始文件 md5；首次导入前的空状态显示「无历史」。
+- 页面文案明确：「每次内容变化生成新用例行，旧行停用但保留；执行记录永远指向当时的行」。
+- 删除动作显示红色节点，旧用例行仍可查看（`enabled=0`，不物理删除）。
 - 顶部筛选：全部 / 仅飞书 / 仅手工 / 仅删除。
 
 #### 交互状态与文案
@@ -550,9 +567,8 @@ upstream_diff = incoming_hash != last_seen_hash      # 上游今天改过
 | POST | `/feishu/batches/preview` | 指定文件 dry-run，生成 preview 批次 | lead/admin |
 | POST | `/feishu/batches/{id}/apply` | 确认应用（digest + item_ids + version_id） | lead/admin |
 | POST | `/feishu/batches/{id}/ignore` | 忽略本批次 | lead/admin |
-| GET | `/cases/{id}/revisions` | 用例 revision 列表 | lead/admin（tester 可选只读） |
-| GET | `/cases/revisions/{rid}` | 单条 revision 快照 | 同上 |
-| GET | `/cases/{id}/revisions/diff?from=&to=` | 两个 revision 的字段 diff | 同上 |
+| GET | `/cases/{id}/lineage` | 沿 `replaces_case_id` 返回用例行链（含停用行、批次、字段 diff） | lead/admin（tester 可选只读） |
+| GET | `/cases/lineage/{id}/snapshot` | 单条历史用例行的完整快照 | 同上 |
 
 **预览请求/响应示例**
 
@@ -590,7 +606,7 @@ POST /api/test/feishu/batches/31/apply
 ```json
 {"ok": true, "batch_id": 31, "state": "applied",
  "applied": {"create": 2, "update": 6, "status": 4, "delete": 1},
- "revisions": 9, "baseline_unchanged": true, "warnings": []}
+ "new_cases": 9, "baseline_unchanged": true, "warnings": []}
 ```
 
 **错误码**
@@ -610,28 +626,32 @@ POST /api/test/feishu/batches/31/apply
 
 ### 2.11 数据模型（新增表/字段）
 
-> SQLite + `storage.py` 现有迁移方式：建表放 `SCHEMA`，老库补列放 `MIGRATIONS`（`_ensure_column`），索引放 `POST_MIGRATION_INDEXES`。
+> SQLite + `storage.py` 现有迁移方式：建表放 `SCHEMA`，老库补列放 `MIGRATIONS`（`_ensure_column`），索引放 `POST_MIGRATION_INDEXES`。以下表名/字段名与 `code-facts.md` 的现有命名风格一致。
 
-#### 2.11.1 `cases` 增列
+#### 2.11.1 `cases` 增列（copy-on-write 链）
 
 ```sql
 ALTER TABLE cases ADD COLUMN source_id INTEGER DEFAULT 0;
 ALTER TABLE cases ADD COLUMN source_key TEXT DEFAULT '';
 ALTER TABLE cases ADD COLUMN source_no TEXT DEFAULT '';
+ALTER TABLE cases ADD COLUMN source_batch_id INTEGER DEFAULT 0;
 ALTER TABLE cases ADD COLUMN review_state TEXT DEFAULT '';
 ALTER TABLE cases ADD COLUMN review_note TEXT DEFAULT '';
 ALTER TABLE cases ADD COLUMN source_meta TEXT DEFAULT '{}';
-ALTER TABLE cases ADD COLUMN revision_no INTEGER DEFAULT 0;
 ALTER TABLE cases ADD COLUMN content_hash TEXT DEFAULT '';
+ALTER TABLE cases ADD COLUMN replaces_case_id INTEGER DEFAULT 0;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_cases_source_key
-    ON cases(version_id, source_key) WHERE source_key <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cases_source_current
+    ON cases(version_id, source_key) WHERE source_key <> '' AND enabled = 1;
+CREATE INDEX IF NOT EXISTS idx_cases_lineage
+    ON cases(project_id, source_key, replaces_case_id);
 ```
 
-- `version_id` 已包含基线行（=基线版本 ID），所以索引天然区分基线与各版本；
-- `source_meta` 存 原编号以外的扩展：`value_note/note/exec_status/exec_method/priority_raw/inherited`；
-- `review_state` 用中文原值（和飞书一致），空串=未标注；
-- `revision_no` 是冗余的当前版本号，列表页免 join。
+- `replaces_case_id`：新行指向被替换的旧行。基线行和首次导入行都是 0。
+- `enabled=1` 表示当前行；旧行 `enabled=0` 但保留，给 runs/bugs 继续 JOIN。
+- `source_batch_id`：哪次同步产生这行；历史页直接显示批次。
+- `review_state/review_note`：P/Q 的展示缓存；`case_sync_state` 是真相源。
+- 部分唯一索引只在 `enabled=1` 时生效，允许同 key 多行历史。
 
 #### 2.11.2 `case_sources`
 
@@ -704,7 +724,8 @@ CREATE TABLE IF NOT EXISTS case_sync_items (
     batch_id INTEGER NOT NULL,
     row_no INTEGER DEFAULT 0,
     global_key TEXT NOT NULL,
-    case_id INTEGER DEFAULT 0,
+    old_case_id INTEGER DEFAULT 0,
+    new_case_id INTEGER DEFAULT 0,
     action TEXT NOT NULL,                 -- create|update|status|pending|rejected|doubt|delete|unchanged|blocked
     applicable INTEGER NOT NULL DEFAULT 1,
     selected INTEGER NOT NULL DEFAULT 1,
@@ -727,56 +748,39 @@ CREATE TABLE IF NOT EXISTS case_sync_state (
     source_id INTEGER NOT NULL,
     global_key TEXT NOT NULL,
     project_id INTEGER NOT NULL DEFAULT 0,
-    case_id INTEGER DEFAULT 0,
+    current_case_id INTEGER DEFAULT 0,
     last_seen_hash TEXT DEFAULT '',
     last_seen_json TEXT DEFAULT '{}',
     last_seen_batch_id INTEGER DEFAULT 0,
     last_seen_at REAL DEFAULT 0,
     applied_hash TEXT DEFAULT '',
-    applied_revision INTEGER DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
     updated_at REAL,
     PRIMARY KEY (source_id, global_key)
 );
-CREATE INDEX IF NOT EXISTS idx_sync_state_case ON case_sync_state(project_id, case_id);
+CREATE INDEX IF NOT EXISTS idx_sync_state_case
+    ON case_sync_state(project_id, current_case_id);
 ```
 
-#### 2.11.6 `case_revisions`
+- `last_seen` 是「上游上次确认时长什么样」；`applied_hash` 是「本地当前行内容哈希」。两个都要，才能处理「第一天待复核、第二天已采纳」。
+- `current_case_id` 直接指向当前启用行，省掉每次按 key 查 cases。
 
-```sql
-CREATE TABLE IF NOT EXISTS case_revisions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id INTEGER NOT NULL,
-    version_id INTEGER NOT NULL DEFAULT 0,
-    case_id INTEGER NOT NULL,
-    global_key TEXT DEFAULT '',
-    revision_no INTEGER NOT NULL DEFAULT 1,
-    source TEXT NOT NULL DEFAULT 'baseline',  -- baseline|feishu|manual|version
-    batch_id INTEGER DEFAULT 0,
-    action TEXT DEFAULT 'update',             -- create|update|delete|status
-    content_json TEXT NOT NULL DEFAULT '{}',
-    changed_fields TEXT DEFAULT '',
-    review_state TEXT DEFAULT '',
-    review_note TEXT DEFAULT '',
-    created_by INTEGER DEFAULT 0,
-    created_at REAL
-);
-CREATE INDEX IF NOT EXISTS idx_revisions_case ON case_revisions(case_id, revision_no);
-CREATE INDEX IF NOT EXISTS idx_revisions_key
-    ON case_revisions(project_id, global_key, revision_no);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_revisions_batch
-    ON case_revisions(case_id, batch_id) WHERE batch_id <> 0;
-```
+#### 2.11.6 不再需要 `case_revisions`
 
-**体积估算**：562 条 × 每次实际变化约 10-20 条 × 每日 ≈ 每年 4-7 万条 revision；单条 content_json 约 1-3KB，年增 100-200MB。可接受；后续可按「只保留最近 180 天 + 关键批次」，但本期不做自动清理。
+历史由 `cases.replaces_case_id` 链 + `source_batch_id` 提供，不新增快照表。体积估算：
+
+- 首次导入：基线 562 行 + v1.0 562 行副本 ≈ 1,124 行；
+- 日常同步：每天实际内容变化通常 5-20 条，每条 +1 行；
+- 一年约 2-7 千行新增，单行 1-3KB，SQLite 增几十 MB，可接受；
+- 旧行只增不减，但按 `enabled`/`version_id` 查询有索引，不影响列表。
 
 #### 2.11.7 迁移顺序
 
 1. 建新表（`SCHEMA`，`IF NOT EXISTS`）。
 2. 给 `cases` 补列（`MIGRATIONS` + `_ensure_column`）。
 3. 建索引（`POST_MIGRATION_INDEXES`，必须在补列之后）。
-4. 历史数据：`source_key` 为空；不回填、不猜测；`review_state` 为空。
-5. 首次导入成功后写 `case_sources` + `case_sync_state` + r1。
+4. 历史数据：`source_key` 为空、`replaces_case_id=0`；不回填、不猜测。
+5. 首次导入成功后写 `case_sources` + `case_sync_state` + 基线行 `source_batch_id`。
 
 ### 2.12 权限
 
@@ -810,8 +814,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_revisions_batch
 | R-T 无表头列 | 忽略 + 警告，显示非空值数量 | 如果确认是有效列，下一期加映射 |
 | 同步时有人正在执行 | 允许；执行中的 run 不受影响 | 删除行有未执行任务时默认不勾选 |
 | 应用过程中 DB 锁 | 事务回滚，批次仍 preview | 提示稍后重试；不做半批提交 |
-| 应用后才发现选错 | 只能通过「变更历史」看旧快照，手工改回 | 本期不做一键回滚；作为 P2 增强 |
-| 基线被误改 | 不可能：同步路径只写版本副本/drop | 加验收项「基线 content hash 前后一致」 |
+| 应用后才发现选错 | 通过「变更历史」沿 COW 链看旧行，手工改回或等下一次同步 | 本期不做一键回滚；作为 P2 增强 |
+| 基线内容被误改 | 不可能：同步路径只插版本行或 drop，不写基线内容字段 | 加验收项「基线 content hash 前后一致」；P/Q 两列元数据例外见 D16 |
 | 版本已归档 | 409，不允许同步 | 提示先启用新版本 |
 | 磁盘满 | 快照归档失败 → 批次 failed，不落库 | 启动时检查可写；失败信息带路径 |
 
@@ -821,25 +825,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_revisions_batch
 
 1. 选 `/data/exports/feishu/*.json` 后，向导能识别表头在第 1 行，显示 17/17 列已知、0 缺失。
 2. 显示总行数 563、数据行 562；错误行 0 时「确认导入」可点。
-3. 确认后新项目出现「基线」+「v1.0」两个版本；基线 562 条，v1.0 562 条。
+3. 确认后新项目出现「基线」+「v1.0」两个版本；基线 562 条，v1.0 562 条当前行。
 4. 任取首行样例，字段落库与 §2.5 表格完全一致（含 P/Q 空值、步骤数组 3 行）。
-5. 每条用例 `revision_no=1`，`case_revisions` 有 562 条 r1，`source='baseline'`。
+5. 基线行 `replaces_case_id=0`；v1.0 的 562 行 `owner_kind='version'`、`baseline_case_id` 指向基线行、`replaces_case_id=0`（版本历史从首行开始）、`source_batch_id=首次导入批次`，且每个全局编号在 v1.0 只有一条 `enabled=1`。
 6. 故意删掉「预期结果」列再导入：向导第 2 步红字列出缺失列，第 4 步不可点。
 7. 故意造两个相同 `全局编号`：第 3 步错误表列出两行行号，整批不可应用。
 8. 导入失败（如磁盘只读）时，数据库无任何新增项目/用例。
 
-**每日同步**
+**每日同步（COW）**
 
 9. 同一文件重复扫描不生成第二个批次（md5 去重）。
 10. 构造 1 条新增、1 条已采纳修改、1 条待复核修改、1 条不采纳修改、1 条删除，差异页统计与逐条动作完全对应。
 11. 待复核那条确认后：本地内容不变，Q 文本更新，差异页显示「仅记录」。
-12. 第二天同一内容把 P 改成「已采纳」，再次同步：该条变成「可应用修改」，确认后内容更新（验证 `case_sync_state` 双哈希）。
-13. 应用后基线所有用例的 `content_hash` 与导入时一致；`version_id` 未变。
-14. 修改已执行过的用例：旧 revision 可查，历史 run 的 `case_id` 仍指向有效行，结果页标题快照不变。
-15. 删除一条有未执行任务的用例：默认不可勾选；勾选「同时取消未执行任务」后可应用，任务状态变取消，已完成 run 不受影响。
-16. 应用失败（人为制造唯一键冲突）后：批次仍 preview，cases/revisions 均无变化。
-17. 变更历史时间线按 r1→rN 倒序，能展开任意两版的字段新旧值。
+12. 第二天同一内容把 P 改成「已采纳」，再次同步：该条变成「可应用修改」，确认后**插入新用例行**，旧行 `enabled=0`、`replaces_case_id` 指向旧行，`case_sync_state.current_case_id=新行`；内容更新（验证双哈希）。
+13. 应用后基线所有用例的内容字段和 `content_hash` 与导入时一致；v1.0 的 `version_case_changes` 计数不变（modify/add 记录已改指新行）。
+14. **历史执行不变**：同步前已完成的 run，其结果页标题/预期仍显示旧文字（`runs.case_id` 指向旧行）；同步后新分配、新执行的 run 显示新文字。
+15. 删除一条有未执行任务的用例：默认不可勾选；勾选「同时取消未执行任务」后可应用，待执行任务取消（state=2），有 running run 的分配不取消，已完成 run 不受影响；应用后版本列表不再出现该用例，基线行不动。
+16. 应用失败（人为制造唯一键冲突）后：批次仍 preview，cases/version_case_changes/assignments 均无变化，旧行仍 enabled=1。
+17. 变更历史按 `replaces_case_id` 链展示：当前行 → 旧行 → … → 首次导入行，能展开任意两版的字段新旧值和来源批次。
 18. 测试员登录：看不到导入/应用按钮，直接调接口返回 403。
+19. 同步后版本看板的已分配/已执行数量不因旧行停用而虚增（`assignment_summary` 只认启用行）。
 
 ### 2.15 明确不改的东西
 
@@ -875,14 +880,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_revisions_batch
 
 | 时机 | 代码落点 | 行为 |
 | --- | --- | --- |
-| 手工新建缺陷 | `POST /api/test/bugs` → `_create_bug()`（`server/testapi.py:797-845`） | 插入成功后投递 `bug_audit` 任务 |
-| 执行失败自动建单 | `POST /api/test/runs/{id}/result` → `finish_run_with_bugs()`（`server/storage.py:3051-3130`）返回的每条新缺陷 | 同一请求返回前只投递任务，不同步调用模型 |
-| 编辑缺陷 | `PUT /api/test/bugs/{id}` → `_update_bug()`（`server/testapi.py:848-881`） | 标题/描述/环境/概率/关联执行变化时重新投递；内容哈希没变则不重复 |
-| 用例预期变化 | 功能一 apply 成功后 | 关联的未关闭缺陷投递重审（见 §4） |
+| 手工新建缺陷 | `POST /api/test/bugs` → `_create_bug()`（`server/testapi.py:1377-1433`） | 插入成功后投递 `bug_audit` 任务 |
+| 编辑缺陷 | `PUT /api/test/bugs/{id}` → `_update_bug()`（`server/testapi.py:1435-1530`） | 标题/描述/环境/概率/版本/关联用例变化时重新投递；内容哈希没变则不重复 |
+| 执行失败自动建单 | `POST /api/test/runs/{id}/result` → `_run_result()`（`server/testapi.py:5992-6110`）→ `finish_run_with_bugs()`（`server/storage.py:6557+`） | 事务提交后，对本次新建的每条 `source='run'` 缺陷投递任务；接口不等待模型 |
+| 用例内容更新（COW 新行） | 功能一 apply 成功后 | 未关闭缺陷改指新行并重审（见 §4.2） |
 | 人工点「重新审计」 | 新接口 | 强制投递，忽略哈希去重 |
 | 策划案全文更新 | 扫描到 plan 目录 md5 变化 | 只记录「依据库已更新」，不批量重审；管理员可手动触发 |
 
-任务写 `ai_jobs` 表，由后台 worker 线程消费；服务重启后未完成任务继续。**建单/改单接口永远不因为 AI 失败而失败**。
+实现方式复用现有智能筛选的后台线程模式（`ai_status=running` + 前端轮询），**不新建独立 AI 服务**：
+
+- 进程内 `queue.Queue` + 单个 daemon worker，任务项 `(bug_id, content_hash, force)`；
+- `bugs.audit_state` 取 `idle/queued/running`，`audit_status` 仍是四态结果；
+- 同一 `(bug_id, content_hash)` 在队列/运行中去重；
+- 服务重启时把 `audit_state='running'` 的行改回 `idle`、`audit_status='unaudited'`，不做「假装成功」；
+- 建单/改单接口永远不因为 AI 失败而失败。
 
 #### 3.2.2 状态
 
@@ -894,14 +905,14 @@ unaudited ──(worker 成功)──> ok | suggest | invalid
     └──────(内容变化/重新审计)──────┘
 ```
 
-| 状态 | 含义 | 导出 |
+| 状态 | 含义 | 导出（送客户批次） |
 | --- | --- | --- |
-| `unaudited` 未审计 | 还没跑、AI 未配置、调用失败、超时、内容已变更待重审 | 拦 |
+| `unaudited` 未审计 | 还没跑、AI 未配置、`ai_enabled=0`、调用失败、超时、内容已变更待重审 | 拦 |
 | `ok` 通过 | 五个维度都过，分数 ≥80，依据明确 | 放 |
-| `suggest` 建议补充 | 没有硬伤，但有可改进项（分数 60-79 或 major 问题） | 放，但导出弹窗提示「N 条建议补充」 |
+| `suggest` 建议补充 | 没有硬伤，但有可改进项（分数 60-79 或 major 问题） | 放，但批次页提示「N 条建议补充」 |
 | `invalid` 不合格 | 存在 blocker（见 §3.3） | 拦，除非人工覆盖 |
 
-UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五个 DB 状态。
+UI 额外显示「审计中」（`bugs.audit_state='running'`），不落成第五个 DB 状态。
 
 ### 3.3 审计维度与判定口径
 
@@ -910,22 +921,22 @@ UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五�
 | # | 维度 | 检查什么 | 不合格（blocker）示例 | 建议补充（major/minor）示例 |
 | --- | --- | --- | --- | --- |
 | 1 | 标题是否一针见血 | 是否一句话说清「在哪、什么操作、什么现象」；是否只有「有问题/异常/不对」 | 标题为空或 ≤4 字；标题只写「bug」「闪退」 | 标题混入大段步骤；含「可能」「好像」等不确定词 |
-| 2 | 复现步骤是否可执行且与描述对应 | 是否有 ≥2 步、有先后顺序、有入口；步骤现象是否和标题一致 | 没有步骤；步骤只有「打开游戏试试」；步骤描述的是另一个现象 | 步骤缺账号/前置状态；步骤可合并；顺序词缺失 |
-| 3 | 预期/实际是否明确 | 是否分别写清「应该怎样」和「实际怎样」 | 只有「失败」「不对」；预期=实际；实际缺失 | 预期笼统（「正常显示」）；实际缺具体位置 |
+| 2 | 复现步骤是否可执行且与描述对应 | 是否在 `description` 里有 ≥2 步、有先后顺序、有入口；步骤现象是否和标题一致 | 没有步骤；步骤只有「打开游戏试试」；步骤描述的是另一个现象 | 步骤缺账号/前置状态；步骤可合并；顺序词缺失 |
+| 3 | 预期/实际是否明确 | `description` 里是否分别写清「应该怎样」和「实际怎样」 | 只有「失败」「不对」；预期=实际；实际缺失 | 预期笼统（「正常显示」）；实际缺具体位置 |
 | 4 | 必要信息是否齐全 | 版本 / 模块 / 工位 / 复现率 / 日志或录像 | 五项里缺 ≥3 项，或「版本+模块+复现率」全缺 | 缺 1-2 项；复现率只有「偶现」没有次数 |
 | 5 | 预期结果在策划案中是否有明确依据 | 能否检索到对应段落并引用原文 | 无全文；有全文但检索不到相关段落；模型判「无依据」 | 有段落但只沾边；引用的是旧版本策划案 |
 
-**「必要信息」在现有数据里怎么取（不能假设字段存在）**：
+**「必要信息」在现有数据里怎么取（按 d88caae 真实字段）**：
 
 | 信息 | 来源 | 手工缺陷没有 run 时 |
 | --- | --- | --- |
-| 版本 | `bugs.version_id` → `project_versions.name`；列表带 `version_name` | 关联了用例则取用例版本；否则缺 |
-| 模块 | `bugs.module_snapshot`（建单时从用例拼「一级 / 二级 / 三级」） | 关联用例才有；纯手工无用例 → 缺 |
+| 版本 | `bugs.version_id` → `project_versions.name`；列表带 `version_name` | 有版本字段，未选则缺 |
+| 模块 | `bugs.module_snapshot`（建单时从关联用例拼「一级 / 二级 / 三级」） | 没关联用例 → 缺 |
 | 工位 | 只有 run 才有：`runs.station_id` → `stations.name`，或 `environment` 文本里含「工位：」 | 缺 |
-| 复现率 | `bugs.probability`（必现/高概率/偶现/极低/仅一次）+ `probability_detail` | 有字段，未填即缺 |
-| 日志/录像 | `runs.log_state/log_video_state`；没有截图字段 | 缺 |
+| 复现率 | `bugs.probability` + `probability_detail` | 有字段，未填即缺 |
+| 日志/录像 | `runs.log_state` / `runs.video_state` | 缺 |
 
-> 这条必须写进产品说明：**「截图」当前不存在**，审计只能说「缺日志/录像」；是否新增截图上传能力，见 §5。
+> **没有截图字段，也不做图片理解**。审计只能说「缺日志/录像」，不能在报告里出现「截图已检查」。是否新增截图上传是另一个需求（见 §5）。
 
 #### 3.3.2 分数
 
@@ -939,12 +950,12 @@ UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五�
 ```json
 {
   "status": "invalid",
-  "score": 45,
+  "score": 42,
   "dimensions": {
     "title":          {"verdict": "weak",    "issue": "标题只写「结算有问题」，没说是金额还是按钮", "fix": "结算页点击「再来一局」后金额显示为 0"},
     "steps":          {"verdict": "missing", "issue": "描述里只有一句「结算有问题」", "fix": "补充 1-4 步复现路径"},
     "expected_actual":{"verdict": "missing", "issue": "没有写预期，也没有写实际", "fix": "预期：应显示本局得分；实际：显示 0"},
-    "evidence":       {"version": false, "module": true, "station": false, "probability": false, "logs": true},
+    "evidence":       {"version": true, "module": true, "station": false, "probability": false, "logs": true},
     "expected_basis": {"verdict": "missing", "quote": "", "section": ""}
   },
   "issues": [
@@ -997,7 +1008,7 @@ UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五�
 
 > 用户已明确「百变贪吃蛇策划案链接还没给」，所以模式 B 是上线第一天就必须能用的路径，不能把功能卡在全文上。
 
-### 3.5 导出拦截规则
+### 3.5 导出拦截规则（送客户批次）
 
 #### 3.5.1 判定输入
 
@@ -1024,50 +1035,68 @@ UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五�
 | `unaudited` | 有（人工通过） | `explicit` 或已确认 | — | 放 | 标「未审计（人工通过）」 |
 | `unaudited` | 有 | `vague/missing` | 无 | **拦：依据待确认** | 人工通过弹窗里必须同时给依据结论 |
 
-#### 3.5.3 接口行为
+#### 3.5.3 闸门位置
 
-- 导出前先跑同一套判定（后端函数唯一来源），任一被拦 → **409 `export_blocked`，不生成文件**，返回：
-  ```json
-  {"error": "export_blocked",
-   "message": "3 条缺陷未通过审计，2 条预期依据待确认，已阻止导出",
-   "counts": {"total": 120, "invalid": 1, "unaudited": 2, "basis_pending": 2},
-   "bugs": [{"id": 88, "bug_no": "BUG-0121", "title": "...", "reason": "unaudited"}]}
-  ```
-- 最多返回 20 条示例 + 总数，避免响应过大。
-- 建议补充不拦，但导出成功响应头/前端 toast 提示数量。
-- 导出成功后记录 `audit_export_logs`（谁、筛选条件、条数、被拦数量、时间）；不写进客户 Excel。
-- **客户 Excel 不新增审计列**（审计是内部质量信息）；内部要看审计，走页面。
+| 入口 | 行为 |
+| --- | --- |
+| 建批次 `POST /api/test/bug-batches` | **不拦**，允许先建 draft；批次详情展示每条审计状态，给出「N 条未就绪」提示 |
+| 批次导出 `GET /api/test/bug-batches/{id}/export` | 逐条判定；任一被拦 → **409 `batch_audit_blocked`，不生成文件**；全部通过才生成 Excel/CSV，同时写 `export_digest` 和 `export_snapshot_json` |
+| 批次标记送出 `POST /api/test/bug-batches/{id}/submit` | 再判定一次；被拦 → 409；另外校验当前内容摘要是否等于导出摘要，不等 → **409 `batch_changed_reexport`**，要求重新导出 |
+| 列表导出 `GET /api/test/bugs/export` | **不加闸**，保留给内部使用；tester 仍只导出「自己提交/负责」；文件名改 `PerfBox_内部缺陷清单_*.xlsx`，页面标注「内部使用，不能直接送客户」 |
+| 执行结果导出 | 不涉及缺陷审计，不动 |
 
-> 这是行为变更：现在 tester 可以直接导出，加闸后会被拦。必须确认（§5），并给一条上线过渡策略（见 §6 风险 R1）。
+**导出摘要 `export_digest`**：对批次内每条缺陷的 `bug_id + updated_at + sha256(description) + case_id + sha256(case.expected) + audit_status + expected_basis + override 标记 + plan_md5` 排序后做 SHA-256。导出时存摘要和最小清单（`export_snapshot_json`）；标记送出时重算，防止「导出后改描述/换用例预期，再原样送出」。
+
+**409 响应示例**
+
+```json
+{
+  "error": "batch_audit_blocked",
+  "message": "批次 B20261222-01 有 5 条缺陷未通过审计或依据待确认，已阻止导出",
+  "batch_no": "B20261222-01",
+  "counts": {"total": 40, "invalid": 1, "unaudited": 2, "basis_pending": 2},
+  "bugs": [
+    {"id": 88, "bug_no": "BUG-0121", "title": "结算页点击再来一局后金额显示为 0", "reason": "invalid"},
+    {"id": 91, "bug_no": "BUG-0124", "title": "首页健康公告遮挡按钮", "reason": "unaudited"},
+    {"id": 95, "bug_no": "BUG-0128", "title": "模式选择页焦点错位", "reason": "basis_pending"}
+  ]
+}
+```
+
+客户端 Excel/CSV 的 12 列保持现状，**不新增审计内部列**；审计信息只在 PerfBox 页面看。
 
 ### 3.6 人工覆盖与留痕
 
 | 操作 | 谁 | 必填 | 效果 | 留痕 |
 | --- | --- | --- | --- | --- |
-| 重新审计 | lead/admin，或缺陷提交人 | 无 | 重新投递任务；状态置 `unaudited` + 「审计中」 | `bug_audit_actions(action='retry')` |
-| 退回修改 | lead/admin | 理由 | 不改缺陷状态；标「待补充」，通知提交人（站内提示/列表标记） | `action='return'` + `bug_events` |
+| 重新审计 | lead/admin，或缺陷提交人 | 无 | 重新投递任务；`audit_state='queued'`，UI 显示「审计中」 | `bug_audit_actions(action='retry')` |
+| 退回修改 | lead/admin | 理由 | 不改缺陷 `stage`；标「待补充」，通知提交人（列表标记/站内提示） | `action='return'` + `bug_events(event_type='audit')` |
 | 人工通过（未审计） | lead/admin | 理由 + 依据结论（明确/可接受 + 说明） | 清审计闸；按所填依据结论决定依据闸 | `action='manual_pass'` |
 | 覆盖不合格 | lead/admin | 理由 ≥10 字 | 清审计闸；保留原 `invalid` 和分数，标签显示「不合格（人工通过）」 | `action='override_pass'` |
 | 预期依据确认 | lead/admin | 结论 + 依据说明/引用 | 清依据闸 | `action='expected_confirm'` |
 | 预期依据不认可 | lead/admin | 理由 | 保持拦截，标「依据不成立」 | `action='expected_reject'` |
 
-留痕结构（`bug_audit_actions`）：`bug_id / audit_id / action / from_status / to_status / actor_person_id / reason / created_at`。同时写一条 `bug_events(event_type='audit', comment='人工覆盖不合格；理由：…')`，复用现有「流转记录」展示，不另造一套时间线组件。
+权限落地：
+
+- 后端在 handler 里校验 `role in ('admin','lead')`；不能只靠前端隐藏按钮（现有 lead 默认能过通用路由）。
+- 重新审计额外允许缺陷提交人本人（`reporter_person_id`），复用 tester 可见范围。
+- 留痕写 `bug_audit_actions`（谁/何时/理由/前后状态），同时写一条 `bug_events(event_type='audit')`，复用现有缺陷时间线展示，不另造一套组件。
 
 界面要求：
 
 - 被覆盖的标签必须带「人工」角标，hover 显示「谁 / 何时 / 理由」；
 - 抽屉底部有「审计与人工操作记录」，按时间倒序；
-- 导出拦截弹窗里，被人工覆盖的缺陷显示「已人工通过」而不是直接消失，避免审核人不知道发生过例外。
+- 批次拦截弹窗里，被人工覆盖的缺陷显示「已人工通过」而不是直接消失，避免审核人不知道发生过例外。
 
 ### 3.7 页面与交互
 
 #### UI-5 缺陷列表
 
-在现有表格（`server/static/test.html:803-819`）增加两列，放在「状态」之后：
+在现有表格（`server/static/test.html` 缺陷页）增加两列，放在「状态」之后：
 
 | 列 | 内容 | 交互 |
 | --- | --- | --- |
-| 描述审计 | 标签 + 分数，如 `不合格 45` / `建议补充 72` / `通过 91` / `未审计` / `审计中` | hover 显示最后审计时间/模型；点击进抽屉 |
+| 描述审计 | 标签 + 分数，如 `不合格 42` / `建议补充 72` / `通过 91` / `未审计` / `审计中` | hover 显示最后审计时间/模型；点击进抽屉 |
 | 预期依据 | `明确` / `不明确` / `缺失` / `待确认`（已确认显示 `明确（人工）`） | hover 显示引用章节 |
 
 筛选区新增：
@@ -1076,10 +1105,12 @@ UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五�
 - 预期依据：全部 / 明确 / 不明确 / 缺失 / 待确认；
 - 审计时间范围（可选）。
 
-导出按钮改为「导出送客户」，点击先调 `preflight`：
+导出按钮拆成两个，避免混淆：
 
-- 全通过 → 二次确认弹窗（显示条数、版本范围）→ 直接下载；
-- 有拦截 → 打开拦截弹窗，不下载。
+| 按钮 | 行为 |
+| --- | --- |
+| `导出内部清单` | 走现有 `GET /api/test/bugs/export`；tester 仍只导出自己提交/负责；文件名 `PerfBox_内部缺陷清单_*.xlsx`；点击时提示「内部使用，不能直接送客户」 |
+| `送客户批次` | 打开批次页（UI-7），不直接导文件 |
 
 #### UI-6 审计详情抽屉
 
@@ -1087,7 +1118,7 @@ UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五�
 
 1. **结论卡**：大标签 + 分数 + 最后审计时间 + 模型 + 「审计中」状态；右上角「重新审计」。
 2. **五维检查表**：每行维度名、✓/!/✗、一句话问题、建议；点击可定位到下方问题点。
-3. **必要信息 chips**：版本 / 模块 / 工位 / 复现率 / 日志录像；有=绿、无=灰、缺失=红；hover 说明来源（如「来自执行记录 run-…」）。
+3. **必要信息 chips**：版本 / 模块 / 工位 / 复现率 / 日志录像；有=绿、无=灰、缺失=红；hover 说明来源（如「来自执行记录 run-…」）。**没有截图 chip**。
 4. **问题点**：按严重级分组，每条「问题 → 怎么改」；blocker 红色左边框。
 5. **改写建议**：标题 + 描述两段，带「复制」和「应用到缺陷」（二次确认，覆盖前提示会触发重新审计）。
 6. **策划案引用**：doc / 章节 / 原文引用 / 匹配度；「查看上下文」展开 chunk；模式 B 显示「策划案全文未接入」。
@@ -1096,16 +1127,29 @@ UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五�
 
 抽屉顶部固定缺陷标题和 `bug_no`，底部固定「关闭 / 保存缺陷」。
 
-#### UI-7 导出拦截弹窗
+#### UI-7 送客户批次页（改造现有批次页，闸门主场景）
 
-- 标题：`导出被拦截：还有 5 条缺陷没准备好`
+入口：缺陷页「送客户批次」、现有缺陷批次列表；沿用现有批次详情，只加审计就绪区和两道闸。页面结构：
+
+- 顶部：批次号、客户、项目/版本、状态（`draft/sent/partial/done/cancelled`）、`exported_at`、`sent_at`、文件格式。
+- 就绪统计：可导出 / 不合格 / 未审计 / 依据待确认 / 建议补充 / 已人工通过。
+- 明细表：`PerfBox 编号`、标题、严重级、阶段、描述审计（标签+分数）、预期依据、人工标记、拦截原因。
+- 底部按钮：
+  - `导出 Excel` / `导出 CSV`：先调预检，全部通过才下载；被拦时弹 UI-8；
+  - `标记送出`：再判一次 + 校验 `export_digest`；不一致提示「导出后内容有变化，请重新导出」；
+  - `取消批次`：走现有 `batch_cancel`。
+- 已送出的批次只读，显示客户单号回填入口（现有 `batch_issues` 不变）。
+
+#### UI-8 导出拦截弹窗（批次）
+
+- 标题：`批次导出被拦截：还有 5 条缺陷没准备好`。
 - 三个计数块：不合格 1、未审计 2、预期依据待确认 2。
 - 分组列表：每条显示 `BUG-0121 标题`、拦截原因、当前标签、`去处理` 按钮（关闭弹窗并打开该缺陷抽屉）。
 - 底部说明：「这是送客户文件，必须全部通过；如需例外，请审核人人工通过并填写理由。」
 - 按钮：`去筛选这些缺陷`（把列表筛选设为被拦条件）、`关闭`；**不提供「仍然导出」**。
 - 如果超过 20 条：显示「仅列出前 20 条，共 N 条」。
 
-#### UI-8 人工覆盖 / 人工通过弹窗
+#### UI-9 人工覆盖 / 人工通过弹窗
 
 - 显示当前状态、分数、AI 结论摘要；
 - 原因 textarea（必填，≥10 字，实时计数）；
@@ -1114,34 +1158,50 @@ UI 额外显示「审计中」（`ai_jobs.state='running'`），不落成第五�
 - 提交后：更新标签、写留痕、toast「已人工通过，本次操作已记录」；
 - 失败：保留输入，显示错误。
 
+#### UI-10 AI 内联卡片（复用，不新建页面）
+
+位置不变：`版本用例筛选 → ①输入` 的 `#sel-ai-card`，`manage_ai`（admin）可见。只加两个控件：
+
+- `[ ] 启用缺陷描述审计`（`ai_audit_enabled`，默认开；`ai_enabled=0` 时灰掉并提示先启用 AI）；
+- `模型（审计）` 输入框（`ai_audit_model`，留空=沿用全局模型）。
+
+保持现状：
+
+- 接口地址、模型、超时、重排条数、启用 AI 重排、保存、测试连接；
+- **没有 key 输入框**；key 状态只显示 `已配置 key sk-****9f2c · env/file`；
+- 页面文案明确「key 只在服务端环境变量/文件中，页面不回显」。
+
 #### 状态与文案
 
 | 场景 | 表现 |
 | --- | --- |
 | AI 未配置 | 列表标签「未审计」，抽屉顶部黄条「未配置 AI，可人工审计通过」 |
+| `ai_enabled=0` | 审计开关灰掉，提示「先启用 AI 重排/调用」；缺陷仍可人工通过 |
 | 审计中 | 标签「审计中」+ 旋转小图标；3 秒轮询一次，最多 60 秒 |
 | AI 超时/失败 | 标签「未审计」，抽屉显示错误原因和「重试」；本地预检结果仍展示 |
 | 依据过期 | 标签「未审计」+ 提示「用例预期已变更，需重新审计」 |
-| 建议补充 | 黄色标签；导出允许但弹窗提示 |
+| 建议补充 | 黄色标签；批次可导出但弹窗提示 |
 | 人工覆盖 | 标签保留「不合格」+ 灰色「人工通过」角标 |
+| 导出后内容变化 | 标记送出 409，提示重新导出 |
 
 ### 3.8 接口草案
 
 | 方法 | 路径 | 作用 | 权限 |
 | --- | --- | --- | --- |
-| GET | `/bugs`（扩展现有） | 返回 `audit_status/audit_score/expected_basis/audit_at/override`；支持 `audit_status`、`expected_basis` 筛选 | 按现有可见范围 |
-| GET | `/bugs/{id}/audit` | 最新审计 + 历史 + 人工操作 + 引用 | 可见该缺陷的人 |
-| POST | `/bugs/{id}/audit/retry` | 重新审计 | lead/admin 或提交人 |
-| POST | `/bugs/{id}/audit/override` | 覆盖不合格 | lead/admin |
-| POST | `/bugs/{id}/audit/manual-pass` | 未审计人工通过 | lead/admin |
-| POST | `/bugs/{id}/audit/expected` | 预期依据确认/不认可 | lead/admin |
-| POST | `/bugs/{id}/audit/return` | 退回修改 | lead/admin |
-| GET | `/bugs/export/preflight` | 按当前筛选预检，返回拦截统计 | 同导出 |
-| GET | `/bugs/export`（改造） | 加闸；`purpose=customer` 默认 | 同现有 |
-| GET | `/settings/ai` | 读取 AI 配置（key 掩码） | admin |
-| PUT | `/settings/ai` | 保存配置 | admin |
-| POST | `/settings/ai/test` | 测试连通性（只发一句固定文本） | admin |
-| GET | `/plan/status` | 策划案索引状态（文件数/最后更新/模式 A/B） | lead/admin |
+| GET | `/api/test/bugs`（扩展现有） | 返回 `audit_status/audit_score/expected_basis/audit_at/audit_state/override`；支持 `audit_status`、`expected_basis` 筛选 | 按现有可见范围 |
+| GET | `/api/test/bugs/{id}/audit` | 最新审计 + 历史 + 人工操作 + 引用 | 可见该缺陷的人 |
+| POST | `/api/test/bugs/{id}/audit/retry` | 重新审计 | lead/admin 或提交人 |
+| POST | `/api/test/bugs/{id}/audit/override` | 覆盖不合格 | lead/admin |
+| POST | `/api/test/bugs/{id}/audit/manual-pass` | 未审计人工通过 | lead/admin |
+| POST | `/api/test/bugs/{id}/audit/expected` | 预期依据确认/不认可 | lead/admin |
+| POST | `/api/test/bugs/{id}/audit/return` | 退回修改 | lead/admin |
+| GET | `/api/test/bug-batches/{id}/audit-preflight` | 批次预检：返回将被拦的条目和统计，不生成文件 | lead/admin |
+| GET | `/api/test/bug-batches/{id}/export`（改造） | 加闸；通过后写 `export_digest` | lead/admin |
+| POST | `/api/test/bug-batches/{id}/submit`（改造） | 再判 + 摘要校验 | lead/admin |
+| GET | `/api/test/bugs/export`（保留） | 内部列表导出，不加闸；tester 仍按自己范围收敛 | 现有范围 |
+| GET/PUT | `/api/test/ai/settings`（扩展） | 增加 `audit_enabled`、`audit_model`；**不接收 key**（key 仍走环境变量/文件） | admin（`manage_ai`） |
+| POST | `/api/test/ai/test`（复用） | 测试连通性 | admin |
+| GET | `/api/test/audit/plan-status` | 策划案索引状态（文件数/最后更新/模式 A/B） | lead/admin |
 
 **人工通过请求示例**
 
@@ -1153,20 +1213,27 @@ POST /api/test/bugs/88/audit/manual-pass
 }
 ```
 
-**导出被拦响应示例**
+**AI 设置扩展（不新增页面）**
 
-```json
-{
-  "error": "export_blocked",
-  "message": "还有 5 条缺陷未通过审计或依据待确认，已阻止导出",
-  "counts": {"total": 120, "invalid": 1, "unaudited": 2, "basis_pending": 2},
-  "bugs": [
-    {"id": 88, "bug_no": "BUG-0121", "title": "结算页点击再来一局后金额显示为 0", "reason": "invalid"},
-    {"id": 91, "bug_no": "BUG-0124", "title": "首页健康公告遮挡按钮", "reason": "unaudited"},
-    {"id": 95, "bug_no": "BUG-0128", "title": "模式选择页焦点错位", "reason": "basis_pending"}
-  ]
-}
+```http
+PUT /api/test/ai/settings
+{"base_url":"https://api.deepseek.com/v1/chat/completions","model":"deepseek-chat",
+ "timeout_s":30,"max_candidates":60,"enabled":true,
+ "audit_enabled":true,"audit_model":""}
 ```
+
+响应仍是 `ai_config` 公开视图 + `configured/masked/key_source`；新增 `audit_enabled/audit_model`，绝不返回 key 明文。
+
+**错误码**
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 409 | `batch_audit_blocked` | 批次导出/送出时有不合格、未审计或依据待确认 |
+| 409 | `batch_changed_reexport` | 导出后描述/用例预期发生变化，摘要不一致 |
+| 409 | `batch_not_exported` | 没导出就标记送出（现有） |
+| 403 | `audit_forbidden` | tester 尝试覆盖/人工通过/批次导出 |
+| 400 | `audit_reason_required` | 覆盖理由不足 10 字 |
+| 400 | `audit_basis_required` | 人工通过未给依据结论 |
 
 ### 3.9 数据模型
 
@@ -1178,14 +1245,17 @@ ALTER TABLE bugs ADD COLUMN audit_score INTEGER DEFAULT -1;
 ALTER TABLE bugs ADD COLUMN expected_basis TEXT DEFAULT '';      -- explicit|vague|missing|''
 ALTER TABLE bugs ADD COLUMN audit_hash TEXT DEFAULT '';
 ALTER TABLE bugs ADD COLUMN audit_at REAL DEFAULT 0;
+ALTER TABLE bugs ADD COLUMN audit_state TEXT NOT NULL DEFAULT 'idle';  -- idle|queued|running
+ALTER TABLE bugs ADD COLUMN audit_error TEXT DEFAULT '';
 ALTER TABLE bugs ADD COLUMN audit_override TEXT DEFAULT '';      -- pass|''
 ALTER TABLE bugs ADD COLUMN expected_confirmed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bugs ADD COLUMN audit_case_id INTEGER DEFAULT 0;     -- 审计时实际读的用例行
 ALTER TABLE bugs ADD COLUMN audit_plan_md5 TEXT DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_bugs_audit ON bugs(audit_status, expected_basis);
 ```
 
-> 这些是「最新结论」的冗余投影，真相仍在 `bug_audits` / `bug_audit_actions`；每次审计/覆盖后同事务更新。
+> 这些是「最新结论」的冗余投影，真相仍在 `bug_audits` / `bug_audit_actions`；每次审计/覆盖后同事务更新。`audit_state` 只表示队列/运行状态，不参与闸门判定。
 
 #### 3.9.2 `bug_audits`（append-only）
 
@@ -1194,6 +1264,7 @@ CREATE TABLE IF NOT EXISTS bug_audits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     bug_id INTEGER NOT NULL,
     content_hash TEXT NOT NULL DEFAULT '',
+    case_id INTEGER DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'unaudited',
     score INTEGER NOT NULL DEFAULT 0,
     expected_basis TEXT NOT NULL DEFAULT '',
@@ -1202,7 +1273,7 @@ CREATE TABLE IF NOT EXISTS bug_audits (
     rewrite_json TEXT DEFAULT '{}',
     citations_json TEXT DEFAULT '[]',
     model TEXT DEFAULT '',
-    prompt_version TEXT DEFAULT 'v1',
+    prompt_version TEXT DEFAULT 'bug-audit-v1',
     plan_md5 TEXT DEFAULT '',
     local_json TEXT DEFAULT '{}',       -- 不依赖 AI 的结构化预检结果
     error TEXT DEFAULT '',
@@ -1228,25 +1299,19 @@ CREATE TABLE IF NOT EXISTS bug_audit_actions (
 CREATE INDEX IF NOT EXISTS idx_bug_audit_actions ON bug_audit_actions(bug_id, created_at);
 ```
 
-#### 3.9.4 `ai_jobs`
+#### 3.9.4 `bug_external_batches` 增列（导出摘要）
 
 ```sql
-CREATE TABLE IF NOT EXISTS ai_jobs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL DEFAULT 'bug_audit',
-    target_id INTEGER NOT NULL,
-    content_hash TEXT DEFAULT '',
-    state TEXT NOT NULL DEFAULT 'queued',   -- queued|running|done|failed|cancelled
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_at REAL DEFAULT 0,
-    error TEXT DEFAULT '',
-    created_at REAL, updated_at REAL
-);
-CREATE INDEX IF NOT EXISTS idx_ai_jobs_queue ON ai_jobs(state, next_at);
-CREATE INDEX IF NOT EXISTS idx_ai_jobs_target ON ai_jobs(kind, target_id, state);
+ALTER TABLE bug_external_batches ADD COLUMN export_digest TEXT DEFAULT '';
+ALTER TABLE bug_external_batches ADD COLUMN export_snapshot_json TEXT DEFAULT '{}';
+ALTER TABLE bug_external_batches ADD COLUMN audit_blocked_count INTEGER DEFAULT 0;
 ```
 
-#### 3.9.5 策划案索引
+- `export_digest`：见 §3.5.3，导出时写、送出时校验。
+- `export_snapshot_json`：最小清单（bug_id、bug_no、updated_at、description sha、case_id、case.expected sha、audit_status、expected_basis），用于追溯「送出去的是哪一版文字」。
+- 不改 `bug_external_links` 和回填流程。
+
+#### 3.9.5 策划案索引（模式 A）
 
 ```sql
 CREATE TABLE IF NOT EXISTS plan_docs (
@@ -1273,64 +1338,106 @@ CREATE TABLE IF NOT EXISTS plan_chunks (
 CREATE INDEX IF NOT EXISTS idx_plan_chunks_doc ON plan_chunks(doc_id, ord);
 ```
 
-#### 3.9.6 导出日志（可选，但建议）
+#### 3.9.6 不新增任务表
 
-```sql
-CREATE TABLE IF NOT EXISTS audit_export_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor_person_id INTEGER DEFAULT 0,
-    purpose TEXT DEFAULT 'customer',
-    filters_json TEXT DEFAULT '{}',
-    total INTEGER DEFAULT 0,
-    blocked INTEGER DEFAULT 0,
-    created_at REAL
-);
+复用现有「后台线程 + 状态字段 + 前端轮询」模式，不建 `ai_jobs`。理由：
+
+- 现有智能筛选就是这样跑批的（`ai_status`），审计量和它同量级；
+- 重启后把 `audit_state='running'` 改回 `idle` 即可，不丢结论（结论已落 `bug_audits`）；
+- 真要持久队列，等审计量上来再加，不提前引入复杂度。
+
+### 3.10 AI 调用与配置（复用现有，不新建）
+
+#### 3.10.1 复用什么
+
+| 能力 | 现有实现 | 审计怎么用 |
+| --- | --- | --- |
+| key 读取 | `aiclient.read_key()`：`PERFBOX_AI_KEY` → `PERFBOX_AI_KEY_FILE`，永不进库 | 直接调用，不复制一套 |
+| 模型调用 | `aiclient.chat(cfg, messages, timeout, max_tokens)`：OpenAI 兼容、超时分类、429/5xx 重试、脱敏 | 直接调用；`max_tokens=1500` |
+| 连通测试 | `aiclient.test_connection(cfg)` + `POST /api/test/ai/test` | 卡片原按钮复用 |
+| 配置存储 | `app_meta` 的 `ai_enabled/ai_base_url/ai_model/ai_timeout_s/ai_insecure_tls` | 新增 `ai_audit_enabled`、`ai_audit_model` |
+| 前端卡片 | `#sel-ai-card`，`manage_ai`（admin） | 加两个控件，不加 key 输入框 |
+| 后台模式 | 智能筛选线程 + `ai_status=running` + 轮询 | 审计 worker + `audit_state` |
+
+#### 3.10.2 配置项
+
+| key | 默认 | 说明 |
+| --- | --- | --- |
+| `ai_enabled` | `0` | 总开关；关闭时审计一律 `unaudited` |
+| `ai_audit_enabled` | `1` | 审计开关；只有 `ai_enabled=1` 且本项=1 才跑 |
+| `ai_base_url` | 空 | OpenAI 兼容完整地址（到 `/chat/completions`） |
+| `ai_model` | 空 | 全局模型 |
+| `ai_audit_model` | 空 | 审计专用模型；空=沿用 `ai_model` |
+| `ai_timeout_s` | `30` | 审计复用；单次审计建议 30-45 秒 |
+| `ai_insecure_tls` | `0` | 内网自签证书时用 |
+
+- `GET/PUT /api/test/ai/settings` 增加 `audit_enabled/audit_model` 字段；**PUT 仍不接收 key**。
+- 页面只显示 `configured`、`masked`、`key_source`，不显示 key。
+- 若 `ai_model` 和 `ai_audit_model` 都为空，`aiclient.chat` 会用它自己的默认模型；实际部署建议显式填。
+
+#### 3.10.3 现有卡片怎么加（不新建页面）
+
+在 `server/static/test.html` 的 `#sel-ai-card` 里，`启用 AI 重排` 旁边加：
+
+```html
+<label class="scope-check"><input type="checkbox" id="sel-ai-audit"> 启用缺陷描述审计</label>
+<label class="field compact"><span>审计模型（可选）</span>
+  <input id="sel-ai-audit-model" placeholder="留空沿用全局模型" size="16"></label>
 ```
 
-### 3.10 AI 调用与配置（现状缺口）
+`saveAiSettings()` 的 body 增加：
 
-#### 3.10.1 配置
+```js
+audit_enabled: $('sel-ai-audit').checked,
+audit_model: $('sel-ai-audit-model').value.trim(),
+```
 
-| 项 | 存放 | 说明 |
-| --- | --- | --- |
-| `ai_enabled` | `app_meta` | 总开关，默认关 |
-| `ai_base_url` | `app_meta` | OpenAI 兼容根地址，如 `https://api.deepseek.com/v1` |
-| `ai_model` | `app_meta` | 模型名 |
-| `ai_timeout_ms` | `app_meta` | 默认 25000 |
-| `ai_max_tokens` | `app_meta` | 默认 1500 |
-| `ai_key` | **环境变量 `PERFBOX_AI_KEY` 优先**；无环境变量时允许 `app_meta` 加密/明文存 | 接口只返回 `sk-****abcd`；日志/异常统一脱敏 |
-| `ai_plan_dir` | `app_meta` | 默认 `/data/exports/feishu/plan` |
+`loadAiSettings()` 回填这两个字段；`ai_enabled=0` 时把审计开关置灰并提示。**不加 key 输入、不加独立设置页**。
 
-- 设置页 `AI 设置` 仅 admin 可见；保存时若 key 为空且原来有值，表示「不修改」。
-- 「测试连接」只发送固定一句话，不发送业务数据。
-- 未配置/401/403 → 所有任务标 `unaudited`，抽屉提示原因；不影响建单、执行、导出以外的其他功能。
+#### 3.10.4 调用与队列
 
-#### 3.10.2 调用
+- 每次审计只发：缺陷结构化字段（标题/描述/严重级/版本/模块/概率/环境）+ 关联用例 `expected`/`requirement_ref` + top 5 策划案块（每块 ≤600 字）+ JSON schema 说明。
+- `temperature` 固定 0.2（`aiclient.chat` 内置）；不发送整篇策划案、不发送人员账号、不发送录像/日志原文。
+- 输出必须是 JSON；允许模型包 ```json 代码块，服务端剥离后再解析；解析失败 → `unaudited`。
+- 429/5xx/超时由 `aiclient` 抛 `AiError(code, retryable)`；worker 对 `retryable` 重试 1 次（退避 2 秒），401/403 不重试，直接 `unaudited` 并把 `auth_error` 写 `audit_error`。
+- 限流：复用 `aiclient.throttle_check` 的模式，新增按项目 30 次/分钟的上限（批量重审时避免一次性打满）。
+- 内容哈希：`sha256(title\n description\n environment\n probability\n probability_detail\n case.expected\n case.requirement_ref\n plan_md5)`；哈希不变不重复审。
+- 重启：`audit_state='running'` → `idle`，`audit_status` 保持原值（可能是上次的旧结论），列表按 `audit_hash` 判断是否过期。
 
-- 协议：`POST {base_url}/chat/completions`，`Authorization: Bearer <key>`；stdlib `urllib.request`，超时 25s。
-- `temperature=0.1`，`response_format={"type":"json_object"}`（不支持的供应商降级为「只输出 JSON」提示）。
-- 单次请求内容：缺陷结构化字段 + 关联用例标题/预期/需求出处 + top 5 策划案块（每块 ≤600 字）+ 固定 JSON schema 说明。**不发送整篇策划案、不发送无关缺陷。**
-- 重试：429/5xx/超时重试 2 次（1s、4s 退避）；401/403 不重试，直接标未审计并提示配置。
-- 并发：worker 单线程串行（SQLite + 内网，量小足够）；`ai_jobs` 保证重启不丢。
-- 成本控制：内容哈希去重；同一缺陷 10 分钟内不重复审；批量上限（每批 apply 触发的重审最多 200 条，超出排队）。
+#### 3.10.5 策划案检索
 
-#### 3.10.3 Prompt 约定（版本化）
+- 目录：`/data/exports/feishu/plan/`；Hermes 导出 `.md/.txt/.json` 纯文本。
+- 按 md5 建 `plan_docs`，按标题层级切块 `plan_chunks`（300-600 字，重叠 80 字）。
+- 本地 TF-IDF/BM25（stdlib）取 top 5；无块过阈值 → `missing`，不调用模型做依据判断。
+- 模式 A：把 top 5 块交给模型，要求引用原文；服务端校验引用必须是 chunk 子串，否则降级 `vague`。
+- 模式 B：没有 plan 文件 → 所有缺陷 `expected_basis='missing'`，原因「未配置策划案全文」；其余四维照常审。
 
-- `prompt_version='bug-audit-v1'` 落库，便于回溯为什么当时判不合格。
-- System：角色、五个维度定义、blocker 枚举、禁止编造、只输出 JSON。
-- User：JSON 输入（缺陷 + 用例 + 引用块）。
-- 输出后做 schema 校验与引用校验；不合格的输出不入库为主结论，记 `error`。
+#### 3.10.6 本地预检（不依赖 AI）
 
-#### 3.10.4 本地预检（不依赖 AI，必须有）
-
-即使 AI 不可用，也能给出确定性的结构化检查：
+即使 `ai_enabled=0` 也做确定性检查，存 `bug_audits.local_json`：
 
 - 标题长度/空/模糊词；
-- 描述里是否有编号步骤、是否出现「预期」「实际」；
-- 版本/模块/工位/复现率/日志录像的有无（来自结构化字段）；
-- 关联用例是否存在、`expected` 是否为空、`requirement_ref` 是否为空。
+- `description` 是否有编号步骤、是否出现「预期」「实际」；
+- 版本/模块/工位/复现率/日志录像的有无（来自 `bugs`/`runs` 结构字段）；
+- 是否关联用例、`cases.expected` 是否为空、`requirement_ref` 是否为空。
 
-本地预检结果存 `bug_audits.local_json`，抽屉里展示为「本地检查」，供审核人人工通过时参考。**它不改变 `unaudited` 状态**，避免「没调 AI 却显示通过」。
+本地预检**不改变 `unaudited` 状态**，只在抽屉展示「本地检查」，供审核人人工通过时参考。
+
+#### 3.10.7 部署配置（当前 compose 没有）
+
+`deploy/docker-compose.yml` 的 `environment` 增加：
+
+```yaml
+      PERFBOX_AI_KEY: ${PERFBOX_AI_KEY:-}
+      PERFBOX_AI_KEY_FILE: ${PERFBOX_AI_KEY_FILE:-}
+```
+
+两种交付方式，二选一：
+
+1. 环境变量（推荐临时/CI）：启动时 `PERFBOX_AI_KEY=sk-... docker compose up -d`；
+2. key 文件（推荐长期）：把 key 放到宿主机 `./data/secrets/ai_key`（权限 600），设置 `PERFBOX_AI_KEY_FILE=/data/secrets/ai_key`。`./data:/data` 已经覆盖，不需要新卷，但建议在 README/部署说明里写明权限。
+
+卡片里的「保存 key」只有在配置了 `PERFBOX_AI_KEY_FILE` 时才可用（`aiclient.write_key`），否则明确提示用环境变量；页面**不提供 key 输入**。
 
 ### 3.11 权限
 
@@ -1340,18 +1447,21 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 | 重新审计 | ✅ | ✅ | ✅（自己提交的） |
 | 退回修改 | ✅ | ✅ | ❌ |
 | 人工通过/覆盖/依据确认 | ✅ | ✅ | ❌ |
-| 导出送客户 | ✅ | ✅ | ✅（受闸限制） |
-| AI 设置 | ✅ | ❌ | ❌ |
+| 批次导出 / 标记送出 | ✅ | ✅ | ❌（不在 tester 白名单） |
+| 列表导出（内部） | ✅ | ✅ | ✅（仅自己提交/负责） |
+| AI 设置/审计开关 | ✅（`manage_ai`） | ❌ | ❌ |
 | 策划案索引状态 | ✅ | ✅ | ❌ |
 
-- 后端复用 `_bug_visible()` 的可见范围（tester 只能看自己提交/负责/回归的缺陷，`server/testapi.py:968-980`）。
-- 「审核人」在现有角色里没有独立角色，本方案映射为 `lead/admin`；如果客户要求独立「审核员」角色，需要新增角色（§5）。
+- 后端要在 audit handler 里显式校验角色；现有 `_permission_problem` 对 lead 默认放行，不能只靠前端。
+- 缺陷可见范围继续用 `_bug_visible()`（tester 只能看自己提交/负责/回归的）。
+- 批次链路本来就不在 tester GET/POST 白名单，保持不动。
+- 「审核人」映射为 `lead/admin`；如果要独立角色，见 §5。
 
 ### 3.12 边界与失败兜底
 
 | 场景 | 表现 | 兜底 |
 | --- | --- | --- |
-| AI 未配置 | 全部未审计 | 人工通过路径可用；设置页引导配置 |
+| AI 未配置 | 全部未审计 | 人工通过路径可用；缺陷页提供「去 AI 设置」链接，跳到现有内联卡片 |
 | AI 超时/429/5xx | 未审计 + 原因 | 自动重试 2 次；之后人工重试 |
 | AI 返回非 JSON | 未审计 + `invalid_json` | 不把半截文本当结论 |
 | AI 编造章节 | 引用校验失败 | 降级 `vague`，标 `citation_invalid`，不展示假引用 |
@@ -1360,7 +1470,7 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 | 缺陷描述 8000 字上限 | 截断风险 | 审计只取前 4000 字 + 提示「描述过长，建议精简」 |
 | 缺陷被删除 | 任务取消 | 导出/列表不显示；审计记录保留 |
 | 缺陷内容在审计中被编辑 | 旧审计过期 | 内容哈希不一致 → 按未审计，自动重投 |
-| 用例 revision 更新 | 关联缺陷依据过期 | 批量投递重审（上限 200），标「依据待重审」 |
+| 用例内容更新（COW 新行） | 关联缺陷依据过期 | 批量投递重审（上限 200），标「依据待重审」 |
 | 并发人工操作 | 后写覆盖 | 以最新 `bug_audits` + 最新 action 时间为准；actions append-only |
 | 导出 10000 条上限 | 现有行为 | 先缩范围；预检同样受上限约束 |
 | 模型费用失控 | — | 每日审计上限（可配置，默认 2000 次）；超限排队并提示 |
@@ -1368,31 +1478,34 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 
 ### 3.13 验收标准
 
-1. 手工新建缺陷后 1 分钟内出现「审计中 → 通过/建议补充/不合格/未审计」之一；建单接口响应不被 AI 拖慢。
-2. 执行失败自动建单的每条缺陷都生成审计任务；同一 `(run_id, client_uid)` 重试不会重复审计。
-3. 编辑描述后旧审计立即标记过期（列表显示「审计中/未审计」），完成后更新分数。
-4. 五个维度都有结论和至少一句问题/建议；必要信息 chips 与结构化字段一致（无 run 的手工单不显示「工位」为已具备）。
-5. 未配置 AI 时：全部未审计，抽屉显示本地检查结果；人工通过（填理由+依据结论）后可导出。
-6. 审核人覆盖「不合格」：列表标签保留不合格 + 人工角标；hover 显示操作人/时间/理由；刷新后仍在。
-7. 依据模式 B 下：所有缺陷依据=缺失；人工确认（填说明）后依据闸放行；未确认时导出被拦。
-8. 模式 A 下：能给出 doc/章节/原文引用；引用必须是策划案原文子串；伪造引用会被降级。
-9. 导出时存在 1 条不合格 + 1 条未审计 + 1 条依据待确认：接口 409，文件不生成；弹窗计数与列表一致。
-10. 修复上述 3 条后再次导出：成功生成 xlsx，内容与现有 21 列一致（不混入审计内部列）。
-11. 建议补充不拦导出，但前端有提示。
-12. 测试员不能调用覆盖/人工通过接口（403）；只能看自己可见的缺陷审计。
-13. AI 超时/401 后：任务进入失败队列，缺陷仍可人工处理；服务重启后队列继续。
-14. 用例同步修改了缺陷关联用例的 expected：未关闭缺陷被投递重审；已关闭缺陷不重审（可配置）。
-15. 审计历史能看到每次状态/分数变化和全部人工动作，顺序正确。
+1. `#sel-ai-card` 仍只对 `manage_ai`（admin）可见；页面没有 key 输入框；key 只显示 `sk-****xxxx · env/file`。
+2. 卡片里能打开/关闭「缺陷描述审计」并保存 `audit_model`；`ai_enabled=0` 时审计开关灰掉，审计结果全为未审计。
+3. 手工新建缺陷后 1 分钟内出现「审计中 → 通过/建议补充/不合格/未审计」之一；建单接口响应不被 AI 拖慢。
+4. 编辑描述后旧审计立即标记过期（列表显示「审计中/未审计」），完成后更新分数。
+5. 执行失败自动建单的每条缺陷都生成审计任务；同一 `(run_id, client_uid)` 重试不会重复审计。
+6. 审计输入只有 description + 关联用例 expected/requirement_ref + run 的录像/日志；抽屉的 chips 只有「版本/模块/工位/复现率/日志录像」，**没有截图**，也没有任何「截图已检查」文案。
+7. 未配置 AI 时：全部未审计，抽屉显示本地检查结果；人工通过（填理由+依据结论）后可导出。
+8. 审核人覆盖「不合格」：列表标签保留不合格 + 人工角标；hover 显示操作人/时间/理由；刷新后仍在。
+9. 依据模式 B 下：所有缺陷依据=缺失；人工确认（填说明）后依据闸放行；未确认时批次导出被拦。
+10. 模式 A 下：能给出 doc/章节/原文引用；引用必须是策划案原文子串；伪造引用会被降级。
+11. 批次内有 1 条不合格 + 1 条未审计 + 1 条依据待确认：`GET /bug-batches/{id}/export` 返回 409 `batch_audit_blocked`，文件不生成；弹窗计数与明细一致。
+12. 修复上述 3 条后重新导出：成功生成 Excel/CSV，列与现有 12 列一致（不混入审计内部列），批次写入 `export_digest`。
+13. 导出后修改任一缺陷描述（或关联用例 expected 变化），再点「标记送出」：返回 409 `batch_changed_reexport`，提示重新导出。
+14. `GET /api/test/bugs/export` 保持可用，tester 仍只导出自己提交/负责；文件名为 `PerfBox_内部缺陷清单_*`；页面标注「内部使用，不能直接送客户」；该导出不因审计状态被拦。
+15. 建议补充不拦批次导出，但批次页显示「N 条建议补充」。
+16. tester 调用覆盖/人工通过/批次导出接口返回 403；只能看自己可见缺陷的审计。
+17. AI 超时/401 后：任务进入 `audit_state='idle'`，`audit_status='unaudited'`，缺陷仍可人工处理；服务重启后 `running` 不会卡死。
+18. 用例同步产生 COW 新行后：未关闭缺陷改指新行并投递重审；已送出/已关闭缺陷保持旧行；审计记录里 `audit_case_id` 可追溯当时读的是哪一行。
+19. 审计历史能看到每次状态/分数变化和全部人工动作，顺序正确。
 
 ### 3.14 隐私与合规
 
 - 发送到外部模型的内容包含缺陷描述、用例预期、策划案片段，可能含未公开玩法；上线前必须确认客户允许出网/允许使用该模型（§5）。
 - 只发必要片段，不发整篇策划案、不发人员账号/工号、不发录像/日志原文。
-- 日志脱敏：`Authorization`、`api_key`、`key` 一律不落日志；异常信息截断。
-- 审计结论是内部质量信息，不写进送客户 Excel。
-- 人工覆盖必须留理由，避免「静默放行」；导出日志保留操作人和筛选条件。
-
----
+- key 只从 `PERFBOX_AI_KEY` / `PERFBOX_AI_KEY_FILE` 读取；`aiclient` 已有脱敏，日志不打印 `Authorization`；部署时提醒 key 文件 600 权限。
+- 审计结论是内部质量信息，不写进送客户 Excel/CSV。
+- 人工覆盖必须留理由，避免「静默放行」；`export_digest` + `export_snapshot_json` 保留送出去的文字版本。
+- 不审计截图：当前模型没有截图字段，方案不承诺图片内容检查。
 
 ## 4. 两个功能的联动
 
@@ -1406,17 +1519,22 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 
 ### 4.2 用例同步会改变缺陷依据的有效性
 
-- 功能一应用 revision 后，若某条用例的 `expected` 变化：
-  - 找到 `bugs.case_id` 指向该用例（或该用例的历史行）且状态未关闭/未拒绝的缺陷；
-  - 把这些缺陷的审计标记为「依据待重审」，投递重审任务（每批上限 200，去重）；
-  - 列表显示「依据待重审」，导出按未审计处理，直到重审完成或人工确认。
-- 若只是 P/Q 或备注变化，不触发重审。
-- 审计记录里保存当时使用的 `case_revision_id`，可以回答「这条结论基于哪一版用例」。
+功能一采用 COW 后，同步不会改旧行文字，所以「历史缺陷依据被动变化」的问题天然消失；但**未送客户的缺陷应该跟上最新预期**：
+
+| 缺陷阶段 | 处理 |
+| --- | --- |
+| `pending_review` / `review_rejected` / `to_send`（还没送客户） | 同步应用 COW 新行后，把 `bugs.case_id` 从旧行改指新行；`audit_hash` 失效，投递重审；列表显示「审计中」，导出闸按未审计处理直到完成 |
+| `sent` / `customer_rejected` / `to_regress` / `regressing` / `regress_failed` / `closed` / `cancelled`（已送或已闭环） | **不改 `case_id`**，保持送客户时的依据；`case_*_snapshot` 和 `audit_case_id` 可追溯当时文字。`regress_failed` 重新建批次时，人工确认是否要用新预期，不自动改 |
+| 只改 P/Q 或备注 | 不触发重审、不改 `case_id` |
+
+- 每批最多重审 200 条，按 `bug_id + 新 hash` 去重；超出的排队到下一轮。
+- `bug_audits.case_id` 记录审计时实际读的用例行，能回答「这条结论基于哪一版用例」。
+- 批次 `draft` 的明细实时 JOIN `bugs` → 缺陷改指新行后，批次里看到的是新预期；`export_digest` 会变化，标记送出前必须重新导出（见 §3.5.3）。
 
 ### 4.3 质量门禁共享同一个「客户可交付」概念
 
-- 缺陷导出走审计闸；
-- 未来如果执行结果导出也要送客户，可以复用同一套「可交付」判定（本期不做，避免范围膨胀）。
+- 缺陷送客户走批次审计闸（导出 + 标记送出两道）；
+- 未来如果执行结果也要送客户，可以复用同一套「可交付」判定（本期不做，避免范围膨胀）。
 
 ---
 
@@ -1425,20 +1543,23 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 | # | 待确认 | 为什么必须确认 | 方案里的临时处理 | 阻塞程度 |
 | --- | --- | --- | --- | --- |
 | D1 | **百变贪吃蛇策划案链接/全文**还没给，Hermes 暂时导不了 | 决定「预期依据」是模式 A 还是 B | 两种模式都实现；默认按 B 上线，plan 目录出现文件自动切 A | 阻塞模式 A，不阻塞上线 |
-| D2 | PerfBox 项目还没建，项目名/版本名待定 | 首次导入要建项目/版本，不能写死 ID | 向导里填名称，默认项目「百变贪吃蛇」、版本「v1.0」（与 `create_project` 一致），不绑定 ID | 不阻塞 |
+| D2 | PerfBox 项目还没建，项目名/版本名待定 | 首次导入要建项目/版本，不能写死 ID | 向导里填名称，默认项目「百变贪吃蛇」、版本「v1.0」，不绑定 ID | 不阻塞 |
 | D3 | Hermes 导出的 JSON **真实结构**（是否含表头、sheet 名、exported_at、是否 `rows/values`、是否原子写） | 解析层不能靠猜 | 兼容三种形态 + 表头识别 + 原子写约定；以样例为准 | 阻塞解析器定稿 |
 | D4 | 宿主机实际部署目录是否就是 `/opt/perfbox/data`（compose 用的是 `./data:/data`） | 目录映射错了读不到文件 | 只认容器内 `/data/exports/feishu`，可通过环境变量覆盖 | 阻塞联调 |
-| D5 | 「现有 DeepSeek/OpenAI 兼容客户端和 AI 设置」在哪 | 当前工作区没有；可能在未提供的 `public-https` 分支 | 新增最小客户端 + `app_meta` 配置；若已有则替换调用层 | 阻塞功能二开发 |
-| D6 | 是否允许缺陷内容/策划案片段出网到模型供应商；用哪个模型/网关；key 谁提供 | 合规与网络审批 | 默认关闭 AI，未配置=未审计；支持内网兼容地址 | 阻塞功能二上线 |
-| D7 | 「导出送客户」具体指哪个入口：现有 `bugs/export`、`results/export`，还是另有交付流程 | 闸门装错地方等于没装 | 先装 `bugs/export`；results 不动 | 阻塞功能二验收 |
-| D8 | 历史缺陷（上线前已存在的）是否要一次性补审/豁免 | 否则上线第一天所有历史缺陷都未审计，导出全被拦 | 建议设 `audit_gate_from` 时间点，之前创建的缺陷标「历史未审计」不拦；编辑后重新纳入 | 阻塞上线策略 |
-| D9 | P/Q 是否只在飞书维护，PerfBox 只读？要不要回写 P/Q？ | 回写涉及飞书权限、冲突合并，工作量翻倍 | 只读展示，不回写；P/Q 以导出文件为准 | 影响范围 |
-| D10 | 用例类型（`func/perf/other`）统一算什么；P3 映射到 3 是否可接受 | 562 条全落「其他」会影响用例页筛选 | 建议全 `func`，`priority_raw` 保 P0-P3；P0→1、P1→2、P2→3、P3→3 | 影响体验 |
-| D11 | 删除用例时若有未执行任务：取消任务还是保留？ | 影响执行端任务列表 | 默认不勾选删除，必须显式确认「同时取消未执行任务」 | 影响验收 |
+| D5 | AI 的 key 怎么交付：环境变量还是 `PERFBOX_AI_KEY_FILE` 文件；内网出网是否放行 | 现有 `aiclient` 支持两种，但 compose 还没配位置 | 按 §3.10.7 增加两个环境变量；key 文件放 `/data/secrets/ai_key`，权限 600 | 阻塞审计上线 |
+| D6 | 用哪个模型/网关；审计是否允许和筛选共用模型 | 影响成本和质量 | 默认沿用 `ai_model`，新增 `ai_audit_model` 可覆盖 | 不阻塞开发 |
+| D7 | **送客户批次**用哪个客户、谁有权导出/标记送出、现有客户单回填流程是否不变 | 闸门位置和权限依赖它 | 客户/权限沿用现有 `bug_customers`、`send_bugs`、`fill_external`；闸只加导出和送出 | 阻塞验收 |
+| D8 | 历史缺陷（上线前已存在的）是否要一次性补审/豁免 | 否则老缺陷全未审计，批次导出全被拦 | 建议设 `audit_gate_from` 时间点：之前创建的缺陷标「历史未审计」，不拦；编辑后纳入 | 阻塞上线策略 |
+| D9 | P/Q 是否只在飞书维护，PerfBox 只读？要不要回写 | 回写涉及飞书权限、冲突合并 | 只读展示，不回写；P/Q 以导出文件为准 | 影响范围 |
+| D10 | 用例类型（`func/perf/other`）统一算什么；P3 映射到 3 是否可接受 | 562 条全落「其他」会影响筛选 | 建议全 `func`，`priority_raw` 保 P0-P3；P0→1、P1→2、P2→3、P3→3 | 影响体验 |
+| D11 | 删除用例时若有未执行任务：取消还是保留？ | 影响执行端任务列表 | 默认不勾选删除；勾选后取消 state=0 分配，running run 不动 | 影响验收 |
 | D12 | 缺陷是否需要新增「截图上传」和结构化「复现步骤/预期/实际」字段 | 当前只有 description，审计精度受限 | 本期按纯文本审计；截图项按「不存在」处理 | 影响审计质量 |
 | D13 | 飞书表 R-T 无表头列到底是什么（截图为 P/Q，R-T 未给样例） | 可能是有效数据，也可能是导出脏列 | 本期忽略 + 警告；确认后再加映射 | 不阻塞 |
-| D14 | 「审核人」是否要独立角色（现有只有 admin/lead/tester） | 覆盖权限给谁 | 暂映射 lead/admin | 影响权限设计 |
-| D15 | 每日同步的执行时间、是否要失败告警（企业微信/飞书通知） | 无人看差异页时批次会堆积 | 默认每 10 分钟扫描、每日首个新文件生成批次；只在页面显示角标 | 不阻塞 |
+| D14 | 「审核人」是否要独立角色（现有只有 admin/lead/tester） | 覆盖权限给谁 | 暂映射 lead/admin；新增 `review_bug_audit` 权限位 | 影响权限设计 |
+| D15 | 每日同步的时间、失败是否要通知（企业微信/飞书） | 无人看差异页时批次会堆积 | 默认每 10 分钟扫描、每日首个新文件生成批次；只在页面显示角标 | 不阻塞 |
+| D16 | **P/Q 元数据是否允许刷新基线行的 `review_state/review_note` 两列** | 严格「基线不动」与「状态展示」冲突 | 只刷新这两列元数据，内容字段不动；如果要求绝对不动，改为独立 `case_review_states` 表（多一次 JOIN） | 影响实现细节 |
+| D17 | 列表导出改名「内部缺陷清单」是否可接受 | 现场可能已经按旧文件名找文件 | 建议改，保留旧文件内容与筛选；如不能改，只在页面标注「内部使用」 | 不阻塞 |
+| D18 | 审计开关默认值：`ai_audit_enabled` 默认开还是关 | 默认开会在启用 AI 后自动产生费用 | 方案默认 `1`（有 AI 才跑）；如要灰度，默认 `0`，admin 手动开 | 影响上线 |
 
 ---
 
@@ -1446,20 +1567,23 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 
 | # | 风险 | 影响 | 概率 | 应对 |
 | --- | --- | --- | --- | --- |
-| R1 | 导出加闸后，历史缺陷全部未审计，导致「一条也导不出去」 | 业务中断、用户抵触 | 高 | 上线前定 D8：历史缺陷豁免/批量补审；先灰度到 lead，再放开 tester |
-| R2 | 把 `bugs/export` 当送客户入口，但实际交付走别的系统 | 闸门形同虚设 | 中 | 先确认 D7；如另有入口，把判定函数复用到那个入口 |
+| R1 | 批次导出加闸后，历史缺陷全部未审计，导致「一批也送不出去」 | 交付中断、用户抵触 | 高 | 上线前定 D8：历史缺陷豁免/批量补审；先在内部客户/小批次灰度 |
+| R2 | 把列表导出当送客户入口，或现场绕过批次直接发列表文件 | 闸门形同虚设 | 中 | 列表导出改名「内部缺陷清单」并在页面标注；批次导出/送出双闸；培训/公告明确交付只走批次 |
 | R3 | 飞书 JSON 结构/表头变动，同步天天报错 | 信任度下降 | 中 | 表头别名映射、批次失败可见、错误行可导出；契约写进 Hermes 交付说明 |
 | R4 | 「待复核→已采纳」被误判为无变化，内容永远不更新 | 数据静默落后 | 中 | 双哈希 `last_seen/applied`（§2.7.1），列入验收 12 |
 | R5 | 编号体系重编被当成 562 条删除+新增 | 误删、任务全乱 | 中 | 阈值阻断 + admin 二次确认；默认不自动应用删除 |
 | R6 | 合并单元格继承错模块，562 条模块大面积错位 | 统计/筛选用错 | 中 | 只在模块列为空且 key 非空时继承；预览黄色标记；可关掉继承 |
-| R7 | 版本副本数量膨胀（每条修改一份副本） | 用例页重复、查询变慢 | 中 | 复用现有副本语义（同基线只保留一份副本，后续原地改）；索引 `(version_id, case_no)` |
-| R8 | AI 判「不合格」但人认为没问题，反复覆盖 | 审核疲劳、闸门被绕过 | 高 | 阈值可调、blocker 枚举可解释、覆盖留痕、每周抽样复盘；不要把 minor 判成 blocker |
-| R9 | 模型编造策划案章节 | 假依据进结论 | 中 | 引用必须是原文子串 + 服务端校验；不合格降级 |
-| R10 | 策划案全文过期（V2.3 当 V2.4 用） | 依据错误 | 中 | 文件名/头部版本号入库；抽屉显示引用文档版本；过期提醒 |
-| R11 | 审计把未公开玩法发给外部模型 | 合规风险 | 低-中 | 默认关闭；出网审批；只发片段；支持内网网关 |
-| R12 | 562 条 revision 日积月累撑大 SQLite | 备份/查询变慢 | 低 | 体积估算可控；预留按时间归档策略（本期不做） |
-| R13 | 同步应用与执行端同时写库，SQLite 锁冲突 | 偶发 503 | 中 | `BEGIN IMMEDIATE` + 短事务 + 重试提示；避免在 apply 里调用网络 |
-| R14 | 用例 revision 变更触发大量重审，费用/队列暴涨 | 成本、延迟 | 中 | 每批上限 200、去重、只重审未关闭缺陷；每日上限可配 |
+| R7 | COW 让 `cases` 行数增长，旧行与新行同 key | 查询/看板统计错、唯一键冲突 | 中 | 部分唯一索引只约束 `enabled=1`；先停旧行再插新行；所有列表只取启用行；旧行按 `replaces_case_id` 链查 |
+| R8 | 任务/缺陷忘记改指新行，测试员继续执行旧内容 | 执行结果对不上用例 | 中 | apply 事务内统一迁移 state=0/1 且无 running run 的分配；bugs 按阶段改指；验收 14/15 覆盖 |
+| R9 | AI 判「不合格」但人认为没问题，反复覆盖 | 审核疲劳、闸门被绕过 | 高 | 阈值可调、blocker 枚举可解释、覆盖留痕、每周抽样复盘；不要把 minor 判成 blocker |
+| R10 | 模型编造策划案章节 | 假依据进结论 | 中 | 引用必须是原文子串 + 服务端校验；不合格降级 |
+| R11 | 策划案全文过期（V2.3 当 V2.4 用） | 依据错误 | 中 | 文件名/头部版本号入库；抽屉显示引用文档版本；过期提醒 |
+| R12 | 审计把未公开玩法发给外部模型 | 合规风险 | 低-中 | 默认关闭；出网审批；只发片段；支持内网网关；key 不落库 |
+| R13 | COW 旧行日积月累撑大 SQLite | 备份/查询变慢 | 低 | 年增约 2-7 千行，体积可控；预留按时间归档旧行（本期不做） |
+| R14 | 同步应用与执行端同时写库，SQLite 锁冲突 | 偶发 503 | 中 | `BEGIN IMMEDIATE` + 短事务 + 重试提示；避免在 apply 里调用网络 |
+| R15 | 用例内容更新触发大量重审，费用/队列暴涨 | 成本、延迟 | 中 | 每批上限 200、去重、只重审未送客户缺陷；每日上限可配 |
+| R16 | 导出后改描述/换用例预期，再标记送出 | 客户收到的文字与 PerfBox 不一致 | 中 | `export_digest` + `export_snapshot_json`；送出时摘要不一致强制重新导出 |
+| R17 | 现有 `#sel-ai-card` 在筛选页，缺陷审核人不一定会去开 | 审计开关找不到 | 低-中 | 缺陷页/审计抽屉提供「去 AI 设置」链接，跳到该卡片；不复制第二张卡片 |
 
 ---
 
@@ -1473,37 +1597,37 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 - 退出标准：562 行样例能稳定解析出 562 条；缺列/重复键/合并单元格/额外列四类边界有可复现结果；基线不被写。
 - 依赖：D3、D13。
 
-### 阶段 1：首次导入 + P/Q 展示
+### 阶段 1：首次导入 + COW 模型 + P/Q 展示
 
-- 交付：`case_sources` / 批次表 / `cases` 增列 / `case_revisions` r1；导入向导 4 步；项目+基线+v1.0 落库；用例页复核列/筛选。
-- 退出标准：§2.14 的 1-8 全过；现有 Excel 导入回归通过。
-- 依赖：D2、D10。
+- 交付：`case_sources` / 批次表 / `cases` 增列（含 `source_key/replaces_case_id`）；导入向导 4 步；项目+基线+v1.0 当前行；用例页复核列/筛选。
+- 退出标准：§2.14 的 1-8 全过；基线 562 行不变；v1.0 当前行唯一；现有 Excel 导入回归通过。
+- 依赖：D2、D10、D16。
 
-### 阶段 2：每日同步 + 差异确认 + 变更历史
+### 阶段 2：每日同步 + 差异确认 + COW 变更链
 
-- 交付：目录扫描线程、`case_sync_state`、差异页、逐条勾选、digest 应用、revision 时间线；删除与任务冲突处理。
-- 退出标准：§2.14 的 9-18 全过；重点验证「待复核第二天采纳」和「删除有任务」。
+- 交付：目录扫描线程、`case_sync_state`、差异页、逐条勾选、digest 应用、`apply_feishu_sync`（插新行/停旧行/改指 version_case_changes）、任务迁移、历史链接口。
+- 退出标准：§2.14 的 9-19 全过；重点验证「待复核第二天采纳」「删除有任务」「旧 run 文字不变」。
 - 依赖：D4、D9、D11。
 
-### 阶段 3：审计后端 + 列表展示
+### 阶段 3：审计后端 + 列表展示（复用现有 AI）
 
-- 交付：`bug_audits` / actions / jobs；AI 客户端与配置；本地预检；模式 B 依据缺失；列表审计列/筛选；抽屉（不含覆盖）。
-- 退出标准：§3.13 的 1-5、9、11、13 全过；AI 关闭时功能可用。
-- 依赖：D5、D6、D12。
+- 交付：`bug_audits` / `bug_audit_actions`；`bugaudit.py` 复用 `aiclient.chat`；`#sel-ai-card` 加审计开关/模型；本地预检；模式 B 依据缺失；列表审计列/筛选；抽屉（不含覆盖）。
+- 退出标准：§3.13 的 1-7、15、17 全过；AI 关闭时功能可用；页面仍无 key 输入框。
+- 依赖：D5、D6、D12、D18。
 
-### 阶段 4：导出闸 + 人工覆盖 + 依据确认
+### 阶段 4：批次导出闸 + 人工覆盖 + 依据确认
 
-- 交付：导出前统一判定、409 拦截、拦截弹窗、覆盖/人工通过/依据确认、留痕、导出日志；模式 A 检索与引用校验。
-- 退出标准：§3.13 的 6-10、12、14-15 全过；历史缺陷策略落地。
-- 依赖：D1、D7、D8、D14。
+- 交付：`_bug_batch_export` / `_bug_batch_submit` 闸门、`export_digest`、批次预检接口、拦截弹窗、覆盖/人工通过/依据确认、留痕；列表导出改名「内部缺陷清单」；模式 A 检索与引用校验。
+- 退出标准：§3.13 的 8-16、18-19 全过；历史缺陷策略落地；tester 调批次接口 403。
+- 依赖：D1、D7、D8、D14、D17。
 
 ### 阶段 5：联动与运营
 
-- 交付：用例 revision 触发缺陷重审；策划案更新提示；审计统计（合格率/覆盖率/人工覆盖率）；告警。
+- 交付：COW 更新触发未送客户缺陷重审；策划案更新提示；审计统计（合格率/覆盖率/人工覆盖率）；告警。
 - 退出标准：§4.2 场景可复现；连续 2 周审计失败率 <5%；人工覆盖率可解释。
 - 依赖：阶段 2/4 稳定。
 
-**建议顺序理由**：功能一的解析和基线导入不依赖 AI，先落地能立刻减少手工导 Excel；功能二的闸门会改变现有导出行为，放在后面，等审计质量和历史策略验证过再开。
+**建议顺序理由**：功能一的解析和基线导入不依赖 AI；功能二的闸门会改变送客户交付，放在后面，等审计质量和历史策略验证过再开。
 
 ---
 
@@ -1549,7 +1673,7 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 | 稳定键 | 全局编号；跨天、跨版本不变，用来判断「同一条用例」 |
 | 批次 | 一次同步尝试（preview/applied/ignored/superseded/failed） |
 | 差异项 | 批次里的一条新增/修改/删除/无变化/错误 |
-| revision | 用例内容的一次完整快照，按「项目 + 全局编号」递增 |
+| 用例行版本 | copy-on-write 的一条用例行；`replaces_case_id` 串成历史链 |
 | 版本副本 | 版本视图里从基线复制出来、承载本版修改的 `cases` 行 |
 | P/Q | 飞书 P 列复核状态 / Q 列复核建议 |
 | 模式 A / B | 有策划案全文 / 没有全文 |
@@ -1562,8 +1686,11 @@ CREATE TABLE IF NOT EXISTS audit_export_logs (
 | UI-1 | 用例页（含复核列、来源列、同步入口） | P/Q 展示 |
 | UI-2 | 飞书导入向导（4 步） | 表头校验/预览/错误行 |
 | UI-3 | 同步差异确认（统计、筛选、逐条勾选、字段新旧值） | 新增/修改/删除、P/Q、逐条确认 |
-| UI-4 | 用例变更历史（时间线 + 快照对比） | 变更历史 |
-| UI-5 | 缺陷列表（描述审计列、预期依据列、筛选） | 审计列 + 分数 |
+| UI-4 | 用例变更历史（COW 链 + 快照对比） | 变更历史 |
+| UI-5 | 缺陷列表（描述审计列、预期依据列、筛选、内部导出） | 审计列 + 分数、内部导出标注 |
 | UI-6 | 审计详情抽屉（五维、chips、问题点、改写、引用、留痕） | 详情抽屉 |
-| UI-7 | 导出拦截弹窗 | 导出拦截提示 |
-| UI-8 | 人工覆盖 / 人工通过弹窗 | 人工覆盖/留痕 |
+| UI-7 | 送客户批次页（就绪统计、明细、导出/标记送出） | 批次链路 |
+| UI-8 | 批次导出拦截弹窗 | 导出拦截提示 |
+| UI-9 | 人工覆盖 / 人工通过弹窗 | 人工覆盖/留痕 |
+| UI-10 | AI 内联卡片（审计开关/模型，无 key 输入） | 复用现有 AI 设置 |
+

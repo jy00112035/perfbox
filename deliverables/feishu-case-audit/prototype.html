@@ -501,7 +501,7 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
     <div class="wrap">
       <div class="proto-note">
         <b>静态原型</b>
-        <span>不连后端，数据为演示；左侧切换「测试用例管理 / 缺陷管理」，按页面按钮可查看全部状态。</span>
+        <span>不连后端，数据为演示；左侧切换「测试用例管理 / 缺陷管理」，缺陷页可打开送客户批次和 AI 内联卡片。</span>
         <span class="spacer"></span>
         <button type="button" class="op-link" id="reset-demo">重置演示状态</button>
       </div>
@@ -616,13 +616,20 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
         <div class="page-head">
           <h1>缺陷管理</h1>
           <span class="scope-pill"><i></i>百变贪吃蛇 · v1.0</span>
-          <span class="sub">送客户前必须过「描述审计」和「预期依据」两道闸</span>
+          <span class="sub">送客户走「批次」链路：建批次 → 导出 → 标记送出 → 回填单号</span>
           <span class="spacer"></span>
-          <label class="check" title="原型用：勾选后模拟全部通过">
+          <label class="check" title="原型用：勾选后模拟批次全部通过">
             <input type="checkbox" id="simulate-pass"> 模拟全部通过
           </label>
-          <button type="button" class="btn" id="export-btn">导出送客户</button>
-          <button type="button" class="btn primary" id="bug-new">手工新建缺陷</button>
+          <button type="button" class="btn" id="ai-settings-btn">AI 设置</button>
+          <button type="button" class="btn" id="internal-export">导出内部清单</button>
+          <button type="button" class="btn primary" id="open-batch">送客户批次</button>
+          <button type="button" class="btn" id="bug-new">新建缺陷</button>
+        </div>
+
+        <div class="callout" style="margin-bottom:12px">
+          <b>两种导出不一样：</b>「导出内部清单」走现有列表导出，tester 只能导自己提交/负责，文件名会带「内部缺陷清单」，<b>不能直接送客户</b>；
+          「送客户批次」才受描述审计和预期依据两道闸限制。
         </div>
 
         <div class="controls">
@@ -700,6 +707,109 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
       </section>
     </div>
   </main>
+</div>
+
+<!-- ==================== 送客户批次 ==================== -->
+<div class="modal-backdrop" id="batch" hidden>
+  <div class="modal wide">
+    <div class="modal-head">
+      <div>
+        <h2>送客户批次 · B20261222-01</h2>
+        <div class="hint">客户：示例客户 · 版本 v1.0 · 状态：草稿（未导出）</div>
+      </div>
+      <span class="spacer"></span>
+      <button type="button" class="close-x" data-close="batch">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="batch-bar">
+        <span>批次 <b>B20261222-01</b></span>
+        <span>客户 <b>示例客户</b></span>
+        <span>项目/版本 <b>百变贪吃蛇 / v1.0</b></span>
+        <span>导出 <b id="batch-exported-at">未导出</b></span>
+        <span>送出 <b id="batch-sent-at">未送出</b></span>
+        <span class="spacer"></span>
+        <span class="badge b-blue" id="batch-state">draft</span>
+      </div>
+
+      <div class="stat-grid" style="grid-template-columns:repeat(6,minmax(0,1fr))">
+        <div class="stat"><b id="batch-total">10</b><span>批次条目</span></div>
+        <div class="stat green"><b id="batch-ready">3</b><span>可导出</span></div>
+        <div class="stat red"><b id="batch-invalid">2</b><span>不合格</span></div>
+        <div class="stat gray"><b id="batch-unaudited">2</b><span>未审计</span></div>
+        <div class="stat amber"><b id="batch-basis">3</b><span>依据待确认</span></div>
+        <div class="stat amber"><b id="batch-suggest">2</b><span>建议补充</span></div>
+      </div>
+
+      <div class="table-wrap" style="max-height:340px">
+        <table class="grid-table">
+          <thead>
+            <tr><th>PerfBox 编号</th><th>标题</th><th>严重级</th><th>阶段</th>
+              <th>描述审计</th><th>预期依据</th><th>拦截原因</th></tr>
+          </thead>
+          <tbody id="batch-items"></tbody>
+        </table>
+      </div>
+
+      <div class="callout warn" style="margin-top:10px">
+        <b>闸门规则：</b>批次导出和「标记送出」都会检查；不合格、未审计、预期依据待确认的条目会拦住整批，没有「仍然导出」的旁路。
+        列表导出不受影响，但只能内部使用。
+      </div>
+
+      <label class="check" style="margin-top:4px" title="原型用：模拟导出后有人改了描述或用例预期">
+        <input type="checkbox" id="simulate-changed"> 模拟「导出后内容有变化」
+      </label>
+    </div>
+    <div class="modal-foot">
+      <span class="hint" id="batch-digest">导出摘要：未生成</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn" id="batch-cancel">取消批次</button>
+      <button type="button" class="btn" id="batch-export-csv">导出 CSV</button>
+      <button type="button" class="btn" id="batch-export-xlsx">导出 Excel</button>
+      <button type="button" class="btn primary" id="batch-submit">标记送出</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== AI 内联卡片 ==================== -->
+<div class="modal-backdrop" id="ai-card" hidden>
+  <div class="modal narrow" style="width:min(720px,100%)">
+    <div class="modal-head">
+      <div>
+        <h2>外部大模型（可选）</h2>
+        <div class="hint">这是「版本用例筛选 → ①输入」里的同一张卡片，不新建设置页；key 只在服务端环境变量/文件里。</div>
+      </div>
+      <span class="spacer"></span>
+      <button type="button" class="close-x" data-close="ai-card">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="panel-head" style="margin-bottom:10px">
+        <span class="badge b-green">已配置 key sk-****9f2c · env</span>
+        <span class="hint">页面没有 key 输入框；key 只认 PERFBOX_AI_KEY / PERFBOX_AI_KEY_FILE</span>
+      </div>
+      <div class="form-grid">
+        <label class="field full"><span>接口地址</span>
+          <input value="https://api.deepseek.com/v1/chat/completions"></label>
+        <label class="field"><span>模型</span><input value="deepseek-chat"></label>
+        <label class="field"><span>超时（秒）</span><input type="number" value="30"></label>
+        <label class="field"><span>重排条数</span><input type="number" value="60"></label>
+        <label class="field"><span>审计模型（可选）</span><input placeholder="留空沿用全局模型"></label>
+      </div>
+      <div class="radio-row" style="margin-top:12px">
+        <label><input type="checkbox" checked> 启用 AI 重排</label>
+        <label><input type="checkbox" checked> 启用缺陷描述审计</label>
+      </div>
+      <div class="callout" style="margin-top:12px">
+        <b>复用说明：</b>审计直接调用现有 <code>aiclient.chat()</code> 和这张卡片的配置；新增的只有「审计开关」和「审计模型」两个字段。
+        关闭总开关 AI 时，审计一律标「未审计」，人工审计通道仍可用。
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="hint">仅管理员（manage_ai）可见</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn" id="ai-test">测试连接</button>
+      <button type="button" class="btn primary" id="ai-save">保存</button>
+    </div>
+  </div>
 </div>
 
 <!-- ==================== 飞书导入向导 ==================== -->
@@ -822,8 +932,8 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
           </label>
         </div>
         <div class="callout ok" style="margin-top:12px">
-          <b>将写入：</b> 基线 562 条 → 自动拉入 v1.0 562 条 → 每条生成 r1 revision。<br>
-          基线是只读正本；后续每日同步只改版本副本，不会动基线。
+          <b>将写入：</b> 基线 562 条 → 自动拉入 v1.0 562 条当前行。<br>
+          基线是只读正本；后续每日同步只插新的版本行，旧行停用但保留，历史执行不变。
         </div>
         <div class="callout warn">
           首次导入会新建项目，请确认项目名。导入完成后仍可在「管理项目与版本」里改版本名。
@@ -846,7 +956,7 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
     <div class="modal-head">
       <div>
         <h2>同步差异确认 · 批次 #31</h2>
-        <div class="hint">按「全局编号」对比；应用前不会写库</div>
+        <div class="hint">按「全局编号」对比；应用时插入新用例行，旧行停用但保留</div>
       </div>
       <span class="spacer"></span>
       <button type="button" class="close-x" data-close="sync">×</button>
@@ -928,24 +1038,25 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
     </div>
     <div class="modal-body">
       <div class="callout">
-        每次飞书同步或手工修改都会留一个完整快照；基线导入是 r1。删除的用例也保留快照，执行记录不受影响。
+        每次内容变化都插入一条新用例行，旧行 <code>enabled=0</code> 但保留；历史执行记录 JOIN 旧行，文字永远不变。
+        这里展示的是 <code>replaces_case_id</code> 链，不是快照表。
       </div>
       <div class="timeline" id="history-timeline">
         <div class="tl-item pending">
           <span class="tl-dot"></span>
           <div class="tl-card">
             <div class="tl-head">
-              <b>r5 · 飞书同步</b>
+              <b>第 5 版 · 飞书同步</b>
               <span class="badge b-amber">待复核 · 仅记录</span>
-              <span class="hint">批次 #31 · 2026-12-22 06:10</span>
+              <span class="hint">批次 #31 · 2026-12-22 06:10 · 未插入</span>
             </div>
-            <div class="tl-meta">P=待复核，Q=「预期第二句还缺焦点位置，先别应用」；本地内容仍是 r4。</div>
+            <div class="tl-meta">P=待复核，Q=「预期第二句还缺焦点位置，先别应用」；本地仍是第 4 版（行 #4821）。</div>
             <div class="tl-changes"><span class="fchip hot">预期结果</span></div>
             <div class="tl-body">
               <button type="button" class="op-link" data-toggle-diff="d5">查看上游快照</button>
               <div id="d5" hidden>
                 <div class="diff-box">
-                  <div class="diff-head"><span>字段</span><span>本地（r4）</span><span>上游（未应用）</span></div>
+                  <div class="diff-head"><span>字段</span><span>第 4 版（行 #4821）</span><span>上游（未应用）</span></div>
                   <div class="diff-line"><span class="k">预期结果</span><span class="old">按确定后进入「模式与人数」选择页。</span><span class="new">按确定后进入「模式与人数」选择页，焦点位于默认选项。</span></div>
                 </div>
               </div>
@@ -956,17 +1067,17 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
           <span class="tl-dot"></span>
           <div class="tl-card">
             <div class="tl-head">
-              <b>r4 · 飞书同步</b>
+              <b>第 4 版 · 飞书同步</b>
               <span class="badge b-green">已应用</span>
-              <span class="hint">批次 #30 · 2026-12-21 06:10 · 林晓</span>
+              <span class="hint">批次 #30 · 2026-12-21 06:10 · 林晓 · 行 #4821 ← 替换 #4790</span>
             </div>
-            <div class="tl-meta">P=已采纳；修改「预期结果」。</div>
+            <div class="tl-meta">P=已采纳；插入新行 #4821，旧行 #4790 停用但保留。</div>
             <div class="tl-changes"><span class="fchip hot">预期结果</span><span class="fchip">优先级</span></div>
             <div class="tl-body">
               <button type="button" class="op-link" data-toggle-diff="d4">查看快照</button>
               <div id="d4" hidden>
                 <div class="diff-box">
-                  <div class="diff-head"><span>字段</span><span>r3</span><span>r4</span></div>
+                  <div class="diff-head"><span>字段</span><span>第 3 版（行 #4790）</span><span>第 4 版（行 #4821）</span></div>
                   <div class="diff-line"><span class="k">预期结果</span><span class="old">1. 首页展示四项内容。\n2. 按确定后进入「模式与人数」选择页。</span><span class="new">1. 首页展示游戏标题、健康公告、按键提示与版本号，四项均可见且无遮挡。\n2. 按确定后进入「模式与人数」选择页。</span></div>
                   <div class="diff-line"><span class="k">优先级</span><span class="old">P1（2）</span><span class="new">P0（1）</span></div>
                 </div>
@@ -978,11 +1089,11 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
           <span class="tl-dot"></span>
           <div class="tl-card">
             <div class="tl-head">
-              <b>r3 · 手工修改</b>
+              <b>第 3 版 · 手工修改</b>
               <span class="badge b-blue">版本副本</span>
-              <span class="hint">2026-12-18 14:22 · 周明</span>
+              <span class="hint">2026-12-18 14:22 · 周明 · 行 #4790 ← 替换 #4712</span>
             </div>
-            <div class="tl-meta">在 v1.0 里补了前置条件，基线未变。</div>
+            <div class="tl-meta">在 v1.0 里补了前置条件，插入新行；基线行未变。</div>
             <div class="tl-changes"><span class="fchip">前置条件</span></div>
           </div>
         </div>
@@ -990,11 +1101,11 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
           <span class="tl-dot"></span>
           <div class="tl-card">
             <div class="tl-head">
-              <b>r2 · 飞书同步</b>
+              <b>第 2 版 · 飞书同步</b>
               <span class="badge b-green">已应用</span>
-              <span class="hint">批次 #12 · 2026-12-12 06:10 · 林晓</span>
+              <span class="hint">批次 #12 · 2026-12-12 06:10 · 林晓 · 行 #4712 ← 替换 #4610</span>
             </div>
-            <div class="tl-meta">P 为空（视为豆包已改完）；修改「测试步骤」。</div>
+            <div class="tl-meta">P 为空（视为豆包已改完）；插入新行，修改「测试步骤」。</div>
             <div class="tl-changes"><span class="fchip hot">测试步骤</span></div>
           </div>
         </div>
@@ -1002,17 +1113,17 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
           <span class="tl-dot"></span>
           <div class="tl-card">
             <div class="tl-head">
-              <b>r1 · 基线导入</b>
-              <span class="badge b-gray">基线</span>
-              <span class="hint">2026-12-10 10:02 · 管理员</span>
+              <b>第 1 版 · 首次导入</b>
+              <span class="badge b-gray">基线 + v1.0</span>
+              <span class="hint">2026-12-10 10:02 · 管理员 · 基线行 #1201 → v1.0 行 #4610</span>
             </div>
-            <div class="tl-meta">首次导入，562 条写入基线并拉入 v1.0；原始文件 md5 9f2c81ad…</div>
+            <div class="tl-meta">首次导入，562 条写入基线并生成 v1.0 当前行；原始文件 md5 9f2c81ad…</div>
           </div>
         </div>
       </div>
     </div>
     <div class="modal-foot">
-      <span class="hint">快照只读，不能在这里回滚；需要改回请走用例编辑或下一次同步。</span>
+      <span class="hint">历史行只读，不能在这里回滚；需要改回请走用例编辑或下一次同步。</span>
       <span class="spacer"></span>
       <button type="button" class="btn" data-close="history">关闭</button>
     </div>
@@ -1124,8 +1235,8 @@ table.grid-table { width: 100%; border-collapse: collapse; font-size: 12px; }
     </div>
     <div class="modal-body">
       <div class="callout ok">
-        <b>将执行：</b> 新增 2 条、修改 3 条、仅状态 1 条、删除 1 条；生成 6 条 revision。<br>
-        待复核、不采纳、存疑和错误行不会写入。
+        <b>将执行：</b> 新增 2 条、修改 3 条、仅状态 1 条、删除 1 条；生成 5 条新用例行，旧行停用但保留。<br>
+        待复核、不采纳、存疑和错误行不会写入；旧执行记录仍指向旧行，不受影响。
       </div>
       <div class="callout warn">
         删除 WF-TC-M2-09-004 会同时取消 2 条未执行任务；已完成的执行记录和缺陷保留。
@@ -1628,7 +1739,7 @@ $("#wizard-next").addEventListener("click", () => {
     return;
   }
   closeModal("wizard");
-  toast("首次导入完成：基线 562 条，v1.0 已拉入 562 条，生成 562 条 r1", "ok");
+  toast("首次导入完成：基线 562 条，v1.0 已拉入 562 条，生成 562 条 v1.0 当前行", "ok");
 });
 $("#simulate-missing").addEventListener("change", renderWizard);
 $("#simulate-error").addEventListener("change", renderWizard);
@@ -1717,13 +1828,13 @@ function renderDiffLines(item) {
 }
 function syncReason(item) {
   const map = {
-    create: "上游新增，全局编号在当前版本不存在；确认后在 v1.0 建用例并写 r1。",
-    update: "内容与本地不同，P 允许应用；只改 v1.0 的版本副本，基线不动。",
-    status: "内容没变，只有 P/Q 变化；只更新复核状态，不产生内容 revision。",
+    create: "上游新增，全局编号在当前版本不存在；确认后在 v1.0 插入新用例行。",
+    update: "内容与本地不同，P 允许应用；插入新的 v1.0 用例行，旧行停用，基线不动。",
+    status: "内容没变，只有 P/Q 变化；只更新复核状态，不产生新用例行。",
     pending: "P=待复核：只记录上游内容，不应用；本地保持旧内容。",
     rejected: "P=不采纳：不应用；即使以前应用过也不回滚。",
     doubt: "P=存疑：不应用，等人工结论。",
-    delete: "上游已删除；软删除当前版本用例，执行记录和 revision 保留。",
+    delete: "上游已删除；软删除当前版本用例，旧行和执行记录保留。",
     unchanged: "内容与本地一致，无动作。",
     blocked: "解析校验失败，整行不可应用；修表后重新导出。"
   };
@@ -1762,7 +1873,7 @@ $("#sync-apply").addEventListener("click", () => {
   });
   lastApplySummary = parts.join("、") || "无";
   $("#apply-confirm .callout.ok").innerHTML =
-    `<b>将执行：</b> ${esc(lastApplySummary)}；生成 ${selected.length} 条 revision。<br>
+    `<b>将执行：</b> ${esc(lastApplySummary)}；生成 ${selected.length} 条新用例行（旧行停用）。<br>
      待复核、不采纳、存疑和错误行不会写入。`;
   $("#apply-confirm .callout.warn").hidden = count("delete") === 0;
   openModal("apply-confirm");
@@ -1979,6 +2090,10 @@ function openDrawer(bugId) {
       </div>
       <button type="button" class="btn sm" id="hero-retry">重新审计</button>
     </div>
+    <div class="callout" style="margin-bottom:14px">
+      <b>审计输入：</b>缺陷标题/描述 + 关联用例 <code>expected</code>/需求点 + 执行记录的录像/日志。
+      当前模型没有截图字段，不做截图审计；必要信息里只列「日志 / 录像」。
+    </div>
     <div class="section"><h3>审计结论</h3>
       <div class="callout">${esc(bug.summary)}</div>
     </div>
@@ -2076,6 +2191,7 @@ $("#override-submit").addEventListener("click", () => {
   }
   closeModal("override");
   renderBugs();
+  renderBatch();
   openDrawer(bug.id);
   const actionLabel = pendingAction.mode === "override" ? "人工覆盖" : "人工通过";
   if (note) {
@@ -2086,21 +2202,123 @@ $("#override-submit").addEventListener("click", () => {
 });
 
 /* ============================================================
-   导出拦截
+   送客户批次（闸门主场景）
    ============================================================ */
-$("#export-btn").addEventListener("click", () => {
-  if ($("#simulate-pass").checked) {
-    toast("已生成 PerfBox_缺陷清单_20261222_1030.xlsx（演示，不产生真实文件）", "ok");
+let batchExported = false;
+let batchDigest = "";
+const BATCH_NO = "B20261222-01";
+
+function batchBlocked() {
+  if ($("#simulate-pass").checked) return [];
+  return BUGS.filter((bug) => blockedReason(bug));
+}
+function renderBatch() {
+  const blocked = batchBlocked();
+  const invalid = blocked.filter((bug) => blockedReason(bug) === "invalid").length;
+  const unaudited = blocked.filter((bug) => blockedReason(bug) === "unaudited").length;
+  const basis = blocked.filter((bug) => blockedReason(bug) === "basis").length;
+  const suggest = BUGS.filter((bug) => bug.audit === "建议补充").length;
+  $("#batch-total").textContent = String(BUGS.length);
+  $("#batch-ready").textContent = String(BUGS.length - blocked.length);
+  $("#batch-invalid").textContent = String(invalid);
+  $("#batch-unaudited").textContent = String(unaudited);
+  $("#batch-basis").textContent = String(basis);
+  $("#batch-suggest").textContent = String(suggest);
+  const REASON_TEXT = { invalid: "描述不合格", unaudited: "未审计", basis: "预期依据待确认" };
+  $("#batch-items").innerHTML = BUGS.map((bug) => {
+    const reason = blockedReason(bug);
+    return `<tr>
+      <td class="mono">${esc(bug.no)}</td>
+      <td class="title-cell">${esc(bug.title)}</td>
+      <td><span class="badge ${bug.sevClass}">${esc(bug.severity)}</span></td>
+      <td class="muted">${esc(bug.stage || bug.state)}</td>
+      <td>${auditCell(bug)}</td>
+      <td>${basisCell(bug)}</td>
+      <td>${reason ? `<span class="badge b-red">${REASON_TEXT[reason]}</span>` : '<span class="badge b-green">可导出</span>'}</td>
+    </tr>`;
+  }).join("");
+  $$("#batch-items [data-open-bug]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openDrawer(Number(btn.dataset.openBug));
+    });
+  });
+  $("#batch-state").textContent = batchExported ? "draft · 已导出" : "draft";
+  $("#batch-state").className = "badge " + (batchExported ? "b-blue" : "b-gray");
+  $("#batch-exported-at").textContent = batchExported ? "今天 10:30" : "未导出";
+  $("#batch-digest").textContent = batchExported
+    ? "导出摘要：sha256:" + batchDigest + "…（送出时校验）"
+    : "导出摘要：未生成";
+}
+function openBatch() {
+  renderBatch();
+  openModal("batch");
+}
+function doBatchExport(kind) {
+  const blocked = batchBlocked();
+  if (blocked.length) {
+    renderBlockModal(blocked);
+    openModal("block");
     return;
   }
-  const blocked = BUGS.filter((bug) => blockedReason(bug));
-  if (!blocked.length) {
-    toast("预检通过：10 条缺陷全部可导出（演示）", "ok");
+  batchExported = true;
+  batchDigest = "a91f" + String(BUGS.length).padStart(2, "0") + "c7e2";
+  renderBatch();
+  toast(`已生成 送客户批次_${BATCH_NO}.${kind}（演示），摘要已记录`, "ok");
+}
+$("#open-batch").addEventListener("click", openBatch);
+$("#batch-export-xlsx").addEventListener("click", () => doBatchExport("xlsx"));
+$("#batch-export-csv").addEventListener("click", () => doBatchExport("csv"));
+$("#batch-submit").addEventListener("click", () => {
+  const blocked = batchBlocked();
+  if (blocked.length) {
+    renderBlockModal(blocked);
+    openModal("block");
     return;
   }
-  renderBlockModal(blocked);
-  openModal("block");
+  if (!batchExported) {
+    toast("请先导出 Excel/CSV，再标记送出", "warn");
+    return;
+  }
+  if ($("#simulate-changed").checked) {
+    toast("409 batch_changed_reexport：导出后内容有变化，请重新导出", "err");
+    batchExported = false;
+    renderBatch();
+    return;
+  }
+  $("#batch-state").textContent = "sent";
+  $("#batch-state").className = "badge b-green";
+  $("#batch-sent-at").textContent = "今天 10:35";
+  toast("已标记送出；客户单号回填入口保持现有流程", "ok");
 });
+$("#batch-cancel").addEventListener("click", () => {
+  closeModal("batch");
+  toast("批次已取消（演示）", "warn");
+});
+$("#simulate-pass").addEventListener("change", renderBatch);
+
+/* ============================================================
+   列表导出（内部使用，不设闸）
+   ============================================================ */
+$("#internal-export").addEventListener("click", () => {
+  toast("已生成 PerfBox_内部缺陷清单_20261222_1030.xlsx；仅内部使用，不能直接送客户", "ok");
+});
+
+/* ============================================================
+   AI 设置（复用现有内联卡片）
+   ============================================================ */
+$("#ai-settings-btn").addEventListener("click", () => openModal("ai-card"));
+$("#ai-save").addEventListener("click", () => {
+  closeModal("ai-card");
+  toast("AI 设置已保存：审计开关 / 审计模型已更新（演示）", "ok");
+});
+$("#ai-test").addEventListener("click", () => {
+  toast("连接成功：模型 deepseek-chat，耗时 1.2s（演示）", "ok");
+});
+
+/* ============================================================
+   导出拦截（批次）
+   ============================================================ */
 function renderBlockModal(blocked) {
   const invalid = blocked.filter((bug) => blockedReason(bug) === "invalid").length;
   const unaudited = blocked.filter((bug) => blockedReason(bug) === "unaudited").length;
@@ -2109,8 +2327,8 @@ function renderBlockModal(blocked) {
   counts[0].textContent = String(invalid);
   counts[1].textContent = String(unaudited);
   counts[2].textContent = String(basis);
-  $("#block .modal-head h2").textContent = `导出被拦截：还有 ${blocked.length} 条缺陷没准备好`;
-  $("#block .modal-foot .hint").textContent = `本次筛选共 ${BUGS.length} 条，拦截 ${blocked.length} 条`;
+  $("#block .modal-head h2").textContent = `批次导出被拦截：还有 ${blocked.length} 条缺陷没准备好`;
+  $("#block .modal-foot .hint").textContent = `批次 ${BATCH_NO} 共 ${BUGS.length} 条，拦截 ${blocked.length} 条`;
   const REASON_TEXT = { invalid: "描述不合格", unaudited: "未审计", basis: "预期依据待确认" };
   $("#block-list").innerHTML = blocked.slice(0, 20).map((bug) => `
     <div class="block-item">
@@ -2129,6 +2347,7 @@ function renderBlockModal(blocked) {
 }
 $("#block-filter").addEventListener("click", () => {
   closeModal("block");
+  closeModal("batch");
   blockedOnly = true;
   renderBugs();
   toast("已切换为「只看被拦的缺陷」", "");
@@ -2148,6 +2367,10 @@ $("#reset-demo").addEventListener("click", () => {
   $("#filter-audit").value = "";
   $("#filter-basis").value = "";
   $("#simulate-pass").checked = false;
+  $("#simulate-changed").checked = false;
+  batchExported = false;
+  batchDigest = "";
+  renderBatch();
   $("#case-q").value = "";
   $("#case-review").value = "";
   $("#case-source").value = "";
@@ -2164,10 +2387,11 @@ $("#reset-demo").addEventListener("click", () => {
 $("#simulate-error").checked = false;
 renderCases();
 renderBugs();
+renderBatch();
 renderWizard();
 renderSync();
 
-/* 便于直接预览某个状态：prototype.html#bugs / #sync / #wizard / #history / #drawer */
+/* 便于直接预览某个状态：prototype.html#bugs / #sync / #wizard / #history / #drawer / #batch / #ai-card */
 const initialHash = location.hash.replace("#", "");
 if (initialHash === "bugs") showPage("bugs");
 if (initialHash === "sync") { renderSync(); openModal("sync"); }
@@ -2179,6 +2403,8 @@ if (initialHash === "wizard") { renderWizard(); openModal("wizard"); }
 if (initialHash === "wizard3") { wizardStep = 3; renderWizard(); openModal("wizard"); }
 if (initialHash === "history") openModal("history");
 if (initialHash === "drawer") openDrawer(88);
+if (initialHash === "batch") { showPage("bugs"); openBatch(); }
+if (initialHash === "ai-card") { showPage("bugs"); openModal("ai-card"); }
 if (initialHash === "block") {
   showPage("bugs");
   renderBlockModal(BUGS.filter((bug) => blockedReason(bug)));
